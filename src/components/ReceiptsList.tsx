@@ -139,17 +139,31 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
     const normalizedReceiptPhone = normalizeBrazilianPhoneDigits(receipt.phone || '');
     const receiptNameClean = (receipt.name || '').trim().toLowerCase();
 
-    return members.find(m => {
-      const normalizedMemberPhone = normalizeBrazilianPhoneDigits(m.phone || '');
-      if (normalizedReceiptPhone && normalizedMemberPhone && normalizedMemberPhone === normalizedReceiptPhone) {
-        return true;
-      }
-      const mName = (m.displayName || m.name || '').trim().toLowerCase();
-      if (receiptNameClean && mName && (mName === receiptNameClean || mName.includes(receiptNameClean) || receiptNameClean.includes(mName))) {
-        return true;
-      }
-      return false;
-    }) || null;
+    // 1. Match by userId if available
+    if (receipt.userId && receipt.userId !== 'guest') {
+      const byId = members.find(m => m.id === receipt.userId || m.uid === receipt.userId);
+      if (byId) return byId;
+    }
+
+    // 2. Match by normalized phone
+    if (normalizedReceiptPhone && normalizedReceiptPhone.length >= 8) {
+      const byPhone = members.find(m => {
+        const mPhone = normalizeBrazilianPhoneDigits(m.phone || '');
+        return mPhone && mPhone === normalizedReceiptPhone;
+      });
+      if (byPhone) return byPhone;
+    }
+
+    // 3. Match by name only if not generic
+    const isGeneric = !receiptNameClean || ['participante', 'participante do bolão', 'membro', 'via app', 'sem nome'].includes(receiptNameClean);
+    if (!isGeneric) {
+      return members.find(m => {
+        const mName = (m.displayName || m.name || '').trim().toLowerCase();
+        return mName && (mName === receiptNameClean || mName.includes(receiptNameClean) || receiptNameClean.includes(mName));
+      }) || null;
+    }
+
+    return null;
   };
 
   const handleClickApprove = (receipt: any) => {
@@ -329,9 +343,14 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
           'success'
         );
       } else {
+        const cleanReceiptName = (receipt.name || '').trim();
+        const finalMemberName = (!cleanReceiptName || ['participante', 'participante do bolão', 'membro', 'via app', 'sem nome'].includes(cleanReceiptName.toLowerCase()))
+          ? (receipt.phone ? `Participante (${receipt.phone})` : 'Novo Participante')
+          : cleanReceiptName;
+
         // Caso o membro ainda não estivesse cadastrado, cria já aprovado e com status Pago
         await addDoc(collection(db, 'members'), {
-          displayName: receipt.name,
+          displayName: finalMemberName,
           phone: normalizeBrazilianPhoneDigits(receipt.phone || ''),
           quotas: 1,
           role: 'participant',
@@ -351,7 +370,7 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
               : `Homologado e Aprovado (Ref: ${monthRefStr})`
           }]
         });
-        addToast(`Comprovante homologado (${monthRefStr}) e participante "${receipt.name}" registrado como PAGO!`, 'success');
+        addToast(`Comprovante homologado (${monthRefStr}) e participante "${finalMemberName}" registrado como PAGO!`, 'success');
       }
 
       await deleteDoc(doc(db, 'pending_receipts', receipt.id));

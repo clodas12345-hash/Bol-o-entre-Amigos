@@ -61,7 +61,12 @@ export default function PaymentDetailsModal({
   const [thankYouModalData, setThankYouModalData] = useState<PaymentThankYouPayload | null>(null);
 
   const currentStatus = payment.status || payment.paymentStatus || 'Pendente';
-  const displayName = payment.memberName || payment.name || 'Participante';
+  const matchedMember = members.find(m =>
+    (payment.memberId && (m.id === payment.memberId || m.uid === payment.memberId)) ||
+    (payment.userId && (m.id === payment.userId || m.uid === payment.userId)) ||
+    (payment.phone && m.phone && normalizeBrazilianPhoneDigits(m.phone) === normalizeBrazilianPhoneDigits(payment.phone))
+  );
+  const displayName = matchedMember?.displayName || matchedMember?.name || payment.memberName || payment.name || 'Participante';
   const receiptImg = payment.receiptUrl || payment.receiptURL || payment.imageBase64 || '';
   const collectionTarget = payment.collectionName || 'payments';
 
@@ -167,7 +172,7 @@ export default function PaymentDetailsModal({
           memberName: displayName,
           phone: payment.phone || '',
           amount: Number(payment.amount || payment.value || 20),
-          month: payment.month || currentMonthStr,
+          month: currentMonthStr,
           status: newStatusInput,
           validatedDate: todayStr,
           createdAt: serverTimestamp(),
@@ -212,7 +217,7 @@ export default function PaymentDetailsModal({
         const quotas = Number(resolvedMember.quotas) > 0 ? Number(resolvedMember.quotas) : 1;
         setThankYouModalData({
           member: resolvedMember,
-          confirmedMonth: payment.month || currentMonthStr,
+          confirmedMonth: currentMonthStr,
           quotas,
           amount: Number(payment.amount || payment.value) || quotas * 20.0
         });

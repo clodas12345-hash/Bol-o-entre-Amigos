@@ -4,7 +4,7 @@ import { db, isNativeApk, auth } from '../lib/firebase';
 import { calculateGamePrize, getCorrectGameCost } from '../lib/prizes';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Cell, Legend } from 'recharts';
 import { usePool } from '../lib/PoolContext';
-import { useResponsiveLayout } from '../lib/formatters';
+import { useResponsiveLayout, normalizeBrazilianPhoneDigits } from '../lib/formatters';
 import { useData } from '../lib/DataContext';
 import { extractContestNumber, parseDateSafely } from './GameHistory';
 import { useToast } from './NotificationManager';
@@ -124,14 +124,20 @@ export default function FinancialDashboard() {
           }).catch(() => {});
         }
 
+        const targetMemberId = item.memberId || item.userId;
+        const matchedMember = members.find(
+          m => m.id === targetMemberId || m.uid === targetMemberId || (item.phone && m.phone && normalizeBrazilianPhoneDigits(m.phone) === normalizeBrazilianPhoneDigits(item.phone))
+        );
+        const officialName = matchedMember?.displayName || matchedMember?.name || item.memberName || item.userName || item.name || 'Membro';
+
         // 2. Record payment in payments collection with audit history
         await addDoc(collection(db, 'payments'), {
-          memberId: item.memberId || item.userId || '',
-          userId: item.userId || item.memberId || '',
-          memberName: item.memberName || item.userName || item.name || 'Membro',
+          memberId: targetMemberId || '',
+          userId: targetMemberId || '',
+          memberName: officialName,
           phone: item.phone || '',
           amount: Number(item.amount || item.value || 20.00),
-          month: item.month || monthStr,
+          month: monthStr,
           status: 'validado',
           validatedDate: todayStr,
           createdAt: serverTimestamp(),
@@ -141,7 +147,6 @@ export default function FinancialDashboard() {
         }).catch(() => {});
 
         // 3. Update member status to 'Pago' in members/users collections
-        const targetMemberId = item.memberId || item.userId;
         if (targetMemberId) {
           await updateDoc(doc(db, 'members', targetMemberId), {
             paymentStatus: 'Pago',
@@ -175,7 +180,7 @@ export default function FinancialDashboard() {
         const q = Number(memberObj.quotas) > 0 ? Number(memberObj.quotas) : 1;
         return {
           member: memberObj,
-          confirmedMonth: item.month || item.referenceMonth || monthStr,
+          confirmedMonth: monthStr,
           quotas: q,
           amount: Number(item.amount || item.value) || q * 20.0
         };
