@@ -19,6 +19,7 @@ import {
   formatDateToYYYYMMDD
 } from '../lib/drawCalendar';
 import { usePool } from '../lib/PoolContext';
+import TenDayGamePlanner from './TenDayGamePlanner';
 
 interface DrawCalendarModalProps {
   onClose: () => void;
@@ -29,9 +30,10 @@ export default function DrawCalendarModal({ onClose }: DrawCalendarModalProps) {
   const lotteryType = (activePool?.lotteryType === 'megasena' ? 'megasena' : 'lotofacil') as 'lotofacil' | 'megasena';
   const isMegaSena = lotteryType === 'megasena';
 
+  const [activeTab, setActiveTab] = useState<'planner10' | 'calendar'>('planner10');
   const [currentMonthDate, setCurrentMonthDate] = useState(() => new Date());
   const [selectedSimDate, setSelectedSimDate] = useState<string>(formatDateToYYYYMMDD(new Date()));
-  const [simTeimosinhaCount, setSimTeimosinhaCount] = useState<number>(12);
+  const [simTeimosinhaCount, setSimTeimosinhaCount] = useState<number>(10);
 
   const year = currentMonthDate.getFullYear();
   const month = currentMonthDate.getMonth();
@@ -101,8 +103,44 @@ export default function DrawCalendarModal({ onClose }: DrawCalendarModalProps) {
           </button>
         </div>
 
+        {/* Navegação por Abas */}
+        <div className="px-4 sm:px-6 pt-3 pb-0 bg-slate-50 border-b border-slate-200 flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveTab('planner10')}
+            className={`px-3.5 py-2 text-xs font-bold rounded-t-xl border-b-2 transition cursor-pointer whitespace-nowrap ${
+              activeTab === 'planner10'
+                ? 'border-emerald-600 text-emerald-800 bg-white'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Planejar 10 Dias Letivos
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('calendar')}
+            className={`px-3.5 py-2 text-xs font-bold rounded-t-xl border-b-2 transition cursor-pointer whitespace-nowrap ${
+              activeTab === 'calendar'
+                ? 'border-purple-700 text-purple-900 bg-white'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Calendário Mensal &amp; Feriados
+          </button>
+        </div>
+
         {/* Modal Body */}
         <div className="p-4 sm:p-6 overflow-y-auto space-y-6">
+          {activeTab === 'planner10' ? (
+            <TenDayGamePlanner
+              compact
+              onSelectDayForNewGame={(prefill) => {
+                onClose();
+                window.dispatchEvent(new CustomEvent('bolao_open_new_game_prefill', { detail: prefill }));
+              }}
+            />
+          ) : (
+            <>
 
           {/* Navegação do Mês */}
           <div className="flex items-center justify-between bg-gray-50 p-3 rounded-2xl border border-gray-200/80">
@@ -257,6 +295,8 @@ export default function DrawCalendarModal({ onClose }: DrawCalendarModalProps) {
             </div>
           )}
 
+            </>
+          )}
         </div>
 
         {/* Footer */}

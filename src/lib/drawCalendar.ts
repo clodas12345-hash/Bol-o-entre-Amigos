@@ -8,6 +8,9 @@ export interface HolidayInfo {
 export interface DrawDayInfo {
   isDraw: boolean;
   reason?: string;
+  isHoliday?: boolean;
+  isCustomBlocked?: boolean;
+  isWeekendNoDraw?: boolean;
 }
 
 export interface NextDrawResult {
@@ -25,6 +28,27 @@ export interface DrawSequenceItem {
   dayName: string;
   isHoliday: boolean;
   holidayName?: string;
+}
+
+export type CustomBlockedDatesMap = Record<string, string>;
+
+export const CUSTOM_BLOCKED_DATES_STORAGE_KEY = 'bolao_custom_blocked_draw_dates';
+
+export function getStoredCustomBlockedDates(): CustomBlockedDatesMap {
+  try {
+    const raw = localStorage.getItem(CUSTOM_BLOCKED_DATES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveStoredCustomBlockedDates(map: CustomBlockedDatesMap): void {
+  try {
+    localStorage.setItem(CUSTOM_BLOCKED_DATES_STORAGE_KEY, JSON.stringify(map));
+  } catch {}
 }
 
 /**
@@ -81,7 +105,7 @@ function getEasterDate(year: number): Date {
  */
 export function isNationalHoliday(date: Date): HolidayInfo {
   const dateStr = formatDateToYYYYMMDD(date);
-  
+
   // 1. Checa no arquivo JSON configurado
   const foundInJson = holidaysData.nationalHolidays.find(h => h.date === dateStr);
   if (foundInJson) {
@@ -91,7 +115,7 @@ export function isNationalHoliday(date: Date): HolidayInfo {
   // 2. Feriados móveis calculados dinamicamente baseados na Páscoa
   const year = date.getFullYear();
   const easter = getEasterDate(year);
-  
+
   // Sexta-feira Santa (-2 dias da Páscoa)
   const goodFriday = new Date(easter);
   goodFriday.setDate(easter.getDate() - 2);
@@ -145,14 +169,17 @@ export function isNationalHoliday(date: Date): HolidayInfo {
  * - Mega-Sena: Terça e Quinta (a partir das 21h) e Domingos (a partir das 11h) [Dias 0, 2, 4] — Sem sorteio aos Sábados (6)
  */
 export function isDrawDay(
-  date: Date, 
-  lotteryType: 'lotofacil' | 'megasena' = 'lotofacil'
+  date: Date,
+  lotteryType: 'lotofacil' | 'megasena' = 'lotofacil',
+  customBlockedDates?: CustomBlockedDatesMap
 ): DrawDayInfo {
   const dayOfWeek = date.getDay(); // 0 = Domingo, 6 = Sábado
+  const dateKey = formatDateToYYYYMMDD(date);
+  const blockedMap = customBlockedDates ?? getStoredCustomBlockedDates();
 
   // 1. Sábado não possui sorteio regular nesta agenda
   if (dayOfWeek === 6) {
-    return { isDraw: false, reason: 'Sábado (Sem sorteio regular da Caixa)' };
+    return { isDraw: false, reason: 'Sábado (Sem sorteio regular da Caixa)', isWeekendNoDraw: true };
   }
 
   // 2. Dias da semana válidos por modalidade
@@ -160,18 +187,29 @@ export function isDrawDay(
   const allowedDays = isMegaSena ? [0, 2, 4] : [0, 1, 2, 3, 4, 5]; // Lotofácil: Dom, Seg, Ter, Qua, Qui, Sex (0..5)
 
   if (!allowedDays.includes(dayOfWeek)) {
-    return { 
-      isDraw: false, 
-      reason: isMegaSena ? 'Mega-Sena ocorre às Terças, Quintas e Domingos' : 'Sorteio indisponível no dia' 
+    return {
+      isDraw: false,
+      reason: isMegaSena ? 'Sem sorteio de Mega-Sena (ocorre Ter, Qui e Dom)' : 'Sorteio indisponível no dia',
+      isWeekendNoDraw: true
     };
   }
 
   // 3. Checagem de Feriado Nacional
   const holiday = isNationalHoliday(date);
   if (holiday.isHoliday) {
-    return { 
-      isDraw: false, 
-      reason: `Feriado Nacional: ${holiday.name}` 
+    return {
+      isDraw: false,
+      reason: `Feriado Nacional: ${holiday.name}`,
+      isHoliday: true
+    };
+  }
+
+  // 4. Checagem de dia extra sem sorteio cadastrado pelo administrador
+  if (blockedMap && blockedMap[dateKey]) {
+    return {
+      isDraw: false,
+      reason: blockedMap[dateKey] || 'Dia sem sorteio (bloqueio manual)',
+      isCustomBlocked: true
     };
   }
 
@@ -179,11 +217,12 @@ export function isDrawDay(
 }
 
 /**
- * Retorna a próxima data válida de sorteio a partir de uma data inicial, pulando fins de semana sem sorteio e feriados
+ * Retorna a próxima data válida de sorteio a partir de uma data inicial, pulando fins de semana sem sorteio, feriados e bloqueios manuais
  */
 export function getNextDrawDate(
   fromDate: Date,
-  lotteryType: 'lotofacil' | 'megasena' = 'lotofacil'
+  lotteryType: 'lotofacil' | 'megasena' = 'lotofacil',
+  customBlockedDates?: CustomBlockedDatesMap
 ): NextDrawResult {
   const target = new Date(fromDate);
   target.setHours(0, 0, 0, 0);
@@ -191,9 +230,11 @@ export function getNextDrawDate(
   let skippedCount = 0;
   let wasShifted = false;
   let firstReason = '';
+  let safetyLimit = 0;
 
-  while (true) {
-    const check = isDrawDay(target, lotteryType);
+  while (safetyLimit < 365) {
+    safetyLimit++;
+    const check = isDrawDay(target, lotteryType, customBlockedDates);
     if (check.isDraw) {
       break;
     }
@@ -216,12 +257,13 @@ export function getNextDrawDate(
 
 /**
  * Gera uma sequência válida de N datas de sorteio consecutivas (ex: para Teimosinha),
- * saltando automaticamente domingos e feriados nacionais.
+ * saltando automaticamente dias sem sorteio, feriados nacionais e bloqueios manuais.
  */
 export function getValidDrawSequence(
   startDate: Date,
   count: number = 1,
-  lotteryType: 'lotofacil' | 'megasena' = 'lotofacil'
+  lotteryType: 'lotofacil' | 'megasena' = 'lotofacil',
+  customBlockedDates?: CustomBlockedDatesMap
 ): DrawSequenceItem[] {
   const sequence: DrawSequenceItem[] = [];
   const curr = new Date(startDate);
@@ -232,7 +274,7 @@ export function getValidDrawSequence(
 
   while (index < count && safetyLimit < 365) {
     safetyLimit++;
-    const drawCheck = isDrawDay(curr, lotteryType);
+    const drawCheck = isDrawDay(curr, lotteryType, customBlockedDates);
     const holidayCheck = isNationalHoliday(curr);
 
     if (drawCheck.isDraw) {
@@ -247,11 +289,363 @@ export function getValidDrawSequence(
       index++;
     }
 
-    // Avança para o próximo dia para checar a próxima cota da teimosinha
     curr.setDate(curr.getDate() + 1);
   }
 
   return sequence;
+}
+
+export interface PlannedDrawDay {
+  type: 'draw';
+  drawIndex: number;
+  contestNumber: number;
+  date: Date;
+  dateKey: string;
+  dateFormatted: string;
+  monthRef: string;
+  dayName: string;
+  shortDayName: string;
+  drawTime: string;
+  existingGamesCount: number;
+  existingGamesCost: number;
+}
+
+export interface EliminatedCalendarDay {
+  type: 'skipped';
+  date: Date;
+  dateKey: string;
+  dateFormatted: string;
+  dayName: string;
+  shortDayName: string;
+  reason: string;
+  isHoliday: boolean;
+  isCustomBlocked: boolean;
+  isWeekendNoDraw: boolean;
+}
+
+export type DrawTimelineEntry = PlannedDrawDay | EliminatedCalendarDay;
+
+export interface TenDayDrawPlan {
+  validDays: PlannedDrawDay[];
+  skippedDays: EliminatedCalendarDay[];
+  timeline: DrawTimelineEntry[];
+  summary: {
+    totalDrawDays: number;
+    totalSkippedDays: number;
+    totalCalendarSpanDays: number;
+    coveredDrawDays: number;
+    startContest: number;
+    endContest: number;
+    startDateFormatted: string;
+    endDateFormatted: string;
+  };
+}
+
+/**
+ * Gera o plano completo dos próximos N dias letivos de jogos (padrão 10 dias letivos),
+ * eliminando automaticamente dias sem sorteio da Caixa, feriados nacionais e bloqueios customizados,
+ * associando os números de concurso e verificando jogos já registrados no sistema.
+ */
+export function generateTenDayDrawPlan(params: {
+  startDate: Date;
+  startContestNumber: number;
+  targetDrawDaysCount?: number;
+  lotteryType?: 'lotofacil' | 'megasena';
+  customBlockedDates?: CustomBlockedDatesMap;
+  existingGames?: any[];
+}): TenDayDrawPlan {
+  const {
+    startDate,
+    startContestNumber,
+    targetDrawDaysCount = 10,
+    lotteryType = 'lotofacil',
+    customBlockedDates,
+    existingGames = []
+  } = params;
+
+  const targetCount = Math.max(1, Math.min(60, Math.floor(targetDrawDaysCount)));
+  const baseContest = Math.max(1, Math.floor(startContestNumber || 1));
+
+  const curr = new Date(startDate);
+  curr.setHours(0, 0, 0, 0);
+
+  const validDays: PlannedDrawDay[] = [];
+  const skippedDays: EliminatedCalendarDay[] = [];
+  const timeline: DrawTimelineEntry[] = [];
+
+  const toDateKey = (gDateRaw: any): string => {
+    if (!gDateRaw) return '';
+    try {
+      let d: Date;
+      if (typeof gDateRaw.toDate === 'function') d = gDateRaw.toDate();
+      else if (gDateRaw.seconds) d = new Date(gDateRaw.seconds * 1000);
+      else d = new Date(gDateRaw);
+      if (isNaN(d.getTime())) return '';
+      return formatDateToYYYYMMDD(d);
+    } catch {
+      return '';
+    }
+  };
+
+  const extractGameContestNum = (g: any): number | null => {
+    if (typeof g.contestNumber === 'number' && g.contestNumber > 0) return g.contestNumber;
+    const raw = String(g.contestNumber || g.contest || '');
+    const m = raw.match(/\d{3,6}/);
+    return m ? Number(m[0]) : null;
+  };
+
+  let drawIdx = 0;
+  let safetyLimit = 0;
+
+  while (drawIdx < targetCount && safetyLimit < 365) {
+    safetyLimit++;
+    const check = isDrawDay(curr, lotteryType, customBlockedDates);
+    const dateKey = formatDateToYYYYMMDD(curr);
+    const dateFormatted = formatDateBR(curr);
+    const dayName = getDayNameBR(curr);
+    const shortDayName = dayName.split('-')[0];
+
+    if (check.isDraw) {
+      const contestNumber = baseContest + drawIdx;
+      const monthRef = `${String(curr.getMonth() + 1).padStart(2, '0')}/${curr.getFullYear()}`;
+      const drawTime = getDrawTimeTextForDate(curr);
+
+      const matchedGames = existingGames.filter((g: any) => {
+        const gContest = extractGameContestNum(g);
+        if (gContest && gContest === contestNumber) return true;
+        const gDateKey = toDateKey(g.date);
+        return Boolean(gDateKey && gDateKey === dateKey && !gContest);
+      });
+
+      const existingGamesCost = matchedGames.reduce((sum: number, g: any) => sum + (Number(g.cost) || 0), 0);
+
+      const entry: PlannedDrawDay = {
+        type: 'draw',
+        drawIndex: drawIdx + 1,
+        contestNumber,
+        date: new Date(curr),
+        dateKey,
+        dateFormatted,
+        monthRef,
+        dayName,
+        shortDayName,
+        drawTime,
+        existingGamesCount: matchedGames.length,
+        existingGamesCost
+      };
+
+      validDays.push(entry);
+      timeline.push(entry);
+      drawIdx++;
+    } else {
+      const skippedEntry: EliminatedCalendarDay = {
+        type: 'skipped',
+        date: new Date(curr),
+        dateKey,
+        dateFormatted,
+        dayName,
+        shortDayName,
+        reason: check.reason || 'Sem sorteio',
+        isHoliday: Boolean(check.isHoliday),
+        isCustomBlocked: Boolean(check.isCustomBlocked),
+        isWeekendNoDraw: Boolean(check.isWeekendNoDraw)
+      };
+      skippedDays.push(skippedEntry);
+      timeline.push(skippedEntry);
+    }
+
+    curr.setDate(curr.getDate() + 1);
+  }
+
+  const coveredDrawDays = validDays.filter(d => d.existingGamesCount > 0).length;
+
+  return {
+    validDays,
+    skippedDays,
+    timeline,
+    summary: {
+      totalDrawDays: validDays.length,
+      totalSkippedDays: skippedDays.length,
+      totalCalendarSpanDays: timeline.length,
+      coveredDrawDays,
+      startContest: validDays[0]?.contestNumber ?? baseContest,
+      endContest: validDays[validDays.length - 1]?.contestNumber ?? baseContest,
+      startDateFormatted: validDays[0]?.dateFormatted ?? formatDateBR(startDate),
+      endDateFormatted: validDays[validDays.length - 1]?.dateFormatted ?? formatDateBR(startDate)
+    }
+  };
+}
+
+export interface NextTenDaysForecast {
+  windowStartDate: Date;
+  windowStartKey: string;
+  windowStartFormatted: string;
+  windowEndFormatted: string;
+  calendarDaysChecked: number;
+  validDrawDays: PlannedDrawDay[];
+  skippedDays: EliminatedCalendarDay[];
+  recommendedGamesCount: number;
+  firstValidDrawDateKey: string;
+  firstValidDrawFormatted: string;
+  firstValidContestNumber: number;
+  firstValidMonthRef: string;
+  tenDrawDaysCycle: {
+    startContest: number;
+    endContest: number;
+    endDateFormatted: string;
+    calendarSpanDays: number;
+    skippedDaysCount: number;
+  };
+}
+
+/**
+ * Calcula quantos jogos (concursos válidos da Caixa) devem ser feitos nos próximos 10 dias corridos
+ * a partir de `windowStartDate`, eliminando sábados, feriados nacionais, dias sem sorteio da modalidade
+ * e bloqueios extras cadastrados pelo administrador. Também retorna os dados do ciclo de 10 dias letivos.
+ */
+export function calculateNextTenDaysForecast(params: {
+  windowStartDate: Date;
+  startContestNumber: number;
+  calendarDaysCount?: number;
+  lotteryType?: 'lotofacil' | 'megasena';
+  customBlockedDates?: CustomBlockedDatesMap;
+  existingGames?: any[];
+}): NextTenDaysForecast {
+  const {
+    windowStartDate,
+    startContestNumber,
+    calendarDaysCount = 10,
+    lotteryType = 'lotofacil',
+    customBlockedDates,
+    existingGames = []
+  } = params;
+
+  const baseContest = Math.max(1, Math.floor(startContestNumber || 1));
+  const totalCalDays = Math.max(1, Math.min(31, Math.floor(calendarDaysCount)));
+
+  const startMid = new Date(windowStartDate);
+  startMid.setHours(0, 0, 0, 0);
+
+  const validDrawDays: PlannedDrawDay[] = [];
+  const skippedDays: EliminatedCalendarDay[] = [];
+
+  const toDateKey = (gDateRaw: any): string => {
+    if (!gDateRaw) return '';
+    try {
+      let d: Date;
+      if (typeof gDateRaw.toDate === 'function') d = gDateRaw.toDate();
+      else if (gDateRaw.seconds) d = new Date(gDateRaw.seconds * 1000);
+      else d = new Date(gDateRaw);
+      if (isNaN(d.getTime())) return '';
+      return formatDateToYYYYMMDD(d);
+    } catch {
+      return '';
+    }
+  };
+
+  const extractGameContestNum = (g: any): number | null => {
+    if (typeof g.contestNumber === 'number' && g.contestNumber > 0) return g.contestNumber;
+    const raw = String(g.contestNumber || g.contest || '');
+    const m = raw.match(/\d{3,6}/);
+    return m ? Number(m[0]) : null;
+  };
+
+  const curr = new Date(startMid);
+  let lastCheckedDate = new Date(startMid);
+  let drawIdx = 0;
+
+  for (let i = 0; i < totalCalDays; i++) {
+    lastCheckedDate = new Date(curr);
+    const check = isDrawDay(curr, lotteryType, customBlockedDates);
+    const dateKey = formatDateToYYYYMMDD(curr);
+    const dateFormatted = formatDateBR(curr);
+    const dayName = getDayNameBR(curr);
+    const shortDayName = dayName.split('-')[0];
+
+    if (check.isDraw) {
+      const contestNumber = baseContest + drawIdx;
+      const monthRef = `${String(curr.getMonth() + 1).padStart(2, '0')}/${curr.getFullYear()}`;
+      const drawTime = getDrawTimeTextForDate(curr);
+
+      const matchedGames = existingGames.filter((g: any) => {
+        const gContest = extractGameContestNum(g);
+        if (gContest && gContest === contestNumber) return true;
+        const gDateKey = toDateKey(g.date);
+        return Boolean(gDateKey && gDateKey === dateKey && !gContest);
+      });
+
+      const existingGamesCost = matchedGames.reduce((sum: number, g: any) => sum + (Number(g.cost) || 0), 0);
+
+      validDrawDays.push({
+        type: 'draw',
+        drawIndex: drawIdx + 1,
+        contestNumber,
+        date: new Date(curr),
+        dateKey,
+        dateFormatted,
+        monthRef,
+        dayName,
+        shortDayName,
+        drawTime,
+        existingGamesCount: matchedGames.length,
+        existingGamesCost
+      });
+      drawIdx++;
+    } else {
+      skippedDays.push({
+        type: 'skipped',
+        date: new Date(curr),
+        dateKey,
+        dateFormatted,
+        dayName,
+        shortDayName,
+        reason: check.reason || 'Sem sorteio',
+        isHoliday: Boolean(check.isHoliday),
+        isCustomBlocked: Boolean(check.isCustomBlocked),
+        isWeekendNoDraw: Boolean(check.isWeekendNoDraw)
+      });
+    }
+
+    curr.setDate(curr.getDate() + 1);
+  }
+
+  const nextValidDraw = getNextDrawDate(startMid, lotteryType, customBlockedDates);
+  const firstValidDate = validDrawDays[0]?.date ?? nextValidDraw.date;
+  const firstValidDrawDateKey = validDrawDays[0]?.dateKey ?? formatDateToYYYYMMDD(firstValidDate);
+  const firstValidDrawFormatted = validDrawDays[0]?.dateFormatted ?? formatDateBR(firstValidDate);
+  const firstValidContestNumber = validDrawDays[0]?.contestNumber ?? baseContest;
+  const firstValidMonthRef = validDrawDays[0]?.monthRef ?? `${String(firstValidDate.getMonth() + 1).padStart(2, '0')}/${firstValidDate.getFullYear()}`;
+
+  const tenDayPlan = generateTenDayDrawPlan({
+    startDate: firstValidDate,
+    startContestNumber: baseContest,
+    targetDrawDaysCount: 10,
+    lotteryType,
+    customBlockedDates,
+    existingGames
+  });
+
+  return {
+    windowStartDate: startMid,
+    windowStartKey: formatDateToYYYYMMDD(startMid),
+    windowStartFormatted: formatDateBR(startMid),
+    windowEndFormatted: formatDateBR(lastCheckedDate),
+    calendarDaysChecked: totalCalDays,
+    validDrawDays,
+    skippedDays,
+    recommendedGamesCount: validDrawDays.length,
+    firstValidDrawDateKey,
+    firstValidDrawFormatted,
+    firstValidContestNumber,
+    firstValidMonthRef,
+    tenDrawDaysCycle: {
+      startContest: tenDayPlan.summary.startContest,
+      endContest: tenDayPlan.summary.endContest,
+      endDateFormatted: tenDayPlan.summary.endDateFormatted,
+      calendarSpanDays: tenDayPlan.summary.totalCalendarSpanDays,
+      skippedDaysCount: tenDayPlan.summary.totalSkippedDays
+    }
+  };
 }
 
 /**
@@ -287,21 +681,13 @@ export function getAdjustedActiveContestInfo(
   lotteryType: 'lotofacil' | 'megasena' = 'lotofacil'
 ) {
   const now = new Date();
-
-  // Mantém a data no dia atual até o último minuto do dia (23h59m59s), mudando apenas na virada do dia (00h00)
   const baseDate = new Date(now);
 
-  // Verifica se hoje/data base é dia de sorteio
   const todayDrawCheck = isDrawDay(baseDate, lotteryType);
   const nextValidDraw = getNextDrawDate(baseDate, lotteryType);
 
-  // Concurso de referência
   const baseContestNum = Math.max(latestContestNum || 0, activePoolCurrentContest || 0);
-
-  let displayContest = baseContestNum > 0 ? baseContestNum : null;
-  if (!todayDrawCheck.isDraw && displayContest) {
-    // Se hoje não há sorteio devido a domingo ou feriado, ajustamos para o próximo concurso válido
-  }
+  const displayContest = baseContestNum > 0 ? baseContestNum : null;
 
   return {
     isTodayDrawDay: todayDrawCheck.isDraw,

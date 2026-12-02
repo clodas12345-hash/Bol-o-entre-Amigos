@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { collection, onSnapshot, query, where, orderBy, limit, deleteDoc, doc, getDocs, addDoc, writeBatch, serverTimestamp } from 'firebase/firestore';
 import { db, isAIStudioPreview, isQuotaError } from '../lib/firebase';
+import { deletePreviewSandboxGames } from '../lib/previewSandbox';
 import { useToast } from './NotificationManager';
 import { usePool } from '../lib/PoolContext';
 import { useResponsiveLayout, formatAnyDateBR } from '../lib/formatters';
@@ -16,8 +17,23 @@ import { triggerResultNotification } from '../lib/autoNotificationService';
 import { notifyWinningPrize, sendAppNotification, requestNotificationPermission, syncMissingGamesTwoHourReminders } from '../lib/notifications';
 import { usePermissions } from '../lib/PermissionsContext';
 import { fetchLotteryResultDirectly } from '../lib/apiHelper';
-import { isDrawDay, getNextDrawDate, isNationalHoliday, formatDateBR, getDrawHourForDate, getDrawTimeTextForDate, getGoogleCalendarByDay } from '../lib/drawCalendar';
+import {
+  isDrawDay,
+  getNextDrawDate,
+  isNationalHoliday,
+  formatDateBR,
+  getDrawHourForDate,
+  getDrawTimeTextForDate,
+  getGoogleCalendarByDay,
+  calculateNextTenDaysForecast,
+  CustomBlockedDatesMap,
+  getStoredCustomBlockedDates,
+  saveStoredCustomBlockedDates
+} from '../lib/drawCalendar';
+import { CalendarClock, CalendarCheck, CalendarX, Plus, X } from 'lucide-react';
 import { useData } from '../lib/DataContext';
+import TenDayGamePlanner from './TenDayGamePlanner';
+import TicketAndResultModal from './TicketAndResultModal';
 
 interface GamesTableProps {
   onOpenNewGame?: () => void;
@@ -59,7 +75,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
   const [gameToEdit, setGameToEdit] = useState<any | null>(null);
   const [groupToDelete, setGroupToDelete] = useState<any | null>(null);
   const [isDeletingGroup, setIsDeletingGroup] = useState(false);
-  const [selectedReceipt, setSelectedReceipt] = useState<string | null>(null);
+  const [selectedTicketModal, setSelectedTicketModal] = useState<{ game: any; initialTab: 'ticket' | 'result_pdf' } | null>(null);
 
   const baselineBetsRef = useRef<{ initialized: boolean; activeCount: number; maxTs: number }>({
     initialized: false,
@@ -85,6 +101,9 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
   const [showManualResultModal, setShowManualResultModal] = useState(false);
   const [showFlyerModal, setShowFlyerModal] = useState(false);
   const [showAlertsModal, setShowAlertsModal] = useState(false);
+  const [showTenDayPlanner, setShowTenDayPlanner] = useState(false);
+  const [plannerPrefill, setPlannerPrefill] = useState<{ startDateStr?: string; startContest?: number } | null>(null);
+  const [customBlockedDates, setCustomBlockedDates] = useState<CustomBlockedDatesMap>(() => getStoredCustomBlockedDates());
   const [pushEnabled, setPushEnabled] = useState(() => {
     return typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted';
   });
@@ -409,6 +428,12 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     setDeletedIds(prev => new Set(prev).add(gameId));
     setDeletingId(null);
 
+    if (isAIStudioPreview) {
+      deletePreviewSandboxGames([gameId]);
+      addToast('Aposta removida do Preview.', 'info');
+      return;
+    }
+
     try {
       const cached = localStorage.getItem('bolao_cache_games');
       if (cached) {
@@ -459,6 +484,12 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
       return next;
     });
 
+    if (isAIStudioPreview) {
+      deletePreviewSandboxGames(Array.from(idsToRemove));
+      addToast(`Todas as ${count} apostas do ${title} foram removidas do Preview.`, 'success');
+      return;
+    }
+
     // 3. Atualiza cache local imediatamente
     try {
       const cached = localStorage.getItem('bolao_cache_games');
@@ -506,6 +537,12 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     try {
       const archivedGames = games.filter(g => !isGameActiveOrToday(g) && g.id);
       if (archivedGames.length === 0) return;
+
+      if (isAIStudioPreview) {
+        deletePreviewSandboxGames(archivedGames.map((g: any) => String(g.id)));
+        addToast(`${archivedGames.length} apostas arquivadas foram removidas do Preview.`, 'success');
+        return;
+      }
 
       const BATCH_SIZE = 450;
       for (let i = 0; i < archivedGames.length; i += BATCH_SIZE) {
@@ -651,7 +688,10 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
         ? targetResult.numbers.map((n: any) => Number(n))
         : [];
 
-      const prizeInfo = isPendingFuture
+      const savedPrize = Number(game.prizeAmount || game.customPrize || game.prize || game.resultPdfPrizeAmount || 0);
+      const savedHits = Number(game.hits || game.resultPdfHitsCount || 0);
+
+      const prizeInfo = isPendingFuture && savedPrize <= 0
         ? {
             hits: 0,
             prizeAmount: 0,
@@ -660,37 +700,35 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
             statusText: 'Aposta Futura',
             badgeColor: 'bg-blue-50 text-blue-800 border border-blue-200 font-bold'
           }
-        : dateInfo.isToday && resDrawn.length === 0
-        ? {
-            hits: 0,
-            prizeAmount: 0,
-            isWinner: false,
-            hitsText: 'Corre Hoje',
-            statusText: 'Aposta do Dia',
-            badgeColor: 'bg-emerald-50 text-emerald-800 border border-emerald-300 font-bold'
-          }
         : resDrawn.length === 0
-        ? (Number(game.prizeAmount || game.customPrize || game.prize || 0) > 0
+        ? (savedPrize > 0
             ? {
-                hits: Number(game.hits || 11),
-                prizeAmount: Number(game.prizeAmount || game.customPrize || game.prize || 0),
+                hits: savedHits || 11,
+                prizeAmount: savedPrize,
                 isWinner: true,
-                hitsText: `${Number(game.hits || 11)} Acertos`,
-                statusText: `🎉 ${Number(game.hits || 11)} Acertos (R$ ${Number(game.prizeAmount || game.customPrize || game.prize || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`,
+                hitsText: `${savedHits || 11} Acertos`,
+                statusText: `🎉 ${savedHits || 11} Acertos (R$ ${savedPrize.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`,
                 badgeColor: 'bg-emerald-600 text-white font-black shadow-xs'
+              }
+            : dateInfo.isToday
+            ? {
+                hits: 0,
+                prizeAmount: 0,
+                isWinner: false,
+                hitsText: 'Corre Hoje',
+                statusText: 'Aposta do Dia',
+                badgeColor: 'bg-emerald-50 text-emerald-800 border border-emerald-300 font-bold'
               }
             : {
                 hits: 0,
                 prizeAmount: 0,
                 isWinner: false,
                 hitsText: contestNumber ? `Concurso #${contestNumber} Não Apurado` : 'Aguardando Sorteio',
-                statusText: dateInfo.isToday ? 'Aposta do Dia' : 'Pendente',
-                badgeColor: dateInfo.isToday
-                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-300 font-bold'
-                  : 'bg-amber-50 text-amber-800 border border-amber-200'
+                statusText: 'Pendente',
+                badgeColor: 'bg-amber-50 text-amber-800 border border-amber-200'
               }
           )
-        : calculateGamePrize(gameNumbers, resDrawn, game.customPrize, targetResult);
+        : calculateGamePrize(gameNumbers, resDrawn, game.customPrize ?? (savedPrize > 0 ? savedPrize : undefined), targetResult);
 
       return {
         ...game,
@@ -1022,6 +1060,77 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     };
   }, [gamesWithPrizes]);
 
+  // Sincroniza datas bloqueadas extras (feriados/pausas) para que o pop-up use exatamente o calendário Caixa configurado
+  useEffect(() => {
+    if (isAIStudioPreview) return;
+    const ref = doc(db, 'system_config', 'draw_calendar_overrides');
+    const unsub = onSnapshot(
+      ref,
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data();
+          const map = (data?.blockedDates && typeof data.blockedDates === 'object') ? data.blockedDates : {};
+          setCustomBlockedDates(map);
+          saveStoredCustomBlockedDates(map);
+        }
+      },
+      () => {}
+    );
+    return unsub;
+  }, []);
+
+  // Previsão exata de quantos jogos fazer para os próximos 10 dias usando o Calendário da Caixa
+  const nextTenDaysForecast = useMemo(() => {
+    const lotteryType: 'lotofacil' | 'megasena' = isMegaSena ? 'megasena' : 'lotofacil';
+    const windowStart = new Date();
+    windowStart.setHours(0, 0, 0, 0);
+
+    if (lastBetInfo.maxDayTimestamp > 0 && lastBetInfo.diffDaysToLastBet >= 0) {
+      windowStart.setTime(lastBetInfo.maxDayTimestamp);
+      windowStart.setDate(windowStart.getDate() + 1);
+      windowStart.setHours(0, 0, 0, 0);
+    }
+
+    const latestResNum = Number(latestResult?.contest || latestResult?.concurso || 0);
+    const poolContestNum = Number(activePool?.currentContest || 0);
+    const baseContest = Math.max(
+      (lastBetInfo.lastContestNum || 0) + 1,
+      latestResNum > 0 ? latestResNum + 1 : 0,
+      poolContestNum,
+      isMegaSena ? 2800 : 3835
+    );
+
+    const forecast = calculateNextTenDaysForecast({
+      windowStartDate: windowStart,
+      startContestNumber: baseContest,
+      calendarDaysCount: 10,
+      lotteryType,
+      customBlockedDates,
+      existingGames: games
+    });
+
+    // Calcula média recente de volantes por concurso no bolão para referência adicional
+    const contestCounts = new Map<number, number>();
+    gamesWithPrizes.forEach((g: any) => {
+      if (g.contestNumber) {
+        contestCounts.set(g.contestNumber, (contestCounts.get(g.contestNumber) || 0) + 1);
+      }
+    });
+    const recentCounts = Array.from(contestCounts.entries())
+      .sort((a, b) => b[0] - a[0])
+      .slice(0, 5)
+      .map(([, count]) => count);
+    const avgGamesPerContest = recentCounts.length > 0
+      ? Math.max(1, Math.round(recentCounts.reduce((s, c) => s + c, 0) / recentCounts.length))
+      : 1;
+
+    return {
+      ...forecast,
+      avgGamesPerContest,
+      estimatedTotalFlyers: forecast.recommendedGamesCount * avgGamesPerContest
+    };
+  }, [isMegaSena, lastBetInfo, latestResult, activePool?.currentContest, customBlockedDates, games, gamesWithPrizes]);
+
   // Encerra automaticamente o pop-up assim que novas apostas forem subidas na sessão
   useEffect(() => {
     if (!gamesReady) return;
@@ -1119,84 +1228,172 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
 
   return (
     <div className="space-y-4">
-      {/* Pop-up Exclusivo Admin e Conselheiros: 1 dia antes de correr a última aposta (ou sem jogos ativos) */}
+      {/* Pop-up Exclusivo Admin e Conselheiros: 1 dia antes de os jogos acabarem com orientação dos próximos 10 dias (Calendário Caixa) */}
       {showLastBetReminderPopup && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in duration-200">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden border-2 border-amber-500">
-            <div className="bg-gradient-to-r from-amber-600 via-orange-600 to-red-600 text-white p-5">
-              <div className="flex items-center justify-between gap-2 mb-2">
-                <span className="text-[10px] font-black uppercase tracking-wider bg-black/25 px-2.5 py-1 rounded-full border border-white/20">
-                  🔒 Visível apenas para Admin e Conselheiros
-                </span>
-                <span className="text-xs font-black bg-white/20 px-2 py-0.5 rounded-md">
-                  Alerta de Renovação
-                </span>
-              </div>
-              <h3 className="text-lg sm:text-xl font-black flex items-center gap-2 leading-tight">
-                <span>⏰</span>
-                <span>
+        <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 z-50 animate-in fade-in duration-200">
+          <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full max-h-[90vh] flex flex-col overflow-hidden border border-slate-200">
+            <div className="px-5 pt-5 pb-4 border-b border-slate-100 flex items-start justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-amber-700 flex items-center gap-1.5">
+                  <CalendarClock className="w-3.5 h-3.5 shrink-0" />
+                  <span>Administração · Calendário Oficial Caixa</span>
+                </p>
+                <h3 className="text-lg sm:text-xl font-bold text-slate-900 mt-1 leading-snug">
                   {lastBetInfo.diffDaysToLastBet === 1
-                    ? 'Falta 1 Dia para Correr a Última Aposta!'
+                    ? 'Falta 1 dia para os jogos acabarem'
                     : lastBetInfo.diffDaysToLastBet === 0
-                    ? 'Hoje Corre a Última Aposta Cadastrada!'
-                    : 'Atenção: Realizar os Novos Jogos do Bolão!'}
-                </span>
-              </h3>
-            </div>
-
-            <div className="p-5 space-y-4">
-              <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 text-xs sm:text-sm text-amber-950 space-y-1.5">
-                {lastBetInfo.diffDaysToLastBet === 1 ? (
-                  <p className="font-bold">
-                    A última aposta registrada no sistema corre <strong>amanhã ({lastBetInfo.lastDateStr})</strong>
-                    {lastBetInfo.lastContestNum ? ` no Concurso #${lastBetInfo.lastContestNum}` : ''}.
-                  </p>
-                ) : lastBetInfo.diffDaysToLastBet === 0 ? (
-                  <p className="font-bold">
-                    A última aposta registrada no sistema corre <strong>hoje ({lastBetInfo.lastDateStr})</strong>
-                    {lastBetInfo.lastContestNum ? ` no Concurso #${lastBetInfo.lastContestNum}` : ''} e ainda não há apostas futuras cadastradas.
-                  </p>
-                ) : (
-                  <p className="font-bold">
-                    Não há apostas ativas ou futuras cadastradas no momento
-                    {lastBetInfo.lastDateStr ? ` (última aposta foi em ${lastBetInfo.lastDateStr})` : ''}.
-                  </p>
-                )}
-                <p className="text-amber-800 text-xs leading-relaxed">
-                  Lembre-se de realizar os novos jogos e subir os volantes no aplicativo. Assim que as novas apostas forem subidas, este aviso será encerrado automaticamente.
+                    ? 'Hoje corre o último jogo cadastrado'
+                    : 'Apostas encerradas — hora de renovar'}
+                </h3>
+                <p className="text-xs text-slate-600 mt-1">
+                  {lastBetInfo.diffDaysToLastBet === 1 ? (
+                    <>
+                      Última aposta registrada corre <strong className="text-slate-900">amanhã ({lastBetInfo.lastDateStr})</strong>
+                      {lastBetInfo.lastContestNum ? ` · Concurso #${lastBetInfo.lastContestNum}` : ''}.
+                    </>
+                  ) : lastBetInfo.diffDaysToLastBet === 0 ? (
+                    <>
+                      Última aposta registrada corre <strong className="text-slate-900">hoje ({lastBetInfo.lastDateStr})</strong>
+                      {lastBetInfo.lastContestNum ? ` · Concurso #${lastBetInfo.lastContestNum}` : ''}.
+                    </>
+                  ) : (
+                    <>
+                      Não há apostas ativas para os próximos sorteios
+                      {lastBetInfo.lastDateStr ? ` (última foi em ${lastBetInfo.lastDateStr})` : ''}.
+                    </>
+                  )}
                 </p>
               </div>
+              <button
+                type="button"
+                onClick={() => setRenewalPopupDismissed(true)}
+                aria-label="Fechar aviso"
+                className="p-2 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
 
-              {todayGames.length === 0 && (
-                <div className="bg-red-50 border border-red-200 rounded-xl p-3 flex items-center gap-2.5 text-xs text-red-900">
-                  <span className="text-lg">🔔</span>
-                  <span>
-                    <strong>Sem jogo feito hoje:</strong> O aplicativo enviará notificações automáticas a cada <strong>2 horas</strong> lembrando de realizar os jogos até que as apostas sejam cadastradas.
-                  </span>
+            <div className="p-5 overflow-y-auto space-y-4">
+              {/* Destaque principal: Quantos jogos fazer nos próximos 10 dias */}
+              <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-4">
+                <div className="flex items-baseline justify-between gap-3 flex-wrap">
+                  <div>
+                    <p className="text-xs font-semibold text-emerald-800">
+                      Jogos para os próximos 10 dias ({nextTenDaysForecast.windowStartFormatted} a {nextTenDaysForecast.windowEndFormatted})
+                    </p>
+                    <div className="flex items-baseline gap-2 mt-1">
+                      <span className="text-3xl font-bold text-slate-900 tabular-nums">
+                        {nextTenDaysForecast.recommendedGamesCount}
+                      </span>
+                      <span className="text-sm font-semibold text-slate-700">
+                        {nextTenDaysForecast.recommendedGamesCount === 1 ? 'concurso válido da Caixa' : 'concursos válidos da Caixa'}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="text-left sm:text-right text-xs text-slate-600 tabular-nums">
+                    {nextTenDaysForecast.validDrawDays.length > 0 && (
+                      <p className="font-semibold text-slate-800">
+                        #{nextTenDaysForecast.validDrawDays[0].contestNumber} ao #{nextTenDaysForecast.validDrawDays[nextTenDaysForecast.validDrawDays.length - 1].contestNumber}
+                      </p>
+                    )}
+                    <p>
+                      {nextTenDaysForecast.skippedDays.length} {nextTenDaysForecast.skippedDays.length === 1 ? 'dia eliminado' : 'dias eliminados'}
+                    </p>
+                  </div>
+                </div>
+
+                {nextTenDaysForecast.avgGamesPerContest > 1 && (
+                  <p className="text-xs text-emerald-900 mt-2 pt-2 border-t border-emerald-200/70 tabular-nums">
+                    Média atual do bolão: <strong>{nextTenDaysForecast.avgGamesPerContest} volantes/concurso</strong> ({nextTenDaysForecast.estimatedTotalFlyers} volantes ao todo para esses {nextTenDaysForecast.recommendedGamesCount} concursos).
+                  </p>
+                )}
+              </div>
+
+              {/* Lista dos dias eliminados pelo calendário da Caixa nos próximos 10 dias */}
+              {nextTenDaysForecast.skippedDays.length > 0 && (
+                <div>
+                  <p className="text-xs font-semibold text-slate-700 mb-2 flex items-center gap-1.5">
+                    <CalendarX className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Dias eliminados nos próximos 10 dias (sem sorteio Caixa)</span>
+                  </p>
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl bg-slate-50/60">
+                    {nextTenDaysForecast.skippedDays.map((day) => (
+                      <div key={day.dateKey} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-slate-800 tabular-nums whitespace-nowrap">
+                          {day.shortDayName} {day.dateFormatted}
+                        </span>
+                        <span className="text-slate-600 text-right truncate">
+                          {day.reason}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 
-              <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
-                {onOpenNewGame && canCreateGames && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onOpenNewGame();
-                    }}
-                    className="flex-1 py-3 px-4 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-black text-xs sm:text-sm rounded-xl shadow-md transition flex items-center justify-center gap-2 cursor-pointer active:scale-95"
-                  >
-                    <span>➕</span>
-                    <span>Subir Apostas Agora</span>
-                  </button>
-                )}
+              {/* Comparativo com ciclo de 10 dias letivos */}
+              <div className="flex items-start gap-2.5 text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl p-3">
+                <CalendarCheck className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                <div className="leading-relaxed">
+                  <span className="font-semibold text-slate-800">Ciclo completo de 10 dias letivos:</span>{' '}
+                  <span className="tabular-nums">
+                    10 concursos (#{nextTenDaysForecast.tenDrawDaysCycle.startContest} ao #{nextTenDaysForecast.tenDrawDaysCycle.endContest}) cobrindo até {nextTenDaysForecast.tenDrawDaysCycle.endDateFormatted} ({nextTenDaysForecast.tenDrawDaysCycle.calendarSpanDays} dias corridos).
+                  </span>
+                </div>
+              </div>
+
+              {todayGames.length === 0 && (
+                <p className="text-xs text-red-800 bg-red-50 border border-red-200 rounded-xl px-3 py-2.5">
+                  <strong>Hoje sem jogo cadastrado:</strong> lembretes automáticos continuam ativos a cada 2 horas até o próximo registro.
+                </p>
+              )}
+            </div>
+
+            <div className="px-5 py-4 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row gap-2 shrink-0">
+              {(isAdmin || canCreateGames) && (
                 <button
                   type="button"
-                  onClick={() => setRenewalPopupDismissed(true)}
-                  className="py-3 px-4 bg-gray-100 hover:bg-gray-200 text-gray-800 font-bold text-xs sm:text-sm rounded-xl border border-gray-300 transition cursor-pointer"
+                  onClick={() => {
+                    setRenewalPopupDismissed(true);
+                    setPlannerPrefill({
+                      startDateStr: nextTenDaysForecast.firstValidDrawDateKey,
+                      startContest: nextTenDaysForecast.firstValidContestNumber
+                    });
+                    setShowTenDayPlanner(true);
+                  }}
+                  className="flex-1 min-h-[44px] py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold text-xs sm:text-sm rounded-xl transition flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
                 >
-                  Lembrar Depois
+                  <CalendarCheck className="w-4 h-4 shrink-0" />
+                  <span>Planejar e Fazer Jogos</span>
                 </button>
-              </div>
+              )}
+              {canCreateGames && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRenewalPopupDismissed(true);
+                    window.dispatchEvent(new CustomEvent('bolao_open_new_game_prefill', {
+                      detail: {
+                        contest: String(nextTenDaysForecast.firstValidContestNumber),
+                        gameDate: nextTenDaysForecast.firstValidDrawDateKey,
+                        monthRef: nextTenDaysForecast.firstValidMonthRef
+                      }
+                    }));
+                  }}
+                  className="min-h-[44px] py-2.5 px-4 bg-white hover:bg-slate-100 text-slate-900 font-semibold text-xs sm:text-sm rounded-xl border border-slate-300 transition flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Plus className="w-4 h-4 shrink-0" />
+                  <span>Cadastrar 1º Jogo</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setRenewalPopupDismissed(true)}
+                className="min-h-[44px] py-2.5 px-4 bg-transparent hover:bg-slate-200/70 text-slate-600 font-medium text-xs sm:text-sm rounded-xl transition cursor-pointer whitespace-nowrap"
+              >
+                Lembrar Depois
+              </button>
             </div>
           </div>
         </div>
@@ -1237,28 +1434,58 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
         />
       )}
 
-      {/* Modal de Comprovante de Aposta */}
-      {selectedReceipt && (
-        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
-          <div className="bg-white p-4 rounded-xl max-w-lg w-full max-h-[90vh] flex flex-col">
-            <div className="flex justify-between items-center mb-3">
-              <h3 className="font-bold text-gray-800 text-sm">Bilhete Oficial da Aposta</h3>
+      {/* Modal de Planejamento dos Próximos 10 Dias Letivos Caixa */}
+      {showTenDayPlanner && (
+        <div className="fixed inset-0 bg-black/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 z-50 animate-in fade-in duration-200">
+          <div className="bg-white rounded-3xl max-w-3xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden border border-slate-200">
+            <div className="px-4 sm:px-5 py-3.5 bg-gradient-to-r from-emerald-700 to-teal-800 text-white flex items-center justify-between shrink-0">
+              <div>
+                <h3 className="font-black text-sm sm:text-base tracking-tight">
+                  Planejador Caixa • Próximos 10 Dias Letivos
+                </h3>
+                <p className="text-[11px] text-emerald-100 font-medium">
+                  Organize os concursos do ciclo eliminando feriados e dias sem sorteio
+                </p>
+              </div>
               <button
-                onClick={() => setSelectedReceipt(null)}
-                className="text-gray-500 hover:text-gray-800 font-bold p-1 cursor-pointer"
+                type="button"
+                onClick={() => {
+                  setShowTenDayPlanner(false);
+                  setPlannerPrefill(null);
+                }}
+                className="px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-white cursor-pointer transition"
               >
                 ✕ Fechar
               </button>
             </div>
-            <div className="overflow-auto flex-1 flex items-center justify-center bg-gray-100 rounded-lg p-2">
-              <img
-                src={selectedReceipt}
-                alt="Comprovante da aposta"
-                className="max-h-[70vh] object-contain rounded"
+            <div className="p-4 sm:p-5 overflow-y-auto flex-1">
+              <TenDayGamePlanner
+                compact
+                initialStartDateStr={plannerPrefill?.startDateStr}
+                initialStartContest={plannerPrefill?.startContest}
+                onSelectDayForNewGame={(prefill) => {
+                  setShowTenDayPlanner(false);
+                  setPlannerPrefill(null);
+                  window.dispatchEvent(new CustomEvent('bolao_open_new_game_prefill', { detail: prefill }));
+                }}
               />
             </div>
           </div>
         </div>
+      )}
+
+      {/* Modal Completo: Imagem do Bilhete Oficial & PDF do Resultado */}
+      {selectedTicketModal && (
+        <TicketAndResultModal
+          game={selectedTicketModal.game}
+          initialTab={selectedTicketModal.initialTab}
+          canEdit={isAdminOrCounselor || canCreateGames}
+          onClose={() => setSelectedTicketModal(null)}
+          onOpenAiBatchUpload={() => {
+            setSelectedTicketModal(null);
+            window.dispatchEvent(new CustomEvent('bolao_open_new_game_prefill', { detail: { mode: 'result' } }));
+          }}
+        />
       )}
 
       {/* Confirmação de Exclusão */}
@@ -1695,13 +1922,26 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
               </div>
 
               <div className="grid grid-cols-2 sm:flex sm:items-center gap-1.5 sm:gap-2 flex-wrap w-full sm:w-auto">
-                {onOpenNewGame && canCreateGames && (
+                {onOpenNewGame && (canCreateGames || isAdminOrCounselor) && (
                   <button
                     onClick={onOpenNewGame}
                     className="text-xs font-black text-white bg-purple-700 hover:bg-purple-800 border border-purple-600 px-2.5 py-1.5 rounded-xl flex items-center justify-center gap-1 cursor-pointer transition shadow-2xs active:scale-95"
-                    title="Adicionar uma nova aposta de forma manual ou lendo foto do bilhete"
+                    title="Adicionar nova aposta (foto/manual) ou subir resultados (PDF/imagem com IA)"
                   >
                     <span>➕</span> <span className="truncate">Adicionar Aposta</span>
+                  </button>
+                )}
+                {(isAdmin || canCreateGames) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlannerPrefill(null);
+                      setShowTenDayPlanner(true);
+                    }}
+                    className="text-xs font-black text-emerald-800 hover:text-emerald-950 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 px-2.5 py-1.5 rounded-xl flex items-center justify-center gap-1 cursor-pointer transition shadow-2xs active:scale-95"
+                    title="Planejar os concursos dos próximos 10 dias letivos da Caixa (eliminando feriados e dias sem sorteio)"
+                  >
+                    <span>🗓️</span> <span className="truncate">Planejar 10 Dias</span>
                   </button>
                 )}
                 <button
@@ -1750,7 +1990,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
                       <span>⏳</span> Ver Apostas Futuras ({futureGames.length})
                     </button>
                   )}
-                  {onOpenNewGame && canCreateGames && (
+                  {onOpenNewGame && (canCreateGames || isAdminOrCounselor) && (
                     <button
                       onClick={onOpenNewGame}
                       className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer active:scale-95 flex items-center gap-1.5"
@@ -2065,10 +2305,23 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
 
                                 {game.receiptURL && (
                                   <button
-                                    onClick={() => setSelectedReceipt(game.receiptURL)}
+                                    onClick={() => setSelectedTicketModal({ game, initialTab: 'ticket' })}
                                     className="text-xs text-blue-600 hover:text-blue-800 font-bold underline cursor-pointer whitespace-nowrap"
                                   >
                                     Ver Bilhete
+                                  </button>
+                                )}
+                                {(hitsInfo.isWinner || Number(game.resultPdfPrizeAmount || 0) > 0) && (
+                                  <button
+                                    onClick={() => setSelectedTicketModal({ game, initialTab: 'result_pdf' })}
+                                    className="text-xs text-emerald-700 hover:text-emerald-900 font-bold underline cursor-pointer whitespace-nowrap"
+                                    title={
+                                      game.resultPdfUrl
+                                        ? 'Ver resultado anexado a este bilhete premiado'
+                                        : 'Ver ou anexar o resultado deste bilhete premiado'
+                                    }
+                                  >
+                                    Ver Resultado
                                   </button>
                                 )}
                                 {isAdminOrCounselor && (

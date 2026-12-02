@@ -69,6 +69,13 @@
         "receiptFileName": { "type": "string" },
         "receiptTimestamp": { "type": "number" },
         "processedAt": { "type": "number" },
+        "resultPdfUrl": { "type": "string" },
+        "resultPdfName": { "type": "string" },
+        "resultPdfMimeType": { "type": "string" },
+        "resultPdfSummary": { "type": "string" },
+        "resultPdfHitsCount": { "type": "number" },
+        "resultPdfPrizeAmount": { "type": "number" },
+        "resultPdfAttachedAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string" }
       },
       "required": ["poolId", "numbers"]

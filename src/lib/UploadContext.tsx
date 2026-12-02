@@ -1,14 +1,22 @@
 import React, { createContext, useContext, useState, useCallback } from 'react';
 import { collection, addDoc, getDocs, query, where, serverTimestamp, Timestamp, orderBy, limit, getDoc, doc, writeBatch } from 'firebase/firestore';
 import { Capacitor } from '@capacitor/core';
-import { db, isQuotaError } from './firebase';
+import { db, isQuotaError, isAIStudioPreview } from './firebase';
+import { addPreviewSandboxGames, getPreviewSandboxGames } from './previewSandbox';
 import { useToast } from '../components/NotificationManager';
 import { usePool } from './PoolContext';
 import { LOTOFACIL_PRICES, MEGASENA_PRICES } from './prizes';
 import { getApiUrl, safeFetchJson } from './apiHelper';
 import { getValidDrawSequence, getNextDrawDate, formatDateToYYYYMMDD } from './drawCalendar';
 import { logSystemError } from './systemErrorLogger';
-import { compressImage, getBase64Size } from './imageUtils';
+import {
+  compressImage,
+  getBase64Size,
+  inferImageMimeType,
+  isAnyImageFile,
+  isPdfFile,
+  readFileAsDataUrl
+} from './imageUtils';
 
 export interface QueueItem {
   id: string;
@@ -170,7 +178,7 @@ const formatElapsedTimeBR = (elapsedMs: number): string => {
 
 const performClientSideOcr = async (base64Image: string, apiKey: string): Promise<any> => {
   const cleanBase64 = base64Image.replace(/^data:[^;]+;base64,/, '').trim();
-  const modelsToTry = ['gemini-3.1-flash-lite', 'gemini-flash-latest'];
+  const modelsToTry = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
   let lastError: any = null;
 
   const prompt = `Extraia com 100% de exatidão todas as dezenas e informações deste comprovante da Caixa (Lotofácil ou Mega-Sena) em JSON estrito:
@@ -350,6 +358,10 @@ const extractSignaturesAndRecentHashes = (
 };
 
 export const getExistingSignatures = async (poolId?: string): Promise<Set<string>> => {
+  if (isAIStudioPreview) {
+    const sandboxGames = getPreviewSandboxGames().filter((g) => !poolId || g.poolId === poolId);
+    return extractSignaturesAndRecentHashes(sandboxGames.map((g) => ({ data: () => g }))).signatures;
+  }
   try {
     const q = poolId
       ? query(collection(db, 'games'), where('poolId', '==', poolId))
@@ -523,28 +535,47 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
 
       updateItem(item.id, { status: 'compressing', progress: 25, message: 'Preparando imagem para envio...' });
 
-      // 1. Processamento e Compressão (se for imagem)
+      // 1. Processamento e Compressão (suporta qualquer formato de imagem/foto ou PDF)
       let base64Data = '';
       let mimeType = item.file?.type || 'image/jpeg';
 
-      if (item.file && item.file.type.startsWith('image/')) {
+      if (item.file && isAnyImageFile(item.file)) {
         try {
           base64Data = await compressImage(item.file, 1024, 0.6);
           mimeType = 'image/jpeg';
         } catch (compressErr) {
-          console.warn('Falha na compressão, tentando envio direto:', compressErr);
-          const reader = new FileReader();
-          base64Data = await new Promise((resolve) => {
-            reader.onloadend = () => resolve(String(reader.result || ''));
-            reader.readAsDataURL(item.file!);
-          });
+          console.warn('Falha na compressão local, tentando normalização no servidor:', compressErr);
+          const rawDataUrl = await readFileAsDataUrl(item.file);
+          const inferred = inferImageMimeType(item.file);
+          try {
+            const normRes = await safeFetchJson<{ success: boolean; dataUrl?: string; mimeType?: string }>(
+              getApiUrl('/api/lotofacil/normalize-image'),
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  imageBase64: rawDataUrl,
+                  fileName: item.file.name,
+                  mimeType: inferred
+                })
+              },
+              30000
+            );
+            if (normRes.success && normRes.data?.dataUrl) {
+              base64Data = normRes.data.dataUrl;
+              mimeType = normRes.data.mimeType || 'image/jpeg';
+            } else {
+              base64Data = rawDataUrl;
+              mimeType = inferred;
+            }
+          } catch {
+            base64Data = rawDataUrl;
+            mimeType = inferred;
+          }
         }
       } else if (item.file) {
-        const reader = new FileReader();
-        base64Data = await new Promise((resolve) => {
-          reader.onloadend = () => resolve(String(reader.result || ''));
-          reader.readAsDataURL(item.file!);
-        });
+        base64Data = await readFileAsDataUrl(item.file);
+        mimeType = isPdfFile(item.file) ? 'application/pdf' : (item.file.type || 'application/octet-stream');
       }
 
       if (!base64Data) throw new Error('Falha ao processar arquivo');
@@ -626,7 +657,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
               40000 // 40s para conexões lentas ou lotes grandes
             );
 
-            if (fetchRes.success) {
+            if (fetchRes.success || fetchRes.status === 429 || fetchRes.status === 403) {
               break;
             }
 
@@ -636,7 +667,6 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
                 message: `Reconectando (${attempt}/${maxRetries})...`,
                 progress: 40 + (attempt * 5)
               });
-              // Sem delay artificial para retentativa ultra-rápida
             }
           } catch (e: any) {
             console.error(`[UploadQueue] Erro inesperado na tentativa ${attempt}:`, e);
@@ -652,6 +682,12 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       if (!fetchRes || !fetchRes.success || !fetchRes.data?.success || !fetchRes.data?.games?.length) {
         const rawNotice = fetchRes?.data?.message || fetchRes?.message || 'Nenhuma dezena válida';
         const noticeMsg = formatErrorMessage(rawNotice);
+        if (fetchRes?.status === 429 || noticeMsg === 'LIMITE DE REQUISIÇÕES (IA)') {
+          addToast(
+            'Limite de requisições da IA (Gemini) atingido. Verifique a chave/faturamento em Settings > Secrets ou tente novamente em instantes.',
+            'warning'
+          );
+        }
         updateItem(item.id, { status: 'error', progress: 100, message: noticeMsg, durationMs: Date.now() - startTime });
         return false;
       }
@@ -710,6 +746,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       let duplicateCount = 0;
       const batch = writeBatch(db);
       let batchCount = 0;
+      const previewGamesPayloads: any[] = [];
 
       // Prioritize IA extraction for Teimosinha if present, otherwise fall back to manual options
       const isTeim = typeof data.isTeimosinha === 'boolean' 
@@ -750,8 +787,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
               duplicateCount++;
             } else {
               const sig = `contest::${currentContestNum}::${numbersKey}`;
-              const newGameRef = doc(collection(db, 'games'));
-              batch.set(newGameRef, {
+              const payload = {
                 poolId,
                 numbers: gameNums,
                 numbersKey,
@@ -767,15 +803,22 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
                 receiptTimestamp: fileTimestamp,
                 processedAt: Date.now(),
                 createdAt: serverTimestamp(),
-              });
+              };
+
+              if (isAIStudioPreview) {
+                previewGamesPayloads.push(payload);
+              } else {
+                const newGameRef = doc(collection(db, 'games'));
+                batch.set(newGameRef, payload);
+                batchCount++;
+                if (batchCount >= 450) {
+                  await batch.commit();
+                  batchCount = 0;
+                }
+              }
+
               savedCount++;
               existingSigs.add(sig);
-              batchCount++;
-
-              if (batchCount >= 450) {
-                await batch.commit();
-                batchCount = 0;
-              }
             }
           }
         } else {
@@ -798,8 +841,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
             duplicateCount++;
           } else {
             const sig = startContestNum > 0 ? `contest::${startContestNum}::${numbersKey}` : `date::${dateStr}::${numbersKey}`;
-            const newGameRef = doc(collection(db, 'games'));
-            batch.set(newGameRef, {
+            const payload = {
               poolId,
               numbers: gameNums,
               numbersKey,
@@ -815,20 +857,31 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
               receiptTimestamp: fileTimestamp,
               processedAt: Date.now(),
               createdAt: serverTimestamp(),
-            });
+            };
+
+            if (isAIStudioPreview) {
+              previewGamesPayloads.push(payload);
+            } else {
+              const newGameRef = doc(collection(db, 'games'));
+              batch.set(newGameRef, payload);
+              batchCount++;
+              if (batchCount >= 450) {
+                await batch.commit();
+                batchCount = 0;
+              }
+            }
+
             savedCount++;
             existingSigs.add(sig);
-            batchCount++;
-
-            if (batchCount >= 450) {
-              await batch.commit();
-              batchCount = 0;
-            }
           }
         }
       }
 
-      if (batchCount > 0) {
+      if (isAIStudioPreview) {
+        if (previewGamesPayloads.length > 0) {
+          addPreviewSandboxGames(previewGamesPayloads);
+        }
+      } else if (batchCount > 0) {
         await batch.commit();
       }
 
@@ -842,24 +895,26 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
 
       // Calculate hits against latest official result if available
       let hitsSummary = '';
-      try {
-        const resultsCol = isMegaSena ? 'megasena_results' : 'lotofacil_results';
-        const qResults = query(collection(db, resultsCol), orderBy('contest', 'desc'), limit(1));
-        const resSnap = await getDocs(qResults);
-        if (!resSnap.empty) {
-          const official = resSnap.docs[0].data();
-          const drawn = Array.isArray(official.numbers) ? official.numbers.map(Number) : [];
-          if (drawn.length > 0) {
-            const firstGameHits = validGames[0].filter((n: number) => drawn.includes(n)).length;
-            if (validGames.length === 1) {
-              hitsSummary = ` (${firstGameHits} acertos no Concurso ${official.contest})`;
-            } else {
-              hitsSummary = ` (${validGames.length} jogos conferidos)`;
+      if (!isAIStudioPreview) {
+        try {
+          const resultsCol = isMegaSena ? 'megasena_results' : 'lotofacil_results';
+          const qResults = query(collection(db, resultsCol), orderBy('contest', 'desc'), limit(1));
+          const resSnap = await getDocs(qResults);
+          if (!resSnap.empty) {
+            const official = resSnap.docs[0].data();
+            const drawn = Array.isArray(official.numbers) ? official.numbers.map(Number) : [];
+            if (drawn.length > 0) {
+              const firstGameHits = validGames[0].filter((n: number) => drawn.includes(n)).length;
+              if (validGames.length === 1) {
+                hitsSummary = ` (${firstGameHits} acertos no Concurso ${official.contest})`;
+              } else {
+                hitsSummary = ` (${validGames.length} jogos conferidos)`;
+              }
             }
           }
+        } catch (e) {
+          console.warn('Could not fetch results for immediate comparison:', e);
         }
-      } catch (e) {
-        console.warn('Could not fetch results for immediate comparison:', e);
       }
 
       let finalMessage = '';
@@ -960,6 +1015,14 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
   const [signaturesCache, setSignaturesCache] = useState<Set<string> | null>(null);
 
   const loadBatchSignaturesAndHashes = useCallback(async (poolId?: string): Promise<Set<string>> => {
+    if (isAIStudioPreview) {
+      const sandboxGames = getPreviewSandboxGames().filter((g) => !poolId || g.poolId === poolId);
+      const { signatures, recentHashes } = extractSignaturesAndRecentHashes(
+        sandboxGames.map((g) => ({ data: () => g }))
+      );
+      syncProcessedStoreFromRecords(recentHashes);
+      return signatures;
+    }
     try {
       const q = poolId
         ? query(collection(db, 'games'), where('poolId', '==', poolId))

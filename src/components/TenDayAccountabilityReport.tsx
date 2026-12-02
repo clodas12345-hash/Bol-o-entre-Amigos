@@ -5,6 +5,7 @@ import { getCorrectGameCost } from '../lib/prizes';
 import { formatFirstAndLastName } from '../lib/formatters';
 import { usePool } from '../lib/PoolContext';
 import { useToast } from './NotificationManager';
+import TenDayGamePlanner from './TenDayGamePlanner';
 
 export default function TenDayAccountabilityReport() {
   const { setIsQuotaExceeded, activePool } = usePool();
@@ -23,6 +24,7 @@ export default function TenDayAccountabilityReport() {
   
   // Decêndio: '1' (Dias 1 a 10), '2' (Dias 11 a 20), '3' (Dias 21 a 31), 'all' (Mês todo)
   const [selectedDecendio, setSelectedDecendio] = useState<'1' | '2' | '3' | 'all'>('1');
+  const [activeSection, setActiveSection] = useState<'report' | 'planner'>('report');
 
   useEffect(() => {
     const loadData = async () => {
@@ -266,6 +268,37 @@ export default function TenDayAccountabilityReport() {
         <span className="text-slate-400 group-open:rotate-180 transition-transform">▼</span>
       </summary>
       <div className="space-y-6 pt-4">
+        <div className="flex items-center gap-1 p-1 bg-slate-800 rounded-xl border border-slate-700 self-start w-full sm:w-auto">
+          <button
+            type="button"
+            onClick={() => setActiveSection('report')}
+            className={`flex-1 sm:flex-initial px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer ${
+              activeSection === 'report'
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            Prestação de Contas
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSection('planner')}
+            className={`flex-1 sm:flex-initial px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer ${
+              activeSection === 'planner'
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            Planejar Próximos 10 Dias Letivos
+          </button>
+        </div>
+
+        {activeSection === 'planner' ? (
+          <div className="text-slate-900">
+            <TenDayGamePlanner />
+          </div>
+        ) : (
+          <>
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800 pb-4">
           <div>
             <p className="text-sm text-slate-400">
@@ -430,6 +463,8 @@ export default function TenDayAccountabilityReport() {
             </div>
           </div>
         </div>
+          </>
+        )}
       </div>
     </details>
   );

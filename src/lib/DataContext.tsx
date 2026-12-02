@@ -4,6 +4,8 @@ import { db, isQuotaError, isNativeApk } from './firebase';
 import { usePool } from './PoolContext';
 import { usePermissions } from './PermissionsContext';
 import { useToast } from '../components/NotificationManager';
+import { fetchLotteryResultDirectly } from './apiHelper';
+import { getPreviewSandboxGames, subscribePreviewSandboxGames } from './previewSandbox';
 
 export interface CollectionCapacity {
   key: string;
@@ -40,7 +42,7 @@ const DataContext = createContext<DataContextType | undefined>(undefined);
 export function DataProvider({ children, userId }: { children: React.ReactNode; userId?: string }) {
   const [games, setGames] = useState<any[]>(() => {
     if (!isNativeApk) {
-      // Regra estrita: Preview nunca acessa banco nem dados locais.
+      // No Web Preview, limpa cache espelho do APK mas preserva a sandbox local de testes
       try {
         localStorage.removeItem('bolao_cache_games');
         localStorage.removeItem('bolao_cache_members');
@@ -49,7 +51,7 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
         localStorage.removeItem('bolao_cache_payments');
         localStorage.removeItem('bolao_cache_latest_result');
       } catch {}
-      return [];
+      return getPreviewSandboxGames();
     }
     try {
       const cached = localStorage.getItem('bolao_cache_games');
@@ -99,10 +101,12 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
   // 1. Monitoramento de JOGOS (Geral ou por Pool) - LIMITE 10.000
   useEffect(() => {
     if (!isNativeApk) {
-      setGames([]);
-      setGamesReady(true);
       setIsSyncing(false);
-      return;
+      setGamesReady(true);
+      return subscribePreviewSandboxGames((list) => {
+        setGames(list);
+        setGamesReady(true);
+      });
     }
     if (!userId) return;
     
@@ -199,6 +203,37 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
 
   // 3. Monitoramento de RESULTADOS (Lotofácil e Mega-Sena) - LIMITE 10.000
   useEffect(() => {
+    if (!isNativeApk) {
+      let active = true;
+      const upsertResult = (setter: React.Dispatch<React.SetStateAction<any[]>>, item: any) => {
+        if (!item || !Number(item.contest)) return;
+        setter((prev) => {
+          const filtered = prev.filter((r) => Number(r.contest) !== Number(item.contest));
+          return [item, ...filtered].sort((a, b) => Number(b.contest) - Number(a.contest));
+        });
+      };
+
+      const onLotoSynced = (ev: Event) => upsertResult(setLotofacilResults, (ev as CustomEvent)?.detail);
+      const onMegaSynced = (ev: Event) => upsertResult(setMegasenaResults, (ev as CustomEvent)?.detail);
+      window.addEventListener('bolao_lottery_result_synced', onLotoSynced);
+      window.addEventListener('bolao_mega_result_synced', onMegaSynced);
+
+      Promise.all([
+        fetchLotteryResultDirectly('lotofacil', 'latest').catch(() => null),
+        fetchLotteryResultDirectly('megasena', 'latest').catch(() => null)
+      ]).then(([loto, mega]) => {
+        if (!active) return;
+        if (loto) upsertResult(setLotofacilResults, loto);
+        if (mega) upsertResult(setMegasenaResults, mega);
+      });
+
+      return () => {
+        active = false;
+        window.removeEventListener('bolao_lottery_result_synced', onLotoSynced);
+        window.removeEventListener('bolao_mega_result_synced', onMegaSynced);
+      };
+    }
+
     if (!userId) return;
 
     const qLoto = query(collection(db, 'lotofacil_results'), orderBy('contest', 'desc'), limit(MAX_STORAGE_LIMIT));

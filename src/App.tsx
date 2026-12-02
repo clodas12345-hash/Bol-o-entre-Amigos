@@ -60,6 +60,7 @@ import PoolSelector from './components/PoolSelector';
 import NotificationBell from './components/NotificationBell';
 import { PoolProvider, usePool } from './lib/PoolContext';
 import { DataProvider } from './lib/DataContext';
+import { clearPreviewSandboxGames } from './lib/previewSandbox';
 import { UploadProvider, useUpload } from './lib/UploadContext';
 import { PermissionsProvider, usePermissions } from './lib/PermissionsContext';
 import { PendingRequestsProvider, usePendingRequests } from './lib/PendingRequestsContext';
@@ -847,9 +848,19 @@ function Layout({ children, user, userData, isAdmin, onSignOut, onUpdateUserData
       className="h-dvh overflow-hidden flex flex-col bg-gray-50 text-gray-800 selection:bg-blue-600 selection:text-white"
     >
       {isAIStudioPreview && (
-        <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white text-[11px] sm:text-xs font-semibold px-3 py-1.5 text-center shrink-0 flex items-center justify-center gap-2 z-50 border-b border-indigo-500/30 shadow-xs">
-          <span className="text-amber-400 font-bold">🔒 Regra Ativa:</span>
-          <span className="text-gray-200">Preview 100% desconectado da nuvem e sem dados locais. Banco oficial ativo exclusivamente no APK.</span>
+        <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white text-[11px] sm:text-xs font-semibold px-3 py-1.5 text-center shrink-0 flex items-center justify-center gap-2 flex-wrap z-50 border-b border-indigo-500/30 shadow-xs">
+          <span className="text-amber-400 font-bold">🧪 Modo Preview (Testes Locais):</span>
+          <span className="text-gray-200">Jogos, fotos e PDFs salvos localmente para teste sem alterar o banco oficial do APK.</span>
+          <button
+            type="button"
+            onClick={() => {
+              clearPreviewSandboxGames();
+              addToast('Jogos e comprovantes de teste limpos do Preview.', 'info');
+            }}
+            className="px-2 py-0.5 bg-white/10 hover:bg-white/20 border border-white/20 rounded-md text-[10px] font-bold text-amber-300 cursor-pointer transition"
+          >
+            Limpar Testes
+          </button>
         </div>
       )}
       {!hideHeader && (
@@ -1450,8 +1461,24 @@ export default function App() {
   };
   const [showPaymentModal, setShowPaymentModal] = useState(false);
   const [showNewGameModal, setShowNewGameModal] = useState(false);
+  const [newGamePrefill, setNewGamePrefill] = useState<{ contest?: string; gameDate?: string; monthRef?: string; mode?: 'bet' | 'result' } | null>(null);
   const [showHowToUseModal, setShowHowToUseModal] = useState(false);
   const [showEditProfileModal, setShowEditProfileModal] = useState(false);
+
+  useEffect(() => {
+    const handleOpenPrefilledNewGame = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail || {};
+      setNewGamePrefill({
+        contest: detail.contest ? String(detail.contest) : undefined,
+        gameDate: detail.gameDate ? String(detail.gameDate) : undefined,
+        monthRef: detail.monthRef ? String(detail.monthRef) : undefined,
+        mode: detail.mode === 'result' ? 'result' : 'bet'
+      });
+      setShowNewGameModal(true);
+    };
+    window.addEventListener('bolao_open_new_game_prefill', handleOpenPrefilledNewGame);
+    return () => window.removeEventListener('bolao_open_new_game_prefill', handleOpenPrefilledNewGame);
+  }, []);
 
   const { addToast } = useToast();
 
@@ -1893,7 +1920,18 @@ export default function App() {
                   {/* Modais do Sistema */}
                   {showHowToUseModal && <HowToUseModal onClose={() => setShowHowToUseModal(false)} />}
                   {showPaymentModal && <PaymentModal onClose={() => setShowPaymentModal(false)} />}
-                  {showNewGameModal && <NewGameModal onClose={() => setShowNewGameModal(false)} />}
+                  {showNewGameModal && (
+                    <NewGameModal
+                      initialContest={newGamePrefill?.contest}
+                      initialDate={newGamePrefill?.gameDate}
+                      initialMonthRef={newGamePrefill?.monthRef}
+                      initialMode={newGamePrefill?.mode}
+                      onClose={() => {
+                        setShowNewGameModal(false);
+                        setNewGamePrefill(null);
+                      }}
+                    />
+                  )}
                   {showEditProfileModal && (
                     <EditProfileModal
                       user={activeUser}

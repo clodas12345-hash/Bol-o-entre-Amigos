@@ -1,7 +1,7 @@
-import { useState, useEffect } from 'react';
-import { collection, doc, updateDoc, getDoc, getDocs, query, where, setDoc, addDoc, deleteDoc, serverTimestamp, arrayUnion } from 'firebase/firestore';
+import { useState, useEffect, useMemo } from 'react';
+import { collection, doc, updateDoc, getDoc, getDocs, query, where, setDoc, addDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
 import { db, isQuotaError, auth } from '../lib/firebase';
-import { formatFirstAndLastName, getWhatsAppCobrarUrl, calculatePendingMonths, isMemberActiveInMonth, normalizeBrazilianPhoneDigits } from '../lib/formatters';
+import { formatFirstAndLastName, formatPhoneDisplay, getWhatsAppCobrarUrl, calculatePendingMonths, isMemberActiveInMonth, normalizeBrazilianPhoneDigits } from '../lib/formatters';
 import { useToast } from './NotificationManager';
 import PixPaymentArea from './PixPaymentArea';
 import { PixConfig, DEFAULT_PIX_CONFIG } from '../lib/pix';
@@ -10,6 +10,21 @@ import { usePermissions } from '../lib/PermissionsContext';
 import { useData } from '../lib/DataContext';
 import PaymentDetailsModal from './PaymentDetailsModal';
 import PaymentThankYouWhatsAppModal, { PaymentThankYouPayload } from './PaymentThankYouWhatsAppModal';
+import {
+  Search,
+  ChevronLeft,
+  ChevronRight,
+  QrCode,
+  Check,
+  Clock,
+  Eye,
+  Receipt,
+  MessageCircle,
+  ChevronDown,
+  X,
+  Calendar,
+  Users
+} from 'lucide-react';
 
 export default function DetailedFinancialReport() {
   const { setIsQuotaExceeded } = usePool();
@@ -26,6 +41,7 @@ export default function DetailedFinancialReport() {
   const [filterYear, setFilterYear] = useState(new Date().getFullYear());
   const [showAllTime, setShowAllTime] = useState(false);
   const [showPendingOnly, setShowPendingOnly] = useState(false);
+  const [searchTerm, setSearchTerm] = useState('');
 
   const { addToast } = useToast();
 
@@ -68,8 +84,7 @@ export default function DetailedFinancialReport() {
         try {
           const qReceipts = query(collection(db, 'pending_receipts'), where('status', '==', 'pending'));
           const receiptsSnap = await getDocs(qReceipts);
-          const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
-          
+
           const matchingPending = receiptsSnap.docs.find(d => {
             const data = d.data();
             const sameUser = (data.userId && (data.userId === member.id || data.userId === member.uid));
@@ -158,7 +173,6 @@ export default function DetailedFinancialReport() {
           amount
         });
       }
-
     } catch (err) {
       console.error('Erro ao atualizar status do pagamento:', err);
       if (isQuotaError(err)) {
@@ -196,7 +210,6 @@ export default function DetailedFinancialReport() {
 
   const [openChargeMenu, setOpenChargeMenu] = useState<string | null>(null);
 
-  // Efeito para fechar menu ao clicar fora
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
       const target = event.target as HTMLElement;
@@ -208,89 +221,141 @@ export default function DetailedFinancialReport() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [openChargeMenu]);
 
-  const report = members
-    .filter(member => {
-      if (member.rejected === true || member.status === 'recusado') return false;
+  const baseReport = useMemo(() => {
+    return members
+      .filter(member => {
+        if (member.rejected === true || member.status === 'recusado') return false;
 
-      const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
-      const allMemberPayments = payments.filter(p =>
-        p.userId === member.id ||
-        p.userId === member.uid ||
-        (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)
-      );
-      const filteredPayments = showAllTime 
-        ? allMemberPayments 
-        : allMemberPayments.filter(p => p.month === monthKey);
+        const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
+        const allMemberPayments = payments.filter(p =>
+          p.userId === member.id ||
+          p.userId === member.uid ||
+          (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)
+        );
+        const filteredPayments = showAllTime
+          ? allMemberPayments
+          : allMemberPayments.filter(p => p.month === monthKey);
 
-      // Aplica filtro de pendentes se ativado (apenas participantes sem pagamento no período)
-      if (showPendingOnly && filteredPayments.length > 0) return false;
+        if (showPendingOnly && filteredPayments.length > 0) return false;
+        if (filteredPayments.length > 0) return true;
 
-      // Se possui pagamento registrado para este mês ou no histórico total, sempre exibe!
-      if (filteredPayments.length > 0) return true;
+        if (showAllTime) {
+          return isMemberActiveInMonth(member, monthKey) || allMemberPayments.length > 0;
+        }
 
-      if (showAllTime) {
-        return isMemberActiveInMonth(member, monthKey) || allMemberPayments.length > 0;
-      }
+        return isMemberActiveInMonth(member, monthKey);
+      })
+      .map(member => {
+        const allMemberPayments = payments.filter(p =>
+          p.userId === member.id ||
+          p.userId === member.uid ||
+          (member.phone && p.phone && normalizeBrazilianPhoneDigits(p.phone) === normalizeBrazilianPhoneDigits(member.phone))
+        );
 
-      // No mês selecionado, verifica se o participante estava ativo naquela época
-      return isMemberActiveInMonth(member, monthKey);
-    })
-    .map(member => {
-      const allMemberPayments = payments.filter(p => 
-        p.userId === member.id || 
-        p.userId === member.uid ||
-        (member.phone && p.phone && normalizeBrazilianPhoneDigits(p.phone) === normalizeBrazilianPhoneDigits(member.phone))
-      );
-      
-      // Filtra aportes e total baseado no modo de visualização
-      const filteredPayments = showAllTime 
-        ? allMemberPayments 
-        : allMemberPayments.filter(p => p.month === monthKey);
+        const filteredPayments = showAllTime
+          ? allMemberPayments
+          : allMemberPayments.filter(p => p.month === monthKey);
 
-      const totalInvested = filteredPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
-      
-      // Pagamento específico do mês selecionado
-      const monthPayment = filteredPayments.find(p => p.month === monthKey) || (showAllTime ? null : filteredPayments[0]);
+        const totalInvested = filteredPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+        const monthPayment = filteredPayments.find(p => p.month === monthKey) || (showAllTime ? null : filteredPayments[0]);
 
-      // Último pagamento para exibição e auditoria
-      const sortedAll = [...allMemberPayments].sort((a, b) => {
-        const timeA = a.createdAt?.seconds || (a.createdAt?.toDate ? a.createdAt.toDate().getTime() : 0);
-        const timeB = b.createdAt?.seconds || (b.createdAt?.toDate ? b.createdAt.toDate().getTime() : 0);
-        return timeB - timeA;
+        const sortedAll = [...allMemberPayments].sort((a, b) => {
+          const timeA = a.createdAt?.seconds || (a.createdAt?.toDate ? a.createdAt.toDate().getTime() : 0);
+          const timeB = b.createdAt?.seconds || (b.createdAt?.toDate ? b.createdAt.toDate().getTime() : 0);
+          return timeB - timeA;
+        });
+        const lastPayment = sortedAll[0];
+
+        const quotas = Number(member.quotas) > 0 ? Number(member.quotas) : 1;
+        const isPaid = showAllTime
+          ? member.paymentStatus === 'Pago'
+          : filteredPayments.length > 0;
+
+        const profileReceipt = Array.isArray(member.receipts)
+          ? member.receipts.find((r: any) => r.referenceMonth === monthKey)
+          : null;
+
+        const receiptForMonth = monthPayment?.receiptURL || monthPayment?.receiptUrl || profileReceipt?.imageUrl || (showAllTime ? lastPayment?.receiptURL : null);
+
+        return {
+          ...member,
+          quotas,
+          totalInvested,
+          lastPayment,
+          monthPayment,
+          receiptForMonth,
+          paymentsCount: filteredPayments.length,
+          isPaidInSelectedMonth: isPaid
+        };
+      })
+      .sort((a, b) => {
+        const nameA = (a.displayName || a.name || a.email || '').trim();
+        const nameB = (b.displayName || b.name || b.email || '').trim();
+        return nameA.localeCompare(nameB, 'pt-BR', { sensitivity: 'base' });
       });
-      const lastPayment = sortedAll[0];
+  }, [members, payments, showAllTime, showPendingOnly, monthKey]);
 
-      const quotas = Number(member.quotas) > 0 ? Number(member.quotas) : 1;
-      const isPaid = showAllTime 
-        ? member.paymentStatus === 'Pago'
-        : filteredPayments.length > 0;
-
-      // Comprovante correspondente ao mês de referência atual
-      const profileReceipt = Array.isArray(member.receipts)
-        ? member.receipts.find((r: any) => r.referenceMonth === monthKey)
-        : null;
-
-      const receiptForMonth = monthPayment?.receiptURL || monthPayment?.receiptUrl || profileReceipt?.imageUrl || (showAllTime ? lastPayment?.receiptURL : null);
-
-      return { 
-        ...member, 
-        quotas, 
-        totalInvested, 
-        lastPayment, 
-        monthPayment,
-        receiptForMonth,
-        paymentsCount: filteredPayments.length,
-        isPaidInSelectedMonth: isPaid
-      };
-    })
-    .sort((a, b) => {
-      const nameA = (a.displayName || a.name || a.email || '').trim();
-      const nameB = (b.displayName || b.name || b.email || '').trim();
-      return nameA.localeCompare(nameB, 'pt-BR', { sensitivity: 'base' });
+  const report = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    if (!q) return baseReport;
+    const qDigits = q.replace(/\D/g, '');
+    return baseReport.filter(m => {
+      const name = (m.displayName || m.name || m.email || '').toLowerCase();
+      const phone = (m.phone || '').replace(/\D/g, '');
+      return name.includes(q) || (qDigits.length > 0 && phone.includes(qDigits));
     });
+  }, [baseReport, searchTerm]);
+
+  const summary = useMemo(() => {
+    const totalCount = baseReport.length;
+    const paidCount = baseReport.filter(m => m.isPaidInSelectedMonth).length;
+    const totalAmount = baseReport.reduce((sum, m) => sum + (m.totalInvested || 0), 0);
+    return {
+      totalCount,
+      paidCount,
+      pendingCount: totalCount - paidCount,
+      totalAmount
+    };
+  }, [baseReport]);
+
+  const getInitials = (rawName: string) => {
+    const parts = rawName.trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return 'P';
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+  };
+
+  const openMemberDetails = (m: any, isPaid: boolean) => {
+    const paymentObj = m.monthPayment || m.lastPayment || {
+      id: `payment_${m.id}_${monthKey}`,
+      memberName: m.displayName || m.name || m.email,
+      userId: m.id || m.uid,
+      phone: m.phone,
+      amount: (Number(m.quotas) > 0 ? Number(m.quotas) : 1) * (pixConfig.defaultAmount || 20.00),
+      month: monthKey,
+      status: isPaid ? 'Pago' : 'Pendente',
+      createdAt: m.createdAt,
+      history: m.payment_history || m.history || []
+    };
+    setSelectedPaymentForModal(paymentObj);
+  };
+
+  const registerChargeDay = async (m: any, day: string, whatsappUrl: string) => {
+    setOpenChargeMenu(null);
+    window.open(whatsappUrl, '_blank');
+    try {
+      const colName = m.collectionName || 'users';
+      await updateDoc(doc(db, colName, m.id), {
+        [`charge_history.${monthKey}.d${day}`]: true
+      });
+      addToast(`Cobrança do dia ${day} registrada para ${formatFirstAndLastName(m.displayName || m.email)}!`, 'success');
+    } catch (err) {
+      console.error('Erro ao registrar cobrança:', err);
+    }
+  };
 
   return (
-    <div className="p-1 sm:p-2 bg-white w-full">
+    <div className="w-full space-y-4">
       <PaymentThankYouWhatsAppModal
         data={thankYouModalData}
         payments={payments}
@@ -299,7 +364,7 @@ export default function DetailedFinancialReport() {
 
       {/* Modal Chave PIX & QR Code */}
       {showPixModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 z-50 overflow-y-auto">
+        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 z-50 overflow-y-auto">
           <div className="max-w-md w-full my-4">
             <PixPaymentArea
               onClose={() => setShowPixModal(false)}
@@ -319,264 +384,597 @@ export default function DetailedFinancialReport() {
 
       {/* Modal de Comprovante PIX/Transferência */}
       {selectedReceipt && (
-        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
-          <div className="bg-white p-4 rounded-xl max-w-md w-full max-h-[90vh] flex flex-col shadow-2xl">
-            <div className="flex justify-between items-center mb-3 pb-2 border-b">
-              <h3 className="font-bold text-gray-800 text-sm">Comprovante de Pagamento</h3>
+        <div className="fixed inset-0 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <div className="bg-white p-4 rounded-2xl max-w-md w-full max-h-[90vh] flex flex-col shadow-2xl border border-slate-200">
+            <div className="flex justify-between items-center mb-3 pb-3 border-b border-slate-100">
+              <h3 className="font-semibold text-slate-900 text-sm">Comprovante de Pagamento</h3>
               <button
+                type="button"
                 onClick={() => setSelectedReceipt(null)}
-                className="text-gray-500 hover:text-gray-800 font-bold p-1 text-sm cursor-pointer"
+                className="w-9 h-9 rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition cursor-pointer"
+                aria-label="Fechar comprovante"
               >
-                ✕ Fechar
+                <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="overflow-auto flex-1 flex items-center justify-center bg-gray-50 rounded-lg p-2">
+            <div className="overflow-auto flex-1 flex items-center justify-center bg-slate-50 rounded-xl p-2">
               <img
                 src={selectedReceipt}
-                alt="Comprovante"
-                className="max-h-[70vh] object-contain rounded"
+                alt="Comprovante de pagamento"
+                referrerPolicy="no-referrer"
+                className="max-h-[70vh] object-contain rounded-lg"
               />
             </div>
           </div>
         </div>
       )}
 
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3 bg-gray-50 p-2 rounded-xl border border-gray-150">
-        <div className="flex items-center gap-2 flex-wrap">
-          <h3 className="font-black text-gray-900 text-xs sm:text-sm uppercase tracking-tight">Extrato Financeiro</h3>
-          <div className="h-3.5 w-px bg-gray-300 hidden sm:block"></div>
-          <div className="flex items-center gap-1.5">
+      {/* Cabeçalho e Barra de Controles */}
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h3 className="font-bold text-slate-900 text-base sm:text-lg tracking-tight">
+                Extrato Financeiro
+              </h3>
+            </div>
+            <div className="flex items-center flex-wrap gap-x-2 gap-y-1 text-xs text-slate-500 tabular-nums">
+              <span className="font-medium text-slate-700">{summary.totalCount} participantes</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-medium text-emerald-700">{summary.paidCount} pagos</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-medium text-rose-600">{summary.pendingCount} pendentes</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-semibold text-slate-900">
+                R$ {summary.totalAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+            {!showAllTime && (
+              <div className="flex items-center bg-slate-100 rounded-xl p-1 border border-slate-200/70">
+                <button
+                  type="button"
+                  onClick={handlePrevMonth}
+                  className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-600 hover:text-slate-900 hover:bg-white transition cursor-pointer"
+                  aria-label="Mês anterior"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <span className="px-2.5 text-xs font-semibold text-slate-800 whitespace-nowrap tabular-nums min-w-[112px] text-center">
+                  {monthNames[filterMonth - 1]} {filterYear}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleNextMonth}
+                  className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-600 hover:text-slate-900 hover:bg-white transition cursor-pointer"
+                  aria-label="Próximo mês"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
             <button
-              onClick={() => setShowAllTime(!showAllTime)}
-              className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase transition-all border cursor-pointer ${
-                showAllTime 
-                  ? 'bg-purple-600 text-white border-purple-500' 
-                  : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-100'
-              }`}
+              type="button"
+              onClick={() => setShowPixModal(true)}
+              className="h-10 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs transition flex items-center justify-center gap-2 cursor-pointer shadow-xs active:scale-[0.98] whitespace-nowrap shrink-0"
             >
-              {showAllTime ? '♾️ Tudo' : '📅 Mensal'}
-            </button>
-            <button
-              onClick={() => setShowPendingOnly(!showPendingOnly)}
-              className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase transition-all border cursor-pointer ${
-                showPendingOnly 
-                  ? 'bg-amber-600 text-white border-amber-500' 
-                  : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-100'
-              }`}
-            >
-              {showPendingOnly ? '⏳ Pendentes' : '👤 Todos'}
+              <QrCode className="w-4 h-4" />
+              <span>Chave PIX</span>
             </button>
           </div>
         </div>
 
-        {!showAllTime && (
-          <div className="flex items-center justify-center gap-1.5">
-            <button
-              onClick={handlePrevMonth}
-              className="w-7 h-7 rounded-full bg-white border border-gray-200 flex items-center justify-center text-gray-600 hover:bg-gray-100 transition shadow-2xs cursor-pointer text-xs"
-            >
-              ◀
-            </button>
-            <div className="bg-white border border-gray-200 px-3 py-1 rounded-lg shadow-2xs min-w-[120px] text-center">
-              <span className="text-xs font-black text-gray-800 uppercase tracking-wide">
-                {monthNames[filterMonth - 1]} / {filterYear}
-              </span>
-            </div>
-            <button
-              onClick={handleNextMonth}
-              className="w-7 h-7 rounded-full bg-white border border-gray-200 flex items-center justify-center text-gray-600 hover:bg-gray-100 transition shadow-2xs cursor-pointer text-xs"
-            >
-              ▶
-            </button>
+        {/* Barra de Filtros + Busca */}
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
+          <div className="relative flex-1 sm:max-w-xs">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="Buscar participante ou telefone..."
+              className="w-full h-10 pl-9 pr-8 rounded-xl bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10 focus:border-slate-400 transition"
+            />
+            {searchTerm && (
+              <button
+                type="button"
+                onClick={() => setSearchTerm('')}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 p-1 cursor-pointer"
+                aria-label="Limpar busca"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
-        )}
 
-        <button
-          onClick={() => setShowPixModal(true)}
-          className="bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs px-3 py-1.5 rounded-lg shadow-sm transition flex items-center justify-center gap-1.5 cursor-pointer active:scale-95"
-        >
-          <span>📲</span> Chave PIX
-        </button>
+          <div className="flex items-center gap-2 flex-wrap">
+            {/* Controle Segmentado: Período */}
+            <div className="flex items-center p-1 bg-slate-100 rounded-xl border border-slate-200/70">
+              <button
+                type="button"
+                onClick={() => setShowAllTime(false)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
+                  !showAllTime
+                    ? 'bg-white text-slate-900 shadow-xs font-semibold'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Calendar className="w-3.5 h-3.5" />
+                <span>Mensal</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAllTime(true)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer whitespace-nowrap ${
+                  showAllTime
+                    ? 'bg-white text-slate-900 shadow-xs font-semibold'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <span>Histórico</span>
+              </button>
+            </div>
+
+            {/* Controle Segmentado: Status */}
+            <div className="flex items-center p-1 bg-slate-100 rounded-xl border border-slate-200/70">
+              <button
+                type="button"
+                onClick={() => setShowPendingOnly(false)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
+                  !showPendingOnly
+                    ? 'bg-white text-slate-900 shadow-xs font-semibold'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span>Todos</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowPendingOnly(true)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
+                  showPendingOnly
+                    ? 'bg-amber-600 text-white shadow-xs font-semibold'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Clock className="w-3.5 h-3.5" />
+                <span>Pendentes</span>
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
 
-      <div className="overflow-x-auto border border-gray-200 rounded-xl shadow-2xs relative w-full">
-        <table className="w-full border-separate border-spacing-0 text-xs">
-          <thead>
-            <tr className="bg-gray-100 text-gray-700 font-bold border-b border-gray-200">
-              <th className="py-2 px-1 text-left sticky left-0 bg-gray-100 z-20 shadow-[2px_0_5px_rgba(0,0,0,0.08)] border-r border-b border-gray-200 min-w-[100px] sm:min-w-[115px] max-w-[125px] whitespace-nowrap text-gray-800">
-                Nome
-              </th>
-              <th className="p-3 text-center min-w-[80px] whitespace-nowrap border-b border-gray-200">Cotas</th>
-              <th className="p-3 text-center min-w-[80px] whitespace-nowrap border-b border-gray-200">Aportes</th>
-              <th className="p-3 text-center min-w-[120px] whitespace-nowrap border-b border-gray-200">Total Investido</th>
-              <th className="p-3 text-center min-w-[100px] whitespace-nowrap border-b border-gray-200">Último Mês</th>
-              <th className="p-3 text-center min-w-[110px] whitespace-nowrap border-b border-gray-200">Comprovante</th>
-              <th className="p-3 text-center min-w-[140px] whitespace-nowrap border-b border-gray-200">Status / Ação</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-gray-100">
-            {report.length === 0 ? (
-              <tr>
-                <td colSpan={7} className="text-center py-6 text-gray-500 text-xs">
-                  Nenhum participante encontrado.
-                </td>
-              </tr>
-            ) : (
-              report.map((m, idx) => {
-                const isPaid = m.isPaidInSelectedMonth;
-                const pendingMonths = calculatePendingMonths(m);
-                const currentMonthKey = `${String(filterMonth).padStart(2, '0')}/${filterYear}`;
-                const memberName = m.displayName || m.name || m.email || 'Participante';
-                const whatsappUrl = getWhatsAppCobrarUrl(m.phone, memberName, m.quotas, pixConfig.defaultAmount || 20.00, pixConfig.pixKey || '11953292570', pendingMonths);
-                const isOdd = idx % 2 === 1;
+      {/* Estado Vazio */}
+      {report.length === 0 ? (
+        <div className="rounded-2xl border border-slate-200 bg-slate-50/70 py-10 px-4 text-center space-y-2">
+          <p className="text-sm font-semibold text-slate-700">Nenhum participante encontrado</p>
+          <p className="text-xs text-slate-500">
+            {searchTerm
+              ? 'Tente ajustar o termo pesquisado ou limpar o filtro.'
+              : showPendingOnly
+                ? 'Todos os participantes ativos deste período já estão pagos.'
+                : 'Não há registros ativos para o período selecionado.'}
+          </p>
+          {(searchTerm || showPendingOnly) && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchTerm('');
+                setShowPendingOnly(false);
+              }}
+              className="mt-2 inline-flex items-center px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+            >
+              Limpar filtros
+            </button>
+          )}
+        </div>
+      ) : (
+        <>
+          {/* MOBILE & TABLET VIEW: Lista moderna sem grade quadrada nem rolagem horizontal */}
+          <div className="md:hidden rounded-2xl border border-slate-200/90 bg-white divide-y divide-slate-100 overflow-visible">
+            {report.map((m) => {
+              const isPaid = m.isPaidInSelectedMonth;
+              const pendingMonths = calculatePendingMonths(m);
+              const memberName = formatFirstAndLastName(m.displayName || m.name || m.email);
+              const rawDisplayName = m.displayName || m.name || m.email || 'Participante';
+              const whatsappUrl = getWhatsAppCobrarUrl(
+                m.phone,
+                rawDisplayName,
+                m.quotas,
+                pixConfig.defaultAmount || 20.00,
+                pixConfig.pixKey || '11953292570',
+                pendingMonths
+              );
+              const lastMonthDisplay = showAllTime
+                ? (m.lastPayment?.month || '—')
+                : (isPaid ? monthKey : (m.lastPayment?.month || '—'));
+              const isUpdating = isUpdatingStatus === m.id;
+              const isMenuOpen = openChargeMenu === m.id;
 
-                return (
-                  <tr key={m.id} className={`${isOdd ? 'bg-slate-50' : 'bg-white'} hover:bg-slate-100/80 transition group`}>
-                    <td className={`py-2.5 px-2 font-medium text-gray-800 sticky left-0 z-10 shadow-[2px_0_5px_rgba(0,0,0,0.08)] border-r border-b border-gray-150 min-w-[130px] sm:min-w-[145px] whitespace-nowrap ${isOdd ? 'bg-slate-50 group-hover:bg-slate-100' : 'bg-white group-hover:bg-slate-100'}`}>
-                      <div className="font-black text-gray-900 text-xs sm:text-sm tracking-tight">{formatFirstAndLastName(m.displayName || m.name || m.email)}</div>
-                      {m.phone && <span className="text-[10px] text-gray-400 font-mono block mt-0.5">{m.phone}</span>}
-                    </td>
-                    <td className="p-3 text-center whitespace-nowrap">
-                      <span className="bg-amber-100 text-amber-900 font-black text-xs px-2.5 py-1 rounded-full border border-amber-200 inline-block">
-                        {m.quotas} {m.quotas > 1 ? 'cotas' : 'cota'}
-                      </span>
-                    </td>
-                    <td className="p-3 text-center text-gray-600 font-semibold whitespace-nowrap">
-                      {m.paymentsCount}x
-                    </td>
-                    <td className="p-3 text-center font-bold text-emerald-700 whitespace-nowrap text-sm">
-                      R$ {(m.totalInvested || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                    </td>
-                    <td className="p-3 text-center text-gray-600 font-medium whitespace-nowrap">
-                      {showAllTime 
-                        ? (m.lastPayment?.month || '-') 
-                        : (isPaid ? monthKey : (m.lastPayment?.month || '-'))}
-                    </td>
-                    <td className="p-3 text-center whitespace-nowrap">
-                      <div className="flex flex-col items-center gap-1">
-                        {m.receiptForMonth && (
-                          <button
-                            onClick={() => setSelectedReceipt(m.receiptForMonth)}
-                            className="text-xs text-blue-600 hover:text-blue-800 font-bold underline cursor-pointer flex items-center gap-1"
-                            title={`Visualizar comprovante referente a ${showAllTime ? (m.lastPayment?.month || '') : monthKey}`}
-                          >
-                            <span>🖼️</span> Ver PIX
-                          </button>
-                        )}
-                        <button
-                          onClick={() => {
-                            const paymentObj = m.monthPayment || m.lastPayment || {
-                              id: `payment_${m.id}_${monthKey}`,
-                              memberName: m.displayName || m.name || m.email,
-                              userId: m.id || m.uid,
-                              phone: m.phone,
-                              amount: (Number(m.quotas) > 0 ? Number(m.quotas) : 1) * (pixConfig.defaultAmount || 20.00),
-                              month: monthKey,
-                              status: isPaid ? 'Pago' : 'Pendente',
-                              createdAt: m.createdAt,
-                              history: m.payment_history || m.history || []
-                            };
-                            setSelectedPaymentForModal(paymentObj);
-                          }}
-                          className="text-[11px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2 py-0.5 rounded-lg transition cursor-pointer flex items-center gap-1"
-                          title="Ver histórico de alterações de status e rastreabilidade"
-                        >
-                          <span>🔍</span> Detalhes
-                        </button>
+              return (
+                <div
+                  key={m.id}
+                  className="p-3.5 sm:p-4 transition-colors hover:bg-slate-50/70 space-y-3"
+                >
+                  {/* Linha 1: Avatar + Nome/Metadados + Valor/Status */}
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div
+                        className={`w-10 h-10 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${
+                          isPaid
+                            ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/80'
+                            : 'bg-slate-100 text-slate-700 ring-1 ring-slate-200/80'
+                        }`}
+                      >
+                        {getInitials(memberName)}
                       </div>
-                    </td>
-                    <td className="p-3 text-center whitespace-nowrap">
-                      <div className="flex flex-col items-center gap-2">
-                        {can('members_toggle_payment') ? (
-                          <div className="flex flex-col items-center gap-1">
-                            <div className="flex gap-1">
-                              {days.map(d => {
-                                const chargeHistory = m.charge_history?.[currentMonthKey] || {};
-                                const isSent = chargeHistory[`d${d}`] === true;
-                                const colorClass = (isPaid || isSent) ? 'bg-emerald-500' : 'bg-blue-500';
-                                return (
-                                  <div 
-                                    key={d} 
-                                    className={`w-4 h-4 rounded-full flex items-center justify-center text-[8px] text-white font-black shadow-xs ${colorClass}`}
-                                    title={isPaid ? 'Pago' : isSent ? `Enviado dia ${d}` : `Pendente dia ${d}`}
-                                  >
-                                    {d}
-                                  </div>
-                                );
-                              })}
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-900 text-sm truncate">
+                          {memberName}
+                        </div>
+                        <div className="text-[11px] text-slate-500 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 tabular-nums mt-0.5">
+                          <span className="font-medium text-slate-700">
+                            {m.quotas} {m.quotas > 1 ? 'cotas' : 'cota'}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{m.paymentsCount}x</span>
+                          {lastMonthDisplay !== '—' && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>Ref. {lastMonthDisplay}</span>
+                            </>
+                          )}
+                        </div>
+                        {m.phone && (
+                          <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5 truncate">
+                            {formatPhoneDisplay(m.phone)}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col items-end gap-1.5 shrink-0">
+                      <span
+                        className={`text-sm font-bold tabular-nums tracking-tight ${
+                          isPaid ? 'text-emerald-700' : 'text-slate-900'
+                        }`}
+                      >
+                        R$ {(m.totalInvested || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                      </span>
+
+                      {can('members_toggle_payment') ? (
+                        <button
+                          type="button"
+                          onClick={() => togglePaymentStatus(m, monthKey)}
+                          disabled={isUpdating}
+                          title={`Clique para marcar ${monthKey} como ${isPaid ? 'Pendente' : 'Pago'}`}
+                          className={`min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer active:scale-95 disabled:opacity-50 ${
+                            isPaid
+                              ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200'
+                              : 'bg-rose-600 text-white hover:bg-rose-700 shadow-2xs'
+                          }`}
+                        >
+                          {isPaid ? <Check className="w-3.5 h-3.5" /> : <Clock className="w-3.5 h-3.5" />}
+                          <span>{isUpdating ? 'Salvando...' : isPaid ? 'Pago' : 'Pendente'}</span>
+                        </button>
+                      ) : (
+                        <span
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 border ${
+                            isPaid
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-rose-50 text-rose-700 border-rose-200'
+                          }`}
+                        >
+                          {isPaid ? <Check className="w-3.5 h-3.5" /> : <Clock className="w-3.5 h-3.5" />}
+                          <span>{isPaid ? 'Pago' : 'Pendente'}</span>
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Linha 2: Dias de cobrança (02 / 07 / 12) + Ações (Detalhes, Ver PIX, Cobrar) */}
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {can('members_toggle_payment') && (
+                        <div className="flex items-center gap-1 mr-1" title="Histórico de lembretes nos dias 02, 07 e 12">
+                          {days.map(d => {
+                            const chargeHistory = m.charge_history?.[monthKey] || {};
+                            const isSent = chargeHistory[`d${d}`] === true;
+                            const activeDay = isPaid || isSent;
+                            return (
+                              <span
+                                key={d}
+                                title={isPaid ? 'Pago' : isSent ? `Cobrança enviada dia ${d}` : `Pendente dia ${d}`}
+                                className={`w-6 h-6 rounded-md flex items-center justify-center text-[10px] font-mono font-semibold tabular-nums border transition-colors ${
+                                  activeDay
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : 'bg-slate-50 text-slate-500 border-slate-200'
+                                }`}
+                              >
+                                {d}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => openMemberDetails(m, isPaid)}
+                        className="h-9 px-2.5 rounded-lg text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200/80 transition cursor-pointer inline-flex items-center gap-1.5"
+                        title="Ver histórico e rastreabilidade"
+                      >
+                        <Eye className="w-3.5 h-3.5 text-slate-500" />
+                        <span>Detalhes</span>
+                      </button>
+
+                      {m.receiptForMonth && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedReceipt(m.receiptForMonth)}
+                          className="h-9 px-2.5 rounded-lg text-xs font-medium text-indigo-700 bg-indigo-50/70 hover:bg-indigo-100 border border-indigo-200/70 transition cursor-pointer inline-flex items-center gap-1.5"
+                          title={`Visualizar comprovante de ${lastMonthDisplay}`}
+                        >
+                          <Receipt className="w-3.5 h-3.5" />
+                          <span>Ver PIX</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {!isPaid && can('members_send_reminder') && (
+                      <div className="relative shrink-0">
+                        <button
+                          type="button"
+                          data-charge-menu-trigger
+                          onClick={() => setOpenChargeMenu(isMenuOpen ? null : m.id)}
+                          className="h-9 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition shadow-2xs inline-flex items-center gap-1.5 cursor-pointer active:scale-95"
+                          title="Enviar cobrança via WhatsApp"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          <span>Cobrar</span>
+                          <ChevronDown className={`w-3.5 h-3.5 transition-transform ${isMenuOpen ? 'rotate-180' : ''}`} />
+                        </button>
+
+                        {isMenuOpen && (
+                          <div
+                            data-charge-menu-content
+                            className="absolute right-0 bottom-full mb-2 w-40 bg-white rounded-xl shadow-xl border border-slate-200 z-50 overflow-hidden"
+                          >
+                            <div className="px-3 py-2 bg-slate-50 text-[11px] font-semibold text-slate-500 border-b border-slate-100">
+                              Registrar cobrança:
                             </div>
-                            <button
-                              onClick={() => togglePaymentStatus(m, currentMonthKey)}
-                              disabled={isUpdatingStatus === m.id}
-                              title={`Clique para marcar ${currentMonthKey} como ${isPaid ? 'Pendente' : 'Pago'}`}
-                              className={`inline-block px-2.5 py-1 rounded-full text-[10px] font-extrabold cursor-pointer transition shadow-2xs ${
+                            <div className="py-1">
+                              {days.map(day => (
+                                <button
+                                  key={day}
+                                  type="button"
+                                  onClick={() => registerChargeDay(m, day, whatsappUrl)}
+                                  className="w-full text-left px-3 py-2.5 text-xs font-medium text-slate-700 hover:bg-emerald-50 hover:text-emerald-800 transition flex items-center justify-between cursor-pointer"
+                                >
+                                  <span>Enviar Dia {day}</span>
+                                  <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* DESKTOP VIEW: Tabela SaaS limpa, sem bordas quadradas pesadas */}
+          <div className="hidden md:block rounded-2xl border border-slate-200/90 bg-white overflow-visible">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold text-slate-500">
+                    <th className="py-3 px-4">Participante</th>
+                    <th className="py-3 px-3 text-center">Cotas</th>
+                    <th className="py-3 px-3 text-center">Aportes</th>
+                    <th className="py-3 px-3 text-right">Total Investido</th>
+                    <th className="py-3 px-3 text-center">Último Mês</th>
+                    <th className="py-3 px-3 text-center">Comprovante</th>
+                    <th className="py-3 px-4 text-right">Status &amp; Ação</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-sm">
+                  {report.map((m) => {
+                    const isPaid = m.isPaidInSelectedMonth;
+                    const pendingMonths = calculatePendingMonths(m);
+                    const memberName = formatFirstAndLastName(m.displayName || m.name || m.email);
+                    const rawDisplayName = m.displayName || m.name || m.email || 'Participante';
+                    const whatsappUrl = getWhatsAppCobrarUrl(
+                      m.phone,
+                      rawDisplayName,
+                      m.quotas,
+                      pixConfig.defaultAmount || 20.00,
+                      pixConfig.pixKey || '11953292570',
+                      pendingMonths
+                    );
+                    const lastMonthDisplay = showAllTime
+                      ? (m.lastPayment?.month || '—')
+                      : (isPaid ? monthKey : (m.lastPayment?.month || '—'));
+                    const isUpdating = isUpdatingStatus === m.id;
+                    const isMenuOpen = openChargeMenu === m.id;
+
+                    return (
+                      <tr key={m.id} className="hover:bg-slate-50/80 transition-colors">
+                        <td className="py-3 px-4">
+                          <div className="flex items-center gap-3">
+                            <div
+                              className={`w-9 h-9 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${
                                 isPaid
-                                  ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-800 border border-emerald-300'
-                                  : 'bg-red-500 hover:bg-red-600 text-white'
+                                  ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/80'
+                                  : 'bg-slate-100 text-slate-700 ring-1 ring-slate-200/80'
                               }`}
                             >
-                              {isPaid ? '✓ Pago' : 'Pendente'}
+                              {getInitials(memberName)}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="font-semibold text-slate-900 truncate">{memberName}</div>
+                              {m.phone && (
+                                <div className="text-xs text-slate-400 font-mono tabular-nums">
+                                  {formatPhoneDisplay(m.phone)}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+
+                        <td className="py-3 px-3 text-center text-xs font-medium text-slate-700 tabular-nums whitespace-nowrap">
+                          {m.quotas} {m.quotas > 1 ? 'cotas' : 'cota'}
+                        </td>
+
+                        <td className="py-3 px-3 text-center text-xs font-medium text-slate-600 tabular-nums whitespace-nowrap">
+                          {m.paymentsCount}x
+                        </td>
+
+                        <td className="py-3 px-3 text-right font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                          <span className={isPaid ? 'text-emerald-700' : 'text-slate-900'}>
+                            R$ {(m.totalInvested || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                          </span>
+                        </td>
+
+                        <td className="py-3 px-3 text-center text-xs text-slate-600 font-mono tabular-nums whitespace-nowrap">
+                          {lastMonthDisplay}
+                        </td>
+
+                        <td className="py-3 px-3 text-center whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            {m.receiptForMonth && (
+                              <button
+                                type="button"
+                                onClick={() => setSelectedReceipt(m.receiptForMonth)}
+                                className="h-8 px-2.5 rounded-lg text-xs font-medium text-indigo-700 bg-indigo-50/70 hover:bg-indigo-100 border border-indigo-200/70 transition cursor-pointer inline-flex items-center gap-1"
+                                title={`Visualizar comprovante referente a ${lastMonthDisplay}`}
+                              >
+                                <Receipt className="w-3.5 h-3.5" />
+                                <span>PIX</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => openMemberDetails(m, isPaid)}
+                              className="h-8 px-2.5 rounded-lg text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 transition cursor-pointer inline-flex items-center gap-1"
+                              title="Ver histórico de alterações e rastreabilidade"
+                            >
+                              <Eye className="w-3.5 h-3.5 text-slate-500" />
+                              <span>Detalhes</span>
                             </button>
                           </div>
-                        ) : (
-                          <span
-                            className={`inline-block px-2.5 py-1 rounded-full text-[11px] font-bold border ${
-                              isPaid
-                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                : 'bg-red-50 text-red-700 border-red-200'
-                            }`}
-                          >
-                            {isPaid ? '✓ Pago' : 'Pendente'}
-                          </span>
-                        )}
+                        </td>
 
-                        {!isPaid && can('members_send_reminder') && (
-                          <div className="relative">
-                            <button
-                              data-charge-menu-trigger
-                              onClick={() => setOpenChargeMenu(openChargeMenu === m.id ? null : m.id)}
-                              className="bg-emerald-600 hover:bg-emerald-700 text-white px-2 py-1 rounded-lg text-xs font-bold transition shadow-2xs flex items-center gap-1 cursor-pointer"
-                              title="Opções de cobrança"
-                            >
-                              💬 Cobrar ▼
-                            </button>
-                            {openChargeMenu === m.id && (
-                              <div data-charge-menu-content className="absolute right-0 bottom-full mb-2 w-32 bg-white rounded-xl shadow-xl border border-gray-100 z-50 overflow-hidden animate-in fade-in slide-in-from-bottom-2">
-                                <div className="p-2 bg-gray-50 text-[10px] font-black text-gray-500 uppercase text-center border-b">Escolha o dia:</div>
-                                {days.map(day => (
-                                  <button
-                                    key={day}
-                                    onClick={async () => {
-                                      setOpenChargeMenu(null);
-                                      window.open(whatsappUrl, '_blank');
-                                      try {
-                                        const colName = m.collectionName || 'users';
-                                        await updateDoc(doc(db, colName, m.id), {
-                                          [`charge_history.${currentMonthKey}.d${day}`]: true
-                                        });
-                                        addToast(`Cobrança do dia ${day} registrada para ${formatFirstAndLastName(m.displayName || m.email)}!`, 'success');
-                                      } catch (err) {
-                                        console.error('Erro ao registrar cobrança:', err);
-                                      }
-                                    }}
-                                    className="w-full text-left px-4 py-2 text-xs font-bold text-gray-700 hover:bg-indigo-50 hover:text-indigo-700 transition flex items-center gap-2 cursor-pointer"
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center justify-end gap-2">
+                            {can('members_toggle_payment') && (
+                              <div className="flex items-center gap-1">
+                                {days.map(d => {
+                                  const chargeHistory = m.charge_history?.[monthKey] || {};
+                                  const isSent = chargeHistory[`d${d}`] === true;
+                                  const activeDay = isPaid || isSent;
+                                  return (
+                                    <span
+                                      key={d}
+                                      title={isPaid ? 'Pago' : isSent ? `Cobrança enviada dia ${d}` : `Pendente dia ${d}`}
+                                      className={`w-6 h-6 rounded-md flex items-center justify-center text-[10px] font-mono font-semibold tabular-nums border ${
+                                        activeDay
+                                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                          : 'bg-slate-50 text-slate-500 border-slate-200'
+                                      }`}
+                                    >
+                                      {d}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {can('members_toggle_payment') ? (
+                              <button
+                                type="button"
+                                onClick={() => togglePaymentStatus(m, monthKey)}
+                                disabled={isUpdating}
+                                title={`Clique para marcar ${monthKey} como ${isPaid ? 'Pendente' : 'Pago'}`}
+                                className={`h-8 px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 ${
+                                  isPaid
+                                    ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200'
+                                    : 'bg-rose-600 text-white hover:bg-rose-700 shadow-2xs'
+                                }`}
+                              >
+                                {isPaid ? <Check className="w-3.5 h-3.5" /> : <Clock className="w-3.5 h-3.5" />}
+                                <span>{isUpdating ? 'Salvando...' : isPaid ? 'Pago' : 'Pendente'}</span>
+                              </button>
+                            ) : (
+                              <span
+                                className={`h-8 px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border ${
+                                  isPaid
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : 'bg-rose-50 text-rose-700 border-rose-200'
+                                }`}
+                              >
+                                {isPaid ? <Check className="w-3.5 h-3.5" /> : <Clock className="w-3.5 h-3.5" />}
+                                <span>{isPaid ? 'Pago' : 'Pendente'}</span>
+                              </span>
+                            )}
+
+                            {!isPaid && can('members_send_reminder') && (
+                              <div className="relative">
+                                <button
+                                  type="button"
+                                  data-charge-menu-trigger
+                                  onClick={() => setOpenChargeMenu(isMenuOpen ? null : m.id)}
+                                  className="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition shadow-2xs inline-flex items-center gap-1.5 cursor-pointer"
+                                  title="Opções de cobrança"
+                                >
+                                  <MessageCircle className="w-3.5 h-3.5" />
+                                  <span>Cobrar</span>
+                                  <ChevronDown className={`w-3.5 h-3.5 transition-transform ${isMenuOpen ? 'rotate-180' : ''}`} />
+                                </button>
+                                {isMenuOpen && (
+                                  <div
+                                    data-charge-menu-content
+                                    className="absolute right-0 bottom-full mb-2 w-40 bg-white rounded-xl shadow-xl border border-slate-200 z-50 overflow-hidden text-left"
                                   >
-                                    <span>📅</span> Dia {day}
-                                  </button>
-                                ))}
+                                    <div className="px-3 py-2 bg-slate-50 text-[11px] font-semibold text-slate-500 border-b border-slate-100">
+                                      Registrar cobrança:
+                                    </div>
+                                    <div className="py-1">
+                                      {days.map(day => (
+                                        <button
+                                          key={day}
+                                          type="button"
+                                          onClick={() => registerChargeDay(m, day, whatsappUrl)}
+                                          className="w-full text-left px-3 py-2 text-xs font-medium text-slate-700 hover:bg-emerald-50 hover:text-emerald-800 transition flex items-center justify-between cursor-pointer"
+                                        >
+                                          <span>Enviar Dia {day}</span>
+                                          <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
                               </div>
                             )}
                           </div>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
-      </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 }

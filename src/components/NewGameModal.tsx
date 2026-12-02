@@ -1,20 +1,30 @@
 import { useState, useEffect } from 'react';
-import { collection, addDoc, setDoc, doc, writeBatch, getDocs, query, where, serverTimestamp, Timestamp } from 'firebase/firestore';
-import { db, isQuotaError } from '../lib/firebase';
+import { collection, doc, writeBatch, serverTimestamp, Timestamp } from 'firebase/firestore';
+import { Ticket, FileText, Upload, X, Dices, Sparkles, CheckCircle2 } from 'lucide-react';
+import { db, isQuotaError, isAIStudioPreview } from '../lib/firebase';
+import { addPreviewSandboxGames } from '../lib/previewSandbox';
 import { useToast } from './NotificationManager';
 import { usePool } from '../lib/PoolContext';
+import { useData } from '../lib/DataContext';
 import { validateGameSchema } from '../lib/formatters';
 import { LOTOFACIL_PRICES, MEGASENA_PRICES, LOTOFACIL_STATS, MEGASENA_STATS } from '../lib/prizes';
 import { PRIME_NUMBERS, FRAME_NUMBERS } from './StatsThermometer';
+import { ACCEPT_PDF_AND_ANY_IMAGE } from '../lib/imageUtils';
+import ResultPdfUploadPanel from './ResultPdfUploadPanel';
+import { useUpload, checkGameDuplicateInFirestore, getExistingSignatures } from '../lib/UploadContext';
+import { triggerNewContestNotification } from '../lib/autoNotificationService';
+import { getValidDrawSequence, getNextDrawDate, formatDateToYYYYMMDD, isDrawDay, getDrawTimeTextForDate, getDayNameBR } from '../lib/drawCalendar';
+
+export type NewGameModalMode = 'bet' | 'result';
 
 interface NewGameModalProps {
   onClose: () => void;
   onGameAdded?: () => void;
+  initialContest?: string | number;
+  initialDate?: string;
+  initialMonthRef?: string;
+  initialMode?: NewGameModalMode;
 }
-
-import { useUpload, checkGameDuplicateInFirestore, getExistingSignatures } from '../lib/UploadContext';
-import { triggerNewContestNotification } from '../lib/autoNotificationService';
-import { getValidDrawSequence, getNextDrawDate, formatDateToYYYYMMDD } from '../lib/drawCalendar';
 
 const parseDateSafely = (dateStr: string): Date => {
   const normalizeYear = (y: number): number => {
@@ -59,37 +69,49 @@ const formatDateToMonthRef = (date: Date): string => {
   return `${mm}/${yyyy}`;
 };
 
-export default function NewGameModal({ onClose, onGameAdded }: NewGameModalProps) {
+export default function NewGameModal({
+  onClose,
+  onGameAdded,
+  initialContest,
+  initialDate,
+  initialMonthRef,
+  initialMode = 'bet'
+}: NewGameModalProps) {
+  const [modalMode, setModalMode] = useState<NewGameModalMode>(initialMode);
   const [selectedNumbers, setSelectedNumbers] = useState<number[]>([]);
   const [isNumbersExpanded, setIsNumbersExpanded] = useState(false);
-  const [contest, setContest] = useState('');
-  const [gameDate, setGameDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [contest, setContest] = useState(() => (initialContest ? String(initialContest) : ''));
+  const [gameDate, setGameDate] = useState(() => initialDate || formatDateToYYYYMMDD(new Date()));
   
   const getCurrentMonthStr = () => {
     const d = new Date();
     return `${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
   };
-  const [monthRef, setMonthRef] = useState(getCurrentMonthStr());
+  const [monthRef, setMonthRef] = useState(() => initialMonthRef || getCurrentMonthStr());
 
-  const [isTeimosinha, setIsTeimosinha] = useState(false);
-  const [teimosinhaCount, setTeimosinhaCount] = useState<number>(3);
+  const [isTeimosinha] = useState(false);
+  const [teimosinhaCount] = useState<number>(3);
 
-  const { queue, addToQueue, isProcessing: isUploading } = useUpload();
+  const { addToQueue, isProcessing: isUploading } = useUpload();
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const { addToast } = useToast();
   const { pools, activePool, setIsQuotaExceeded } = usePool();
+  const { games } = useData();
 
   const [selectedPoolId, setSelectedPoolId] = useState<string>(activePool?.id || '');
+
+  useEffect(() => {
+    setModalMode(initialMode);
+  }, [initialMode]);
 
   useEffect(() => {
     if (activePool?.id && !selectedPoolId) {
       setSelectedPoolId(activePool.id);
     }
   }, [activePool?.id, selectedPoolId]);
-
 
   const currentPool = pools.find(p => p.id === selectedPoolId) || activePool;
   const isMegaSena = currentPool?.lotteryType === 'megasena';
@@ -163,7 +185,7 @@ export default function NewGameModal({ onClose, onGameAdded }: NewGameModalProps
 
     setSelectedNumbers(bestGame);
     setIsNumbersExpanded(true);
-    addToast('🎲 Jogo balanceado gerado com sucesso (Padrão 8 Ímpares / 7 Pares / 5-6 Primos)!', 'info');
+    addToast('Jogo balanceado gerado com sucesso (8 Ímpares / 7 Pares / 5-6 Primos).', 'info');
   };
 
   const handleSurpresinha = () => {
@@ -233,7 +255,6 @@ export default function NewGameModal({ onClose, onGameAdded }: NewGameModalProps
           const currentContestNum = startContestNum + i;
           const dateStr = formatDateToYYYYMMDD(seqItem.date);
 
-          // Consulta de duplicidade no Firestore
           const dupCheck = await checkGameDuplicateInFirestore(
             currentContestNum,
             numbersKey,
@@ -266,11 +287,9 @@ export default function NewGameModal({ onClose, onGameAdded }: NewGameModalProps
         const contestTrimmed = contest.trim();
         const contestLabel = contestTrimmed ? `Concurso #${contestTrimmed}` : `Concurso Futuro`;
         
-        // Ajusta a data do jogo individual para o próximo dia útil de sorteio caso caia em domingo ou feriado
         const nextDraw = getNextDrawDate(parsedDate, isMegaSena ? 'megasena' : 'lotofacil');
         const dateIso = formatDateToYYYYMMDD(nextDraw.date);
 
-        // Consulta de duplicidade no Firestore
         const dupCheck = await checkGameDuplicateInFirestore(
           startContestNum,
           numbersKey,
@@ -301,30 +320,32 @@ export default function NewGameModal({ onClose, onGameAdded }: NewGameModalProps
       }
 
       if (gamesToSave.length > 0) {
-        const batch = writeBatch(db);
-        gamesToSave.forEach(gamePayload => {
-          const docRef = doc(collection(db, 'games'));
-          batch.set(docRef, gamePayload);
-        });
-        await batch.commit();
-
-        if (duplicateCount > 0) {
-          addToast(`✨ ${savedCount} aposta(s) salva(s)! (${duplicateCount} duplicata(s) ignorada(s)).`, 'success');
+        if (isAIStudioPreview) {
+          addPreviewSandboxGames(gamesToSave);
         } else {
-          addToast('✨ Aposta salva com sucesso no bolão!', 'success');
+          const batch = writeBatch(db);
+          gamesToSave.forEach(gamePayload => {
+            const docRef = doc(collection(db, 'games'));
+            batch.set(docRef, gamePayload);
+          });
+          await batch.commit();
         }
 
-        // Trigger automatic new contest notification if applicable
-        if (startContestNum > 0) {
+        if (duplicateCount > 0) {
+          addToast(`${savedCount} aposta(s) salva(s)! (${duplicateCount} duplicata(s) ignorada(s)).`, 'success');
+        } else {
+          addToast('Aposta salva com sucesso no bolão!', 'success');
+        }
+
+        if (startContestNum > 0 && !isAIStudioPreview) {
           triggerNewContestNotification(startContestNum);
         }
       } else {
-        addToast('ℹ️ Esta aposta já estava cadastrada para este concurso no bolão. Não foi duplicada.', 'info');
+        addToast('Esta aposta já estava cadastrada para este concurso no bolão. Não foi duplicada.', 'info');
       }
 
       if (onGameAdded) onGameAdded();
       onClose();
-      // Nota: Removido navigate('/') para garantir que o usuário não seja removido da página atual!
     } catch (err: any) {
       console.error(err);
       if (isQuotaError(err)) {
@@ -340,295 +361,397 @@ export default function NewGameModal({ onClose, onGameAdded }: NewGameModalProps
     }
   };
 
-
-
   return (
-    <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 z-50 overflow-y-auto">
-      <div className="bg-white rounded-2xl max-w-xl w-full p-4 sm:p-6 shadow-2xl border border-purple-100 my-auto animate-in fade-in zoom-in duration-200">
-        
-        {/* Header com estilo moderno */}
-        <div className="flex justify-between items-center pb-3 border-b border-purple-100">
+    <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 z-50 animate-in fade-in duration-150">
+      <div
+        className={`bg-white rounded-2xl w-full ${
+          modalMode === 'result' ? 'max-w-3xl' : 'max-w-xl'
+        } max-h-[92vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden transition-[max-width] duration-200`}
+      >
+        {/* Header */}
+        <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3 shrink-0">
           <div>
-            <div className="flex items-center gap-1.5 mb-0.5">
-              <span className="text-[10px] font-black uppercase tracking-wider bg-purple-700 text-white px-2 py-0.5 rounded-full">
-                Leitor Inteligente com IA & Fila Otimizada
-              </span>
-            </div>
-            <h2 className="text-lg font-black text-purple-950 flex items-center gap-2">
-              <span>🎟️</span> {isMegaSena ? 'Nova Aposta da Mega-Sena' : 'Cadastrar Bilhete / Aposta'}
+            <h2 className="text-base sm:text-lg font-bold text-slate-900">
+              {modalMode === 'result'
+                ? 'Subir Resultados & Comprovantes (IA)'
+                : isMegaSena
+                ? 'Adicionar Aposta · Mega-Sena'
+                : 'Adicionar Aposta ou Resultado'}
             </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {modalMode === 'result'
+                ? 'Envie PDFs ou fotos em qualquer formato; a IA reconhece o concurso e vincula ao volante certo.'
+                : 'Envie fotos/PDFs dos bilhetes para leitura automática com IA ou registre as dezenas manualmente.'}
+            </p>
           </div>
           <button
             onClick={onClose}
             type="button"
-            className="w-8 h-8 rounded-full bg-gray-100 hover:bg-gray-200 text-gray-600 flex items-center justify-center font-bold text-sm transition cursor-pointer"
+            className="min-h-[36px] min-w-[36px] rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition cursor-pointer shrink-0"
+            aria-label="Fechar"
             title="Fechar"
           >
-            ✕
+            <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Seção de Upload Background */}
-        <div className="mt-4 p-3 bg-purple-50/70 border border-purple-200 rounded-xl space-y-3">
-          <div className="flex justify-between items-center">
-            <span className="text-xs font-bold text-purple-900 flex items-center gap-1.5">
-              <span>📤</span> Enviar Bilhetes (Segundo Plano)
-            </span>
+        {/* Seletor de Modo Unificado */}
+        <div className="px-4 sm:px-5 py-2.5 bg-slate-50 border-b border-slate-200 shrink-0">
+          <div role="tablist" aria-label="Tipo de envio" className="grid grid-cols-2 gap-1.5 p-1 bg-slate-200/80 rounded-xl">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={modalMode === 'bet'}
+              onClick={() => setModalMode('bet')}
+              className={`min-h-[40px] px-3 py-2 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                modalMode === 'bet'
+                  ? 'bg-white text-purple-950 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Ticket className="w-4 h-4 shrink-0" />
+              <span className="truncate">Nova Aposta / Bilhete</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={modalMode === 'result'}
+              onClick={() => setModalMode('result')}
+              className={`min-h-[40px] px-3 py-2 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                modalMode === 'result'
+                  ? 'bg-white text-emerald-800 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <FileText className="w-4 h-4 shrink-0" />
+              <span className="truncate">Subir Resultados (PDF / Foto)</span>
+            </button>
           </div>
-
-          <label className="block w-full border-2 border-dashed border-purple-300 hover:border-purple-500 bg-white rounded-xl p-3 text-center cursor-pointer transition group">
-            <span className="text-xl block mb-1 group-hover:scale-110 transition">📷</span>
-            <span className="text-xs font-bold text-purple-900 block">Clique para selecionar fotos</span>
-            <span className="text-[10px] text-gray-500 block mt-0.5">O processamento continuará em segundo plano</span>
-            <input
-              type="file"
-              multiple
-              accept="image/*,.pdf"
-              onChange={handleFileChange}
-              className="hidden"
-            />
-          </label>
         </div>
 
-        <form onSubmit={handleSaveManualGame} className="mt-4 space-y-4">
-          
-          {/* Seletor de Bolão */}
-          <div>
-            <label className="block text-xs font-bold text-purple-950 mb-1">
-              🎱 Bolão de Destino
-            </label>
-            <select
-              value={selectedPoolId}
-              onChange={(e) => setSelectedPoolId(e.target.value)}
-              className="w-full border border-purple-300 bg-white rounded-xl p-2.5 text-xs font-bold text-purple-900 focus:outline-purple-600 shadow-2xs"
-            >
-              {pools.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.lotteryType === 'megasena' ? 'Mega-Sena' : 'Lotofácil'})
-                </option>
-              ))}
-            </select>
-          </div>
+        {modalMode === 'result' ? (
+          <ResultPdfUploadPanel
+            games={games}
+            onClose={onClose}
+            onAttached={() => {
+              if (onGameAdded) onGameAdded();
+            }}
+            embedded
+          />
+        ) : (
+          <form onSubmit={handleSaveManualGame} className="flex flex-col flex-1 min-h-0">
+            <div className="p-4 sm:p-5 overflow-y-auto flex-1 space-y-4">
+              {/* Seção de Upload Background (Bilhetes) */}
+              <div className="p-3 bg-purple-50/70 border border-purple-200 rounded-xl space-y-2.5">
+                <div className="flex justify-between items-center">
+                  <span className="text-xs font-bold text-purple-950 flex items-center gap-1.5">
+                    <Upload className="w-3.5 h-3.5 text-purple-700" />
+                    <span>Enviar Bilhetes por Foto ou PDF (Leitura com IA)</span>
+                  </span>
+                </div>
 
-          {/* Número do Concurso em Destaque no Volante */}
-          <div className="bg-amber-50 border border-amber-300 rounded-xl p-3 flex items-center justify-between gap-3 shadow-2xs">
-            <div>
-              <label className="text-xs font-black text-amber-950 flex items-center gap-1.5">
-                <span>🎯</span> Número do Concurso no Volante *
-              </label>
-              <p className="text-[10px] text-amber-800">Extraído automaticamente pela IA ou ajustado manualmente</p>
-            </div>
-            <input
-              type="text"
-              placeholder="Ex: 3790"
-              value={contest}
-              onChange={(e) => setContest(e.target.value)}
-              className="w-32 border-2 border-amber-400 bg-white rounded-lg p-2 text-sm font-black text-amber-950 text-center focus:outline-purple-600 shadow-xs"
-              required
-            />
-          </div>
-
-          {/* Gerador Rápido / Surpresinha / Balanceado */}
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={handleGenerateBalancedGame}
-              className="flex-1 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white font-bold py-2 px-3 rounded-xl text-xs transition shadow-xs flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <span>🎲</span> Jogo Balanceado (IA)
-            </button>
-            <button
-              type="button"
-              onClick={handleSurpresinha}
-              className="flex-1 bg-gray-100 hover:bg-gray-200 text-gray-800 font-bold py-2 px-3 rounded-xl text-xs transition border flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <span>✨</span> Surpresinha ({stats.minNumbers} dezenas)
-            </button>
-          </div>
-
-          {/* Volante de Dezenas (Retraído por Padrão) */}
-          <div className="bg-purple-50/70 border border-purple-200 rounded-2xl overflow-hidden transition">
-            {/* Header com Ação de Expandir/Recolher */}
-            <div 
-              onClick={() => setIsNumbersExpanded(!isNumbersExpanded)}
-              className="p-3 bg-purple-100/80 hover:bg-purple-200/80 cursor-pointer select-none flex items-center justify-between gap-2 border-b border-purple-200/60 transition"
-            >
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-xs font-black text-purple-950 flex items-center gap-1.5">
-                  <span>🎯</span> Escolher Dezenas Manualmente
-                </span>
-                <span className="text-[11px] font-bold bg-white text-purple-900 px-2.5 py-0.5 rounded-full border border-purple-200">
-                  {selectedNumbers.length}/{stats.maxNumbers} {selectedNumbers.length === 1 ? 'dezena' : 'dezenas'}
-                </span>
+                <label className="block w-full border-2 border-dashed border-purple-300 hover:border-purple-500 bg-white rounded-xl p-3.5 text-center cursor-pointer transition group">
+                  <span className="text-xs font-bold text-purple-900 block">
+                    Clique para selecionar fotos ou PDF dos bilhetes
+                  </span>
+                  <span className="text-[11px] text-slate-500 block mt-0.5">
+                    Aceita PDF e qualquer foto/imagem (JPG, PNG, WEBP, HEIC, etc.)
+                  </span>
+                  <input
+                    type="file"
+                    multiple
+                    accept={ACCEPT_PDF_AND_ANY_IMAGE}
+                    onChange={handleFileChange}
+                    className="hidden"
+                  />
+                </label>
               </div>
 
-              <div className="flex items-center gap-2">
-                {selectedNumbers.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSelectedNumbers([]);
-                    }}
-                    className="text-[11px] text-red-600 hover:underline font-bold cursor-pointer mr-1"
-                  >
-                    Limpar
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="text-xs font-bold px-2.5 py-1 rounded-lg bg-white text-purple-950 border border-purple-200 shadow-2xs transition"
+              {/* Seletor de Bolão */}
+              <div>
+                <label className="block text-xs font-bold text-slate-800 mb-1">
+                  Bolão de Destino
+                </label>
+                <select
+                  value={selectedPoolId}
+                  onChange={(e) => setSelectedPoolId(e.target.value)}
+                  className="w-full border border-slate-300 bg-white rounded-xl p-2.5 text-xs font-semibold text-slate-900 focus:outline-purple-600"
                 >
-                  {isNumbersExpanded ? '▲ Recolher Dezenas' : '▼ Escolher Dezenas'}
-                </button>
+                  {pools.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.lotteryType === 'megasena' ? 'Mega-Sena' : 'Lotofácil'})
+                    </option>
+                  ))}
+                </select>
               </div>
-            </div>
 
-            {/* Preview Resumido das Dezenas quando Retraído */}
-            {!isNumbersExpanded && selectedNumbers.length > 0 && (
-              <div 
-                onClick={() => setIsNumbersExpanded(true)}
-                className="p-3 bg-white hover:bg-purple-50/50 cursor-pointer transition flex items-center justify-between gap-2 border-t border-purple-100"
-              >
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="text-[11px] font-bold text-gray-500">Dezenas Marcadas:</span>
-                  <div className="flex flex-wrap gap-1">
-                    {selectedNumbers.map(n => (
-                      <span key={n} className="w-5 h-5 rounded bg-purple-900 text-white font-black text-[10px] flex items-center justify-center">
-                        {String(n).padStart(2, '0')}
-                      </span>
-                    ))}
-                  </div>
+              {/* Número do Concurso em Destaque no Volante */}
+              <div className="bg-amber-50 border border-amber-300 rounded-xl p-3 flex items-center justify-between gap-3">
+                <div>
+                  <label className="text-xs font-bold text-amber-950 block">
+                    Número do Concurso no Volante *
+                  </label>
+                  <p className="text-[11px] text-amber-800">
+                    Extraído automaticamente pela IA ou preenchido manualmente
+                  </p>
                 </div>
-                <span className="text-[10px] text-purple-700 font-bold hover:underline">Ajustar ▲</span>
-              </div>
-            )}
-
-            {/* Grid do Volante de Dezenas (Expandido) */}
-            {isNumbersExpanded && (
-              <div className="p-3 space-y-2 bg-white animate-fadeIn">
-                <div className={`grid ${isMegaSena ? 'grid-cols-10' : 'grid-cols-5'} gap-1.5 p-2 bg-purple-50/50 border border-purple-200 rounded-xl max-h-56 overflow-y-auto`}>
-                  {Array.from({ length: stats.totalNumbers }, (_, i) => i + 1).map((num) => {
-                    const isSelected = selectedNumbers.includes(num);
-                    return (
-                      <button
-                        key={num}
-                        type="button"
-                        onClick={() => toggleNumber(num)}
-                        className={`aspect-square rounded-lg font-black text-xs transition flex items-center justify-center cursor-pointer ${
-                          isSelected
-                            ? 'bg-purple-700 text-white shadow-md scale-105 ring-2 ring-purple-400'
-                            : 'bg-white text-gray-800 hover:bg-purple-100 border border-gray-200'
-                        }`}
-                      >
-                        {String(num).padStart(2, '0')}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Estatísticas em Tempo Real do Jogo Selecionado */}
-          {selectedNumbers.length >= stats.minNumbers && (
-            <div className="bg-purple-900 text-white p-3 rounded-xl text-xs space-y-1.5 shadow-md">
-              <div className="font-black text-purple-200 flex items-center justify-between border-b border-purple-800 pb-1">
-                <span>📈 Análise Tática do Jogo Selecionado</span>
-                <span className="bg-purple-700 px-2 py-0.5 rounded text-[10px]">
-                  {selectedNumbers.length} dezenas
-                </span>
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-[11px]">
-                <div>Ímpares: <strong className="text-emerald-300">{oddCount}</strong></div>
-                <div>Pares: <strong className="text-blue-300">{evenCount}</strong></div>
-                <div>Primos: <strong className="text-amber-300">{primeCount}</strong></div>
-                <div>Moldura: <strong className="text-purple-300">{frameCount}</strong></div>
-              </div>
-              <div className="flex justify-between items-center pt-1 border-t border-purple-800 text-[11px]">
-                <span>Soma Total: <strong>{sumTotal}</strong></span>
-                <span>Custo: <strong className="text-emerald-300">R$ {totalCalculatedCost.toFixed(2)}</strong></span>
-              </div>
-            </div>
-          )}
-
-          {/* Configuração de Concurso */}
-          <div className="space-y-3 pt-1 border-t">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <div>
-                <label className="block text-xs font-bold text-purple-950 mb-1">
-                  Mês Ref *
-                </label>
                 <input
                   type="text"
-                  placeholder="MM/AAAA (ex: 08/2026, 09/2026)"
-                  value={monthRef}
-                  onChange={(e) => setMonthRef(e.target.value)}
-                  className="w-full border border-purple-300 bg-white rounded-lg p-2 text-xs focus:outline-purple-600 font-bold text-purple-900"
-                  required
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-purple-950 mb-1">
-                  🎯 Concurso Inicial *
-                </label>
-                <input
-                  type="text"
-                  placeholder="Ex: 3787"
+                  placeholder="Ex: 3790"
                   value={contest}
                   onChange={(e) => setContest(e.target.value)}
-                  className="w-full border border-purple-300 bg-white rounded-lg p-2 text-xs focus:outline-purple-600 font-bold text-purple-900"
+                  className="w-28 sm:w-32 border-2 border-amber-400 bg-white rounded-lg p-2 text-sm font-black text-amber-950 text-center tabular-nums focus:outline-purple-600"
                   required
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-gray-700 mb-1">
-                  Data do Sorteio ({gameDate ? gameDate.split('-').reverse().join('/') : 'DD/MM/AAAA'})
-                </label>
-                <input
-                  type="date"
-                  lang="pt-BR"
-                  value={gameDate}
-                  onChange={(e) => setGameDate(e.target.value)}
-                  className="w-full border border-gray-300 bg-white rounded-lg p-2 text-xs font-bold text-gray-800 focus:outline-purple-600"
-                  required
-                />
+              {/* Gerador Rápido / Surpresinha / Balanceado */}
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={handleGenerateBalancedGame}
+                  className="flex-1 min-h-[40px] bg-purple-700 hover:bg-purple-800 text-white font-bold py-2 px-3 rounded-xl text-xs transition flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Dices className="w-4 h-4 shrink-0" />
+                  <span className="truncate">Jogo Balanceado (IA)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSurpresinha}
+                  className="flex-1 min-h-[40px] bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold py-2 px-3 rounded-xl text-xs transition border border-slate-200 flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Sparkles className="w-4 h-4 shrink-0 text-purple-700" />
+                  <span className="truncate">Surpresinha ({stats.minNumbers} dez.)</span>
+                </button>
               </div>
-            </div>
-          </div>
 
-          {submitError && (
-            <div className="p-3 bg-red-50 text-red-800 border border-red-200 text-xs font-bold rounded-lg leading-relaxed animate-pulse">
-              ⚠️ Erro ao salvar: {submitError}
-            </div>
-          )}
+              {/* Volante de Dezenas (Retraído por Padrão) */}
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl overflow-hidden transition">
+                <div 
+                  onClick={() => setIsNumbersExpanded(!isNumbersExpanded)}
+                  className="p-3 bg-slate-100/80 hover:bg-slate-200/70 cursor-pointer select-none flex items-center justify-between gap-2 border-b border-slate-200 transition"
+                >
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-bold text-slate-900">
+                      Escolher Dezenas Manualmente
+                    </span>
+                    <span className="text-xs font-semibold text-purple-900 tabular-nums">
+                      · {selectedNumbers.length}/{stats.maxNumbers} {selectedNumbers.length === 1 ? 'dezena' : 'dezenas'}
+                    </span>
+                  </div>
 
-          <div className="flex gap-2 pt-2 border-t">
-            <button
-              type="button"
-              onClick={onClose}
-              disabled={isSubmitting || isUploading}
-              className="flex-1 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold py-2.5 rounded-xl text-xs transition cursor-pointer"
-            >
-              Fechar
-            </button>
-            <button
-              type="submit"
-              disabled={isSubmitting || isUploading}
-              className="flex-[2] bg-purple-700 hover:bg-purple-800 text-white font-bold py-2.5 rounded-xl text-xs transition shadow-sm disabled:opacity-50 cursor-pointer"
-            >
-              {isSubmitting
-                ? 'Salvando...'
-                : isUploading
-                ? 'Processando...'
-                : selectedNumbers.length >= stats.minNumbers
-                ? `Salvar Aposta (${selectedNumbers.length} dezenas)`
-                : 'Salvar Aposta'}
-            </button>
-          </div>
-        </form>
+                  <div className="flex items-center gap-2">
+                    {selectedNumbers.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedNumbers([]);
+                        }}
+                        className="text-xs text-red-600 hover:underline font-bold cursor-pointer mr-1"
+                      >
+                        Limpar
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="text-xs font-bold px-2.5 py-1 rounded-lg bg-white text-slate-800 border border-slate-300 transition"
+                    >
+                      {isNumbersExpanded ? '▲ Recolher' : '▼ Escolher Dezenas'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Preview Resumido das Dezenas quando Retraído */}
+                {!isNumbersExpanded && selectedNumbers.length > 0 && (
+                  <div 
+                    onClick={() => setIsNumbersExpanded(true)}
+                    className="p-3 bg-white hover:bg-slate-50 cursor-pointer transition flex items-center justify-between gap-2 border-t border-slate-100"
+                  >
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[11px] font-semibold text-slate-500">Marcadas:</span>
+                      <div className="flex flex-wrap gap-1">
+                        {selectedNumbers.map(n => (
+                          <span key={n} className="w-5 h-5 rounded bg-purple-900 text-white font-black text-[10px] tabular-nums flex items-center justify-center">
+                            {String(n).padStart(2, '0')}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                    <span className="text-[11px] text-purple-700 font-bold hover:underline shrink-0">Ajustar</span>
+                  </div>
+                )}
+
+                {/* Grid do Volante de Dezenas (Expandido) */}
+                {isNumbersExpanded && (
+                  <div className="p-3 space-y-2 bg-white">
+                    <div className={`grid ${isMegaSena ? 'grid-cols-10' : 'grid-cols-5'} gap-1.5 p-2 bg-slate-50 border border-slate-200 rounded-xl max-h-56 overflow-y-auto`}>
+                      {Array.from({ length: stats.totalNumbers }, (_, i) => i + 1).map((num) => {
+                        const isSelected = selectedNumbers.includes(num);
+                        return (
+                          <button
+                            key={num}
+                            type="button"
+                            onClick={() => toggleNumber(num)}
+                            className={`aspect-square rounded-lg font-black text-xs tabular-nums transition flex items-center justify-center cursor-pointer ${
+                              isSelected
+                                ? 'bg-purple-700 text-white shadow-sm ring-2 ring-purple-400'
+                                : 'bg-white text-slate-800 hover:bg-purple-50 border border-slate-200'
+                            }`}
+                          >
+                            {String(num).padStart(2, '0')}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Estatísticas em Tempo Real do Jogo Selecionado */}
+              {selectedNumbers.length >= stats.minNumbers && (
+                <div className="bg-slate-900 text-white p-3 rounded-xl text-xs space-y-1.5">
+                  <div className="font-bold text-slate-200 flex items-center justify-between border-b border-slate-800 pb-1">
+                    <span>Análise Tática do Jogo Selecionado</span>
+                    <span className="text-emerald-300 tabular-nums">
+                      {selectedNumbers.length} dezenas
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-[11px] tabular-nums">
+                    <div>Ímpares: <strong className="text-emerald-300">{oddCount}</strong></div>
+                    <div>Pares: <strong className="text-blue-300">{evenCount}</strong></div>
+                    <div>Primos: <strong className="text-amber-300">{primeCount}</strong></div>
+                    <div>Moldura: <strong className="text-purple-300">{frameCount}</strong></div>
+                  </div>
+                  <div className="flex justify-between items-center pt-1 border-t border-slate-800 text-[11px] tabular-nums">
+                    <span>Soma Total: <strong>{sumTotal}</strong></span>
+                    <span>Custo: <strong className="text-emerald-300">R$ {totalCalculatedCost.toFixed(2)}</strong></span>
+                  </div>
+                </div>
+              )}
+
+              {/* Configuração de Concurso */}
+              <div className="space-y-3 pt-2 border-t border-slate-200">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-800 mb-1">
+                      Mês Ref *
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="MM/AAAA (ex: 11/2026)"
+                      value={monthRef}
+                      onChange={(e) => setMonthRef(e.target.value)}
+                      className="w-full border border-slate-300 bg-white rounded-lg p-2 text-xs focus:outline-purple-600 font-bold text-slate-900 tabular-nums"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-800 mb-1">
+                      Concurso Inicial *
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Ex: 3787"
+                      value={contest}
+                      onChange={(e) => setContest(e.target.value)}
+                      className="w-full border border-slate-300 bg-white rounded-lg p-2 text-xs focus:outline-purple-600 font-bold text-slate-900 tabular-nums"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Data ({gameDate ? gameDate.split('-').reverse().join('/') : 'DD/MM/AAAA'})
+                    </label>
+                    <input
+                      type="date"
+                      lang="pt-BR"
+                      value={gameDate}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        setGameDate(nextVal);
+                        if (nextVal && nextVal.includes('-')) {
+                          const [y, m] = nextVal.split('-');
+                          if (y && m) setMonthRef(`${m}/${y}`);
+                        }
+                      }}
+                      className="w-full border border-slate-300 bg-white rounded-lg p-2 text-xs font-bold text-slate-800 focus:outline-purple-600 tabular-nums"
+                      required
+                    />
+                  </div>
+                </div>
+
+                {(() => {
+                  const checkDate = parseDateSafely(gameDate);
+                  const lType = isMegaSena ? 'megasena' : 'lotofacil';
+                  const drawStatus = isDrawDay(checkDate, lType);
+                  if (drawStatus.isDraw) {
+                    return (
+                      <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                        <span className="font-semibold">
+                          Dia letivo Caixa ({getDayNameBR(checkDate)} · sorteio às {getDrawTimeTextForDate(checkDate)})
+                        </span>
+                      </div>
+                    );
+                  }
+                  const nextValid = getNextDrawDate(checkDate, lType);
+                  const nextIso = formatDateToYYYYMMDD(nextValid.date);
+                  return (
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-50 border border-amber-300 text-[11px] text-amber-950">
+                      <span className="font-semibold">
+                        Sem sorteio nesta data ({drawStatus.reason}). Próximo dia letivo: <strong>{nextValid.dateFormatted}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setGameDate(nextIso);
+                          setMonthRef(formatDateToMonthRef(nextValid.date));
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[10px] cursor-pointer transition shrink-0"
+                      >
+                        Ajustar para {nextValid.dateFormatted}
+                      </button>
+                    </div>
+                  );
+                })()}
+              </div>
+
+              {submitError && (
+                <div className="p-3 bg-red-50 text-red-800 border border-red-200 text-xs font-bold rounded-lg leading-relaxed">
+                  Erro ao salvar: {submitError}
+                </div>
+              )}
+            </div>
+
+            {/* Footer fixo */}
+            <div className="px-4 sm:px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={isSubmitting || isUploading}
+                className="flex-1 min-h-[44px] bg-slate-200/80 hover:bg-slate-200 text-slate-800 font-bold py-2.5 rounded-xl text-xs transition cursor-pointer"
+              >
+                Fechar
+              </button>
+              <button
+                type="submit"
+                disabled={isSubmitting || isUploading}
+                className="flex-[2] min-h-[44px] bg-purple-700 hover:bg-purple-800 text-white font-bold py-2.5 rounded-xl text-xs transition shadow-sm disabled:opacity-50 cursor-pointer"
+              >
+                {isSubmitting
+                  ? 'Salvando...'
+                  : isUploading
+                  ? 'Processando...'
+                  : selectedNumbers.length >= stats.minNumbers
+                  ? `Salvar Aposta (${selectedNumbers.length} dezenas)`
+                  : 'Salvar Aposta'}
+              </button>
+            </div>
+          </form>
+        )}
       </div>
     </div>
   );

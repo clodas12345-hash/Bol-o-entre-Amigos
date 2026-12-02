@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
-import { db, isQuotaError } from '../lib/firebase';
+import { db, isQuotaError, isAIStudioPreview } from '../lib/firebase';
+import { updatePreviewSandboxGames } from '../lib/previewSandbox';
 import { useToast } from './NotificationManager';
 import { LOTOFACIL_PRICES, MEGASENA_PRICES, getCorrectGameCost } from '../lib/prizes';
 import { extractContestNumber } from './GameHistory';
@@ -89,19 +90,23 @@ export default function EditGameModal({ game, onClose, onGameUpdated }: EditGame
         updateData.customPrize = null;
       }
 
-      await updateDoc(doc(db, 'games', game.id), updateData);
+      if (isAIStudioPreview) {
+        updatePreviewSandboxGames([{ id: String(game.id), patch: updateData }]);
+      } else {
+        await updateDoc(doc(db, 'games', game.id), updateData);
 
-      // Atualiza cache local do APK se existir
-      try {
-        const cached = localStorage.getItem('bolao_cache_games');
-        if (cached) {
-          const list = JSON.parse(cached);
-          if (Array.isArray(list)) {
-            const updated = list.map((g: any) => g.id === game.id ? { ...g, ...updateData } : g);
-            localStorage.setItem('bolao_cache_games', JSON.stringify(updated));
+        // Atualiza cache local do APK se existir
+        try {
+          const cached = localStorage.getItem('bolao_cache_games');
+          if (cached) {
+            const list = JSON.parse(cached);
+            if (Array.isArray(list)) {
+              const updated = list.map((g: any) => g.id === game.id ? { ...g, ...updateData } : g);
+              localStorage.setItem('bolao_cache_games', JSON.stringify(updated));
+            }
           }
-        }
-      } catch {}
+        } catch {}
+      }
 
       addToast(`Aposta #${contestNumParsed} editada com sucesso!`, 'success');
       if (onGameUpdated) onGameUpdated();

@@ -1,12 +1,15 @@
 import { useState, useMemo, useEffect } from 'react';
 import { doc, deleteDoc, writeBatch } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { db, isAIStudioPreview } from '../lib/firebase';
+import { deletePreviewSandboxGames } from '../lib/previewSandbox';
 import { calculateGamePrize, getCorrectGameCost } from '../lib/prizes';
 import { useToast } from './NotificationManager';
 import PrizeSplitModal from './PrizeSplitModal';
 import { usePermissions } from '../lib/PermissionsContext';
 import { formatAnyDateBR } from '../lib/formatters';
 import EditGameModal from './EditGameModal';
+import TicketAndResultModal from './TicketAndResultModal';
+import ResultPdfBatchModal from './ResultPdfBatchModal';
 
 interface GameHistoryProps {
   games: any[];
@@ -98,7 +101,8 @@ export default function GameHistory({
   const [selectedYearFilter, setSelectedYearFilter] = useState('all');
   const [selectedPrizeFilter, setSelectedPrizeFilter] = useState<'all' | 'winning' | 'non_winning' | '15_hits' | '14_hits' | '13_hits'>('all');
   const [selectedNumbersFilter, setSelectedNumbersFilter] = useState<number[]>([]);
-  const [selectedReceiptUrl, setSelectedReceiptUrl] = useState<string | null>(null);
+  const [selectedTicketModal, setSelectedTicketModal] = useState<{ game: any; initialTab: 'ticket' | 'result_pdf' } | null>(null);
+  const [showResultPdfBatchModal, setShowResultPdfBatchModal] = useState(false);
   const [splitModalData, setSplitModalData] = useState<{ totalPrize: number; contestName?: string } | null>(null);
   const [expandedContests, setExpandedContests] = useState<Record<string, boolean>>({});
   const [showDeleteAllConfirm, setShowDeleteAllConfirm] = useState(false);
@@ -123,6 +127,12 @@ export default function GameHistory({
     setGroupToDelete(null);
 
     // Atualiza cache local imediatamente
+    if (isAIStudioPreview) {
+      deletePreviewSandboxGames(Array.from(idsToRemove, String));
+      addToast(`Todas as ${currentGroup.games.length} apostas do ${currentGroup.contestTitle} foram removidas do Preview.`, 'success');
+      return;
+    }
+
     try {
       const cached = localStorage.getItem('bolao_cache_games');
       if (cached) {
@@ -230,11 +240,11 @@ export default function GameHistory({
         ? game.numbers.map((n: any) => Number(n)).sort((a: number, b: number) => a - b)
         : [];
 
-      const savedPrize = Number(game.prizeAmount || game.customPrize || game.prize || 0);
-      const savedHits = Number(game.hits || 0);
+      const savedPrize = Number(game.prizeAmount || game.customPrize || game.prize || game.resultPdfPrizeAmount || 0);
+      const savedHits = Number(game.hits || game.resultPdfHitsCount || 0);
 
       const prizeInfo = targetResult && targetResult.numbers?.length > 0
-        ? calculateGamePrize(gameNumbers, resDrawn, game.customPrize, targetResult)
+        ? calculateGamePrize(gameNumbers, resDrawn, game.customPrize ?? (savedPrize > 0 ? savedPrize : undefined), targetResult)
         : (savedPrize > 0
             ? {
                 hits: savedHits || 11,
@@ -508,14 +518,18 @@ export default function GameHistory({
         return;
       }
 
-      const BATCH_SIZE = 450;
-      for (let i = 0; i < gamesToDelete.length; i += BATCH_SIZE) {
-        const chunk = gamesToDelete.slice(i, i + BATCH_SIZE);
-        const batch = writeBatch(db);
-        chunk.forEach(g => {
-          batch.delete(doc(db, 'games', g.id));
-        });
-        await batch.commit();
+      if (isAIStudioPreview) {
+        deletePreviewSandboxGames(gamesToDelete.map((g: any) => String(g.id)));
+      } else {
+        const BATCH_SIZE = 450;
+        for (let i = 0; i < gamesToDelete.length; i += BATCH_SIZE) {
+          const chunk = gamesToDelete.slice(i, i + BATCH_SIZE);
+          const batch = writeBatch(db);
+          chunk.forEach(g => {
+            batch.delete(doc(db, 'games', g.id));
+          });
+          await batch.commit();
+        }
       }
 
       addToast(`🧹 Varredura concluída com sucesso! Mantido apenas o Concurso #${targetNumber} e removidos ${groupsToRemove.length} concursos duplicados (${gamesToDelete.length} apostas excluídas).`, 'success');
@@ -579,28 +593,23 @@ export default function GameHistory({
   return (
     <div className="bg-white rounded-2xl border border-gray-200 shadow-sm overflow-hidden space-y-0">
       
-      {/* Modal de Comprovante de Aposta */}
-      {selectedReceiptUrl && (
-        <div className="fixed inset-0 bg-black/80 flex items-center justify-center p-4 z-50">
-          <div className="bg-white p-4 rounded-xl max-w-lg w-full max-h-[90vh] flex flex-col">
-            <div className="flex justify-between items-center mb-3">
-              <h3 className="font-bold text-gray-800 text-sm">Bilhete do Histórico</h3>
-              <button
-                onClick={() => setSelectedReceiptUrl(null)}
-                className="text-gray-500 hover:text-gray-800 font-bold p-1 cursor-pointer"
-              >
-                ✕ Fechar
-              </button>
-            </div>
-            <div className="overflow-auto flex-1 flex items-center justify-center bg-gray-100 rounded-lg p-2">
-              <img
-                src={selectedReceiptUrl}
-                alt="Comprovante arquivado"
-                className="max-h-[70vh] object-contain rounded"
-              />
-            </div>
-          </div>
-        </div>
+      {/* Modal Completo: Imagem do Bilhete Oficial & PDF do Resultado */}
+      {selectedTicketModal && (
+        <TicketAndResultModal
+          game={selectedTicketModal.game}
+          initialTab={selectedTicketModal.initialTab}
+          canEdit={isAdminOrCounselor || can('games_create')}
+          onClose={() => setSelectedTicketModal(null)}
+          onOpenAiBatchUpload={() => setShowResultPdfBatchModal(true)}
+        />
+      )}
+
+      {/* Modal de Reconhecimento por IA e Anexo em Lote de PDFs de Resultado */}
+      {showResultPdfBatchModal && (
+        <ResultPdfBatchModal
+          games={games}
+          onClose={() => setShowResultPdfBatchModal(false)}
+        />
       )}
 
       {/* Modal de Rateio Automático */}
@@ -629,7 +638,18 @@ export default function GameHistory({
           </h2>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          {(isAdminOrCounselor || can('games_create')) && (
+            <button
+              type="button"
+              onClick={() => setShowResultPdfBatchModal(true)}
+              className="px-3 py-1.5 bg-amber-400 hover:bg-amber-300 text-gray-950 text-xs font-black rounded-xl transition cursor-pointer flex items-center gap-1.5"
+              title="Enviar PDFs ou fotos de resultado para a IA reconhecer e anexar ao volante correspondente"
+            >
+              <span>📄</span>
+              <span>Subir Resultados (IA)</span>
+            </button>
+          )}
           {onClose && (
             <button
               onClick={onClose}
@@ -1097,10 +1117,24 @@ export default function GameHistory({
 
                                         {game.receiptURL && (
                                           <button
-                                            onClick={() => setSelectedReceiptUrl(game.receiptURL)}
+                                            onClick={() => setSelectedTicketModal({ game, initialTab: 'ticket' })}
                                             className="text-xs text-blue-600 hover:text-blue-800 font-bold underline cursor-pointer whitespace-nowrap"
                                           >
                                             Ver Bilhete
+                                          </button>
+                                        )}
+
+                                        {(hitsInfo.isWinner || Number(game.resultPdfPrizeAmount || 0) > 0) && (
+                                          <button
+                                            onClick={() => setSelectedTicketModal({ game, initialTab: 'result_pdf' })}
+                                            className="text-xs text-emerald-700 hover:text-emerald-900 font-bold underline cursor-pointer whitespace-nowrap"
+                                            title={
+                                              game.resultPdfUrl
+                                                ? 'Ver resultado anexado a este bilhete premiado'
+                                                : 'Ver ou anexar o resultado deste bilhete premiado'
+                                            }
+                                          >
+                                            Ver Resultado
                                           </button>
                                         )}
 
