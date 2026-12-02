@@ -1572,7 +1572,7 @@ export default function MembersList() {
                               }`}
                             >
                               <span>{isPaid ? '✓' : '⏳'}</span>
-                              <span>{member.paymentStatus || 'Pendente'}</span>
+                              <span>{isPaid ? 'Pago' : 'Pendente'}</span>
                             </button>
 
                             <span className={`px-2 py-1 rounded-lg text-[10px] font-bold uppercase ${
