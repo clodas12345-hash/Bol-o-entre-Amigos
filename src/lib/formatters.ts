@@ -13,7 +13,7 @@ export function formatFirstAndLastName(input?: any, fallback = 'Participante'): 
 
   let nameOrEmail = input;
   if (typeof input === 'object' && input !== null) {
-    nameOrEmail = input.displayName || input.name || input.userName || input.memberName || input.email || '';
+    nameOrEmail = input.displayName || input.name || input.userName || input.memberName || input.fullName || input.nome || input.monthPayment?.memberName || input.lastPayment?.memberName || input.email || '';
   }
 
   if (!nameOrEmail || typeof nameOrEmail !== 'string') return fallback;
@@ -32,6 +32,93 @@ export function formatFirstAndLastName(input?: any, fallback = 'Participante'): 
   const last = parts[parts.length - 1];
 
   return `${first} ${last}`;
+}
+
+/**
+ * Recupera o melhor nome de exibição de um membro, buscando em cascata no cadastro,
+ * nos registros de pagamentos correspondentes, comprovantes e telefone.
+ */
+export function resolveMemberDisplayName(member: any, payments: any[] = []): string {
+  if (!member) return 'Participante';
+
+  const isGeneric = (str?: string | null) => {
+    if (!str || typeof str !== 'string') return true;
+    const s = str.trim().toLowerCase();
+    return s === '' || s === 'participante' || s === 'sem nome' || s === 'membro';
+  };
+
+  // 1. Campos diretos no membro
+  const directCandidates = [
+    member.displayName,
+    member.name,
+    member.userName,
+    member.memberName,
+    member.fullName,
+    member.nome
+  ];
+  for (const c of directCandidates) {
+    if (!isGeneric(c)) return c.trim();
+  }
+
+  // 2. Pagamentos anexados ao próprio objeto (monthPayment / lastPayment)
+  const attachedPaymentCandidates = [
+    member.monthPayment?.memberName,
+    member.monthPayment?.name,
+    member.lastPayment?.memberName,
+    member.lastPayment?.name
+  ];
+  for (const c of attachedPaymentCandidates) {
+    if (!isGeneric(c)) return c.trim();
+  }
+
+  // 3. Pagamentos na coleção geral de pagamentos
+  if (Array.isArray(payments) && payments.length > 0) {
+    const cleanPhone = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
+    const matchingPayment = payments.find(p => {
+      const matchId = (p.userId && (p.userId === member.id || p.userId === member.uid)) ||
+                      (p.memberId && (p.memberId === member.id || p.memberId === member.uid));
+      const matchPhone = cleanPhone && p.phone && normalizeBrazilianPhoneDigits(p.phone) === cleanPhone;
+      return (matchId || matchPhone) && (!isGeneric(p.memberName) || !isGeneric(p.name));
+    });
+    if (matchingPayment) {
+      const pName = matchingPayment.memberName || matchingPayment.name;
+      if (!isGeneric(pName)) return pName.trim();
+    }
+  }
+
+  // 4. Cache local de membros
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const rawLocal = localStorage.getItem('bolao_local_members');
+      if (rawLocal) {
+        const localList: any[] = JSON.parse(rawLocal);
+        const cleanPhone = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
+        const match = localList.find(l =>
+          (member.id && (l.id === member.id || l.uid === member.id)) ||
+          (cleanPhone && l.phone && normalizeBrazilianPhoneDigits(l.phone) === cleanPhone)
+        );
+        if (match) {
+          const lCandidates = [match.displayName, match.name, match.userName, match.memberName];
+          for (const c of lCandidates) {
+            if (!isGeneric(c)) return c.trim();
+          }
+        }
+      }
+    }
+  } catch {}
+
+  // 5. E-mail
+  if (member.email && typeof member.email === 'string') {
+    const emailPrefix = member.email.split('@')[0].trim();
+    if (emailPrefix) return emailPrefix;
+  }
+
+  // 6. Telefone formatado
+  if (member.phone) {
+    return formatPhoneDisplay(member.phone);
+  }
+
+  return 'Participante';
 }
 
 /**

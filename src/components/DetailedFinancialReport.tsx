@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import { collection, doc, updateDoc, getDoc, getDocs, query, where, setDoc, addDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
 import { db, isQuotaError, auth } from '../lib/firebase';
-import { formatFirstAndLastName, formatPhoneDisplay, getWhatsAppCobrarUrl, calculatePendingMonths, isMemberActiveInMonth, normalizeBrazilianPhoneDigits } from '../lib/formatters';
+import { formatFirstAndLastName, formatPhoneDisplay, getWhatsAppCobrarUrl, calculatePendingMonths, isMemberActiveInMonth, normalizeBrazilianPhoneDigits, resolveMemberDisplayName } from '../lib/formatters';
 import { useToast } from './NotificationManager';
 import PixPaymentArea from './PixPaymentArea';
 import { PixConfig, DEFAULT_PIX_CONFIG } from '../lib/pix';
@@ -26,10 +26,32 @@ import {
   Users
 } from 'lucide-react';
 
+// Helpers de persistência local para contornar problemas de limite de cota do Firestore
+const getLocalMembers = (): any[] => {
+  try {
+    const saved = localStorage.getItem('bolao_local_members');
+    return saved ? JSON.parse(saved) : [];
+  } catch {
+    return [];
+  }
+};
+
 export default function DetailedFinancialReport() {
   const { setIsQuotaExceeded } = usePool();
   const { can } = usePermissions();
-  const { payments, members } = useData();
+  const { payments, members: syncMembers } = useData();
+
+  const members = useMemo(() => {
+    const local = getLocalMembers();
+    const combined = [...syncMembers];
+    local.forEach(loc => {
+      const exists = combined.some(c => c.id === loc.id || (loc.phone && c.phone === loc.phone));
+      if (!exists) {
+        combined.push(loc);
+      }
+    });
+    return combined;
+  }, [syncMembers]);
   const [selectedReceipt, setSelectedReceipt] = useState<string | null>(null);
   const [selectedPaymentForModal, setSelectedPaymentForModal] = useState<any | null>(null);
   const [isUpdatingStatus, setIsUpdatingStatus] = useState<string | null>(null);
@@ -228,8 +250,8 @@ export default function DetailedFinancialReport() {
 
         const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
         const allMemberPayments = payments.filter(p =>
-          p.userId === member.id ||
-          p.userId === member.uid ||
+          (p.userId && (p.userId === member.id || p.userId === member.uid)) ||
+          (p.memberId && (p.memberId === member.id || p.memberId === member.uid)) ||
           (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)
         );
         const filteredPayments = showAllTime
@@ -246,10 +268,11 @@ export default function DetailedFinancialReport() {
         return isMemberActiveInMonth(member, monthKey);
       })
       .map(member => {
+        const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
         const allMemberPayments = payments.filter(p =>
-          p.userId === member.id ||
-          p.userId === member.uid ||
-          (member.phone && p.phone && normalizeBrazilianPhoneDigits(p.phone) === normalizeBrazilianPhoneDigits(member.phone))
+          (p.userId && (p.userId === member.id || p.userId === member.uid)) ||
+          (p.memberId && (p.memberId === member.id || p.memberId === member.uid)) ||
+          (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)
         );
 
         const filteredPayments = showAllTime
@@ -277,8 +300,18 @@ export default function DetailedFinancialReport() {
 
         const receiptForMonth = monthPayment?.receiptURL || monthPayment?.receiptUrl || profileReceipt?.imageUrl || (showAllTime ? lastPayment?.receiptURL : null);
 
+        // Resolve o nome completo buscando em cascata no membro, em monthPayment/lastPayment e em todos os pagamentos vinculados
+        const resolvedDisplayName = resolveMemberDisplayName({
+          ...member,
+          monthPayment,
+          lastPayment
+        }, allMemberPayments);
+        const formattedName = formatFirstAndLastName(resolvedDisplayName);
+
         return {
           ...member,
+          displayName: resolvedDisplayName,
+          resolvedName: formattedName,
           quotas,
           totalInvested,
           lastPayment,
@@ -289,18 +322,42 @@ export default function DetailedFinancialReport() {
         };
       })
       .sort((a, b) => {
-        const nameA = (a.displayName || a.name || a.email || '').trim();
-        const nameB = (b.displayName || b.name || b.email || '').trim();
+        const nameA = (a.resolvedName || a.displayName || a.name || a.email || '').trim();
+        const nameB = (b.resolvedName || b.displayName || b.name || b.email || '').trim();
         return nameA.localeCompare(nameB, 'pt-BR', { sensitivity: 'base' });
       });
   }, [members, payments, showAllTime, showPendingOnly, monthKey]);
+
+  // Sincroniza em background caso o documento não tivesse displayName preenchido mas foi encontrado em pagamentos
+  useEffect(() => {
+    baseReport.forEach(item => {
+      const isGeneric = !item.displayName || 
+        item.displayName.trim().toLowerCase() === 'participante' || 
+        item.displayName.trim().toLowerCase() === 'sem nome' || 
+        item.displayName.trim().toLowerCase() === 'membro';
+      const hasRealName = item.resolvedName && 
+        item.resolvedName.trim().toLowerCase() !== 'participante' && 
+        item.resolvedName.trim().toLowerCase() !== 'sem nome' &&
+        !item.resolvedName.includes('(');
+      if (item.id && isGeneric && hasRealName) {
+        const colName = item.collectionName || 'members';
+        updateDoc(doc(db, colName, item.id), { displayName: item.resolvedName }).catch(() => {});
+        updateDoc(doc(db, 'users', item.id), { displayName: item.resolvedName }).catch(() => {});
+        try {
+          const local = getLocalMembers();
+          const updated = local.map(l => (l.id === item.id ? { ...l, displayName: item.resolvedName } : l));
+          localStorage.setItem('bolao_local_members', JSON.stringify(updated));
+        } catch {}
+      }
+    });
+  }, [baseReport]);
 
   const report = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     if (!q) return baseReport;
     const qDigits = q.replace(/\D/g, '');
     return baseReport.filter(m => {
-      const name = (m.displayName || m.name || m.email || '').toLowerCase();
+      const name = (m.resolvedName || m.displayName || m.name || m.email || '').toLowerCase();
       const phone = (m.phone || '').replace(/\D/g, '');
       return name.includes(q) || (qDigits.length > 0 && phone.includes(qDigits));
     });
@@ -319,8 +376,9 @@ export default function DetailedFinancialReport() {
   }, [baseReport]);
 
   const getInitials = (rawName: string) => {
-    const parts = rawName.trim().split(/\s+/).filter(Boolean);
-    if (parts.length === 0) return 'P';
+    const clean = (rawName || '').replace(/[^\p{L}\p{N}\s]/gu, '').trim();
+    const parts = clean.split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return '👥';
     if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
     return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
   };
@@ -328,7 +386,7 @@ export default function DetailedFinancialReport() {
   const openMemberDetails = (m: any, isPaid: boolean) => {
     const paymentObj = m.monthPayment || m.lastPayment || {
       id: `payment_${m.id}_${monthKey}`,
-      memberName: m.displayName || m.name || m.email,
+      memberName: m.displayName || m.resolvedName || m.name || m.email,
       userId: m.id || m.uid,
       phone: m.phone,
       amount: (Number(m.quotas) > 0 ? Number(m.quotas) : 1) * (pixConfig.defaultAmount || 20.00),
