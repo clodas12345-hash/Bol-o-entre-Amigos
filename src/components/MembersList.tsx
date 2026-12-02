@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { collection, getDocs, getDoc, setDoc, doc, updateDoc, deleteDoc, addDoc, serverTimestamp, onSnapshot } from 'firebase/firestore';
+import { collection, getDocs, getDoc, setDoc, doc, updateDoc, deleteDoc, addDoc, serverTimestamp, onSnapshot, query, where } from 'firebase/firestore';
 import { auth, db, isQuotaError } from '../lib/firebase';
 import { useToast } from './NotificationManager';
 import { formatFirstAndLastName, getWhatsAppCobrarUrl, formatPhoneDisplay, normalizeBrazilianPhoneDigits, calculatePendingMonths, isMemberActiveInMonth } from '../lib/formatters';
@@ -102,6 +102,36 @@ export default function MembersList() {
   const [filterMonth, setFilterMonth] = useState<number>(new Date().getMonth() + 1);
   const [filterYear, setFilterYear] = useState<number>(new Date().getFullYear());
   const monthKey = `${String(filterMonth).padStart(2, '0')}/${filterYear}`;
+  const [modalCustomMonth, setModalCustomMonth] = useState<number>(new Date().getMonth() + 1);
+  const [modalCustomYear, setModalCustomYear] = useState<number>(new Date().getFullYear());
+  const [modalSelectedCustomMonths, setModalSelectedCustomMonths] = useState<string[]>([]);
+  const [modalMultiSelect, setModalMultiSelect] = useState<boolean>(false);
+
+  const isMemberPaidInMonth = (member: any, targetMonthKey: string) => {
+    const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
+    return payments.some(p => 
+      (p.userId === member.id || p.userId === member.uid || (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)) && 
+      p.month === targetMonthKey
+    ) || (member.paymentStatus === 'Pago' && (!member.lastPaidMonth || member.lastPaidMonth === targetMonthKey));
+  };
+
+  const handlePrevMonth = () => {
+    if (filterMonth === 1) {
+      setFilterMonth(12);
+      setFilterYear(prev => prev - 1);
+    } else {
+      setFilterMonth(prev => prev - 1);
+    }
+  };
+
+  const handleNextMonth = () => {
+    if (filterMonth === 12) {
+      setFilterMonth(1);
+      setFilterYear(prev => prev + 1);
+    } else {
+      setFilterMonth(prev => prev + 1);
+    }
+  };
 
   useEffect(() => {
     const params = new URLSearchParams(location.search);
@@ -315,24 +345,30 @@ export default function MembersList() {
   const executePaymentStatusChange = async (member: any, newStatus: 'Pago' | 'Pendente', targetMonth?: 'current' | 'previous', monthRefStr?: string, prevMonthKey?: string) => {
     const isLatePreviousMonth = targetMonth === 'previous';
     const quotas = Number(member.quotas) > 0 ? Number(member.quotas) : 1;
+    const targetMonthKey = monthRefStr || monthKey;
+    const memberId = member.id || member.uid;
+    const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
 
     if (member.isLocalOnly) {
       try {
         const local = getLocalMembers();
         const updated = local.map(m => {
-          if (m.id === member.id) {
-            return { ...m, paymentStatus: newStatus, lastPaidMonth: monthRefStr || m.lastPaidMonth };
+          if (m.id === member.id || (m.phone && member.phone && m.phone === member.phone)) {
+            return {
+              ...m,
+              paymentStatus: newStatus,
+              lastPaidMonth: newStatus === 'Pago' ? targetMonthKey : ''
+            };
           }
           return m;
         });
         localStorage.setItem('bolao_local_members', JSON.stringify(updated));
-        addToast(`Status de pagamento local alterado para "${newStatus}"`, 'info');
+        addToast(newStatus === 'Pago' ? 'Pagamento registrado!' : 'Pagamento desfeito (marcado como Pendente).', 'info');
         fetchMembers();
         if (newStatus === 'Pago') {
-          const fallbackMonth = monthRefStr || `${String(new Date().getMonth() + 1).padStart(2, '0')}/${new Date().getFullYear()}`;
           setThankYouModalData({
             member,
-            confirmedMonth: fallbackMonth,
+            confirmedMonth: targetMonthKey,
             quotas,
             amount: quotas * 20.0
           });
@@ -344,21 +380,39 @@ export default function MembersList() {
     }
 
     try {
-      const colName = member.collectionName || 'members';
-      const updatePayload: any = { paymentStatus: newStatus };
-      if (newStatus === 'Pago' && monthRefStr) {
-        updatePayload.lastPaidMonth = monthRefStr;
-        updatePayload.lastHomologatedAt = serverTimestamp();
-      }
-      await updateDoc(doc(db, colName, member.id), updatePayload);
+      const [curM, curY] = (member.lastPaidMonth || '').split('/').map(Number);
+      const [newM, newY] = targetMonthKey.split('/').map(Number);
+      const curVal = (curY || 0) * 12 + (curM || 0);
+      const newVal = (newY || 0) * 12 + (newM || 0);
+      const nextLastPaid = (!member.lastPaidMonth || newVal >= curVal) ? targetMonthKey : member.lastPaidMonth;
 
-      if (newStatus === 'Pago' && monthRefStr) {
+      const updatePayload: any = { paymentStatus: newStatus };
+      if (newStatus === 'Pago') {
+        updatePayload.lastPaidMonth = nextLastPaid;
+        updatePayload.lastHomologatedAt = serverTimestamp();
+      } else {
+        updatePayload.lastPaidMonth = '';
+      }
+
+      const primaryCol = member.collectionName || (member.uid ? 'users' : 'members');
+      const secondaryCol = primaryCol === 'users' ? 'members' : 'users';
+
+      if (memberId) {
+        await setDoc(doc(db, primaryCol, memberId), updatePayload, { merge: true }).catch(() => {});
+        await setDoc(doc(db, secondaryCol, memberId), updatePayload, { merge: true }).catch(() => {});
+      }
+      if (member.uid && member.uid !== memberId) {
+        await setDoc(doc(db, primaryCol, member.uid), updatePayload, { merge: true }).catch(() => {});
+        await setDoc(doc(db, secondaryCol, member.uid), updatePayload, { merge: true }).catch(() => {});
+      }
+
+      if (newStatus === 'Pago') {
         await addDoc(collection(db, 'payments'), {
           userId: member.uid || member.id,
           memberName: member.displayName || member.name || 'Participante',
           phone: member.phone || '',
           amount: quotas * 20.0,
-          month: monthRefStr,
+          month: targetMonthKey,
           isLatePayment: isLatePreviousMonth,
           createdAt: serverTimestamp(),
           homologatedBy: auth.currentUser?.email || 'Administrador'
@@ -375,7 +429,7 @@ export default function MembersList() {
               quotas,
               paymentStatus: 'Pago',
               paidInArrearsAt: new Date().toISOString(),
-              monthRef: monthRefStr
+              monthRef: targetMonthKey
             };
             if (snapDoc.exists()) {
               const existingMembers: any[] = snapDoc.data().members || [];
@@ -393,21 +447,63 @@ export default function MembersList() {
             }
           } catch {}
         }
+      } else {
+        // DESFAZER PAGAMENTO: Deletar registros correspondentes de 'payments'
+        const isMatchingPayment = (p: any) =>
+          (p.userId === member.id || p.userId === member.uid || (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)) && 
+          p.month === targetMonthKey;
+
+        const matchingPayments = payments.filter(isMatchingPayment);
+        if (matchingPayments.length > 0) {
+          await Promise.all(
+            matchingPayments.map(p => deleteDoc(doc(db, 'payments', p.id)).catch(() => {}))
+          );
+        }
+
+        try {
+          const qPay = query(collection(db, 'payments'), where('month', '==', targetMonthKey));
+          const pSnap = await getDocs(qPay);
+          const toDelete = pSnap.docs.filter(d => {
+            const data = d.data() as any;
+            const sameUser = (data.userId && (data.userId === member.id || data.userId === member.uid));
+            const pPhone = data.phone ? normalizeBrazilianPhoneDigits(data.phone) : '';
+            const samePhone = (memberPhoneClean && pPhone && memberPhoneClean === pPhone);
+            return sameUser || samePhone;
+          });
+          if (toDelete.length > 0) {
+            await Promise.all(toDelete.map(d => deleteDoc(doc(db, 'payments', d.id)).catch(() => {})));
+          }
+        } catch {}
       }
 
+      // Sincronizar cache local
+      try {
+        const local = getLocalMembers();
+        const updated = local.map(m => {
+          if (m.id === member.id || (member.uid && m.id === member.uid) || (m.phone && member.phone && m.phone === member.phone)) {
+            return {
+              ...m,
+              paymentStatus: newStatus,
+              lastPaidMonth: newStatus === 'Pago' ? targetMonthKey : ''
+            };
+          }
+          return m;
+        });
+        localStorage.setItem('bolao_local_members', JSON.stringify(updated));
+      } catch {}
+
       addToast(
-        isLatePreviousMonth
-          ? `Pagamento atrasado salvo no mês anterior (${monthRefStr}) e status alterado para "Pago"!`
-          : `Status de pagamento alterado para "${newStatus}"!`,
-        'success'
+        newStatus === 'Pago'
+          ? (isLatePreviousMonth ? `Pagamento atrasado salvo no mês anterior (${targetMonthKey})!` : `Pagamento de ${targetMonthKey} registrado!`)
+          : `Pagamento de ${targetMonthKey} desfeito (marcado como Pendente).`,
+        newStatus === 'Pago' ? 'success' : 'info'
       );
       fetchMembers();
 
       if (newStatus === 'Pago') {
-        const fallbackMonth = monthRefStr || `${String(new Date().getMonth() + 1).padStart(2, '0')}/${new Date().getFullYear()}`;
         setThankYouModalData({
           member,
-          confirmedMonth: fallbackMonth,
+          confirmedMonth: targetMonthKey,
           quotas,
           amount: quotas * 20.0
         });
@@ -417,23 +513,14 @@ export default function MembersList() {
         setIsQuotaExceeded(true);
         const local = getLocalMembers();
         const updated = local.map(m => {
-          if (m.id === member.id) {
-            return { ...m, paymentStatus: newStatus };
+          if (m.id === member.id || (member.uid && m.id === member.uid) || (m.phone && member.phone && m.phone === member.phone)) {
+            return { ...m, paymentStatus: newStatus, lastPaidMonth: newStatus === 'Pago' ? targetMonthKey : '' };
           }
           return m;
         });
         localStorage.setItem('bolao_local_members', JSON.stringify(updated));
-        addToast(`Status alterado localmente para "${newStatus}" devido ao limite de cota do servidor.`, 'info');
+        addToast(`Status alterado localmente para "${newStatus}".`, 'info');
         fetchMembers();
-        if (newStatus === 'Pago') {
-          const fallbackMonth = monthRefStr || `${String(new Date().getMonth() + 1).padStart(2, '0')}/${new Date().getFullYear()}`;
-          setThankYouModalData({
-            member,
-            confirmedMonth: fallbackMonth,
-            quotas,
-            amount: quotas * 20.0
-          });
-        }
       } else {
         console.error('Erro ao atualizar status de pagamento:', err);
         addToast('Erro ao atualizar status de pagamento.', 'error');
@@ -442,12 +529,7 @@ export default function MembersList() {
   };
 
   const togglePaymentStatus = async (member: any) => {
-    const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
-    const isPaidInSelectedMonth = payments.some(p => 
-      (p.userId === member.id || p.userId === member.uid || (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)) && 
-      p.month === monthKey
-    ) || member.paymentStatus === 'Pago';
-
+    const isPaidInSelectedMonth = isMemberPaidInMonth(member, monthKey);
     const newStatus = isPaidInSelectedMonth ? 'Pendente' : 'Pago';
     if (newStatus === 'Pago') {
       const currentMonthStr = monthKey;
@@ -455,6 +537,10 @@ export default function MembersList() {
       const prevDate = new Date(yNum, mNum - 2, 1);
       const prevMonthStr = `${String(prevDate.getMonth() + 1).padStart(2, '0')}/${prevDate.getFullYear()}`;
       const prevMonthKey = `${prevDate.getFullYear()}-${String(prevDate.getMonth() + 1).padStart(2, '0')}`;
+      setModalCustomMonth(mNum);
+      setModalCustomYear(yNum);
+      setModalSelectedCustomMonths([currentMonthStr]);
+      setModalMultiSelect(false);
       setLatePaymentModal({
         member,
         currentMonthStr,
@@ -466,12 +552,104 @@ export default function MembersList() {
     await executePaymentStatusChange(member, 'Pendente', 'current', monthKey);
   };
 
+  const executePaymentForMultipleMonths = async (member: any, monthsToPay: string[]) => {
+    const quotas = Number(member.quotas) > 0 ? Number(member.quotas) : 1;
+    const memberId = member.id || member.uid;
+    const primaryCol = member.collectionName || (member.uid ? 'users' : 'members');
+    const secondaryCol = primaryCol === 'users' ? 'members' : 'users';
+    const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
+
+    try {
+      const sortedMonths = Array.from(new Set(monthsToPay)).sort((a, b) => {
+        const [ma, ya] = a.split('/').map(Number);
+        const [mb, yb] = b.split('/').map(Number);
+        return (ya * 12 + ma) - (yb * 12 + mb);
+      });
+      if (sortedMonths.length === 0) return;
+
+      const lastMonth = sortedMonths[sortedMonths.length - 1];
+      const [curM, curY] = (member.lastPaidMonth || '').split('/').map(Number);
+      const [newM, newY] = lastMonth.split('/').map(Number);
+      const curVal = (curY || 0) * 12 + (curM || 0);
+      const newVal = (newY || 0) * 12 + (newM || 0);
+      const nextLastPaid = (!member.lastPaidMonth || newVal >= curVal) ? lastMonth : member.lastPaidMonth;
+
+      const updatePayload: any = {
+        paymentStatus: 'Pago',
+        lastPaidMonth: nextLastPaid,
+        lastHomologatedAt: serverTimestamp()
+      };
+
+      if (memberId) {
+        await setDoc(doc(db, primaryCol, memberId), updatePayload, { merge: true }).catch(() => {});
+        await setDoc(doc(db, secondaryCol, memberId), updatePayload, { merge: true }).catch(() => {});
+      }
+      if (member.uid && member.uid !== memberId) {
+        await setDoc(doc(db, primaryCol, member.uid), updatePayload, { merge: true }).catch(() => {});
+        await setDoc(doc(db, secondaryCol, member.uid), updatePayload, { merge: true }).catch(() => {});
+      }
+
+      for (const m of sortedMonths) {
+        const alreadyExists = payments.some(p => 
+          (p.userId === member.id || p.userId === member.uid || (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)) && 
+          p.month === m
+        );
+        if (!alreadyExists) {
+          await addDoc(collection(db, 'payments'), {
+            userId: member.uid || member.id,
+            memberName: member.displayName || member.name || 'Participante',
+            phone: member.phone || '',
+            amount: quotas * 20.0,
+            month: m,
+            createdAt: serverTimestamp(),
+            homologatedBy: auth.currentUser?.email || 'Administrador'
+          }).catch(() => {});
+        }
+      }
+
+      try {
+        const local = getLocalMembers();
+        const updated = local.map(m => {
+          if (m.id === member.id || (member.uid && m.id === member.uid) || (m.phone && member.phone && m.phone === member.phone)) {
+            return {
+              ...m,
+              paymentStatus: 'Pago',
+              lastPaidMonth: nextLastPaid
+            };
+          }
+          return m;
+        });
+        localStorage.setItem('bolao_local_members', JSON.stringify(updated));
+      } catch {}
+
+      addToast(`Quitação de ${sortedMonths.length} mês(es) (${sortedMonths.join(', ')}) registrada com sucesso!`, 'success');
+      fetchMembers();
+
+      setThankYouModalData({
+        member,
+        confirmedMonth: sortedMonths.join(', '),
+        quotas,
+        amount: quotas * 20.0 * sortedMonths.length
+      });
+    } catch (err) {
+      console.error('Erro ao quitar múltiplos meses:', err);
+      addToast('Erro ao registrar pagamentos.', 'error');
+    }
+  };
+
   const sendWhatsApp = (member: any) => {
     const name = formatFirstAndLastName(member.displayName || 'Participante');
     const quotas = Number(member.quotas) || 1;
     const pendingMonths = calculatePendingMonths(member);
     const url = getWhatsAppCobrarUrl(member.phone, name, quotas, 20.00, '11953292570', pendingMonths);
-    window.open(url, '_blank');
+    try {
+      const win = window.open(url, '_blank', 'noopener,noreferrer');
+      if (!win) {
+        window.location.href = url;
+      }
+    } catch {
+      window.location.href = url;
+    }
   };
 
   const toggleApproval = async (member: any) => {
@@ -915,17 +1093,17 @@ export default function MembersList() {
       return approvedMembers;
     }
     if (memberFilterTab === 'unpaid') {
-      return approvedMembers.filter(m => m.paymentStatus === 'Pendente');
+      return approvedMembers.filter(m => !isMemberPaidInMonth(m, monthKey));
     }
     if (memberFilterTab === 'inactive') {
       return inactiveMembers;
     }
     return approvedMembers;
-  }, [memberFilterTab, approvedMembers, inactiveMembers]);
+  }, [memberFilterTab, approvedMembers, inactiveMembers, payments, monthKey]);
 
   const totalMembers = approvedMembers.length;
   const totalQuotas = approvedMembers.reduce((sum, m) => sum + (Number(m.quotas) || 1), 0);
-  const paidMembers = approvedMembers.filter(m => m.paymentStatus === 'Pago');
+  const paidMembers = approvedMembers.filter(m => isMemberPaidInMonth(m, monthKey));
   const paidQuotas = paidMembers.reduce((sum, m) => sum + (Number(m.quotas) || 1), 0);
 
   return (
@@ -962,85 +1140,376 @@ export default function MembersList() {
         </div>
       )}
 
-      {latePaymentModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-amber-200 space-y-4">
-            <div className="flex items-start justify-between gap-3 border-b border-gray-100 pb-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-10 h-10 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center text-xl shrink-0">
-                  ⏰
+      {latePaymentModal && (() => {
+        const m = latePaymentModal;
+        const currentMonthStr = m.currentMonthStr;
+        const prevMonthStr = m.prevMonthStr;
+        const quotas = Number(m.member.quotas) > 0 ? Number(m.member.quotas) : 1;
+        const unitAmount = 20.0;
+        const monthlyAmount = quotas * unitAmount;
+
+        // Meses anteriores no histórico (até 12 meses atrás)
+        const getPreviousMonths = (selectedMonthKey: string, lookback = 12): string[] => {
+          const [mNum, yNum] = selectedMonthKey.split('/').map(Number);
+          const result: string[] = [];
+          let curM = mNum;
+          let curY = yNum;
+          for (let i = 0; i < lookback; i++) {
+            curM--;
+            if (curM < 1) {
+              curM = 12;
+              curY--;
+            }
+            result.push(`${String(curM).padStart(2, '0')}/${curY}`);
+          }
+          return result;
+        };
+
+        const recentPastMonths = getPreviousMonths(currentMonthStr, 12);
+        // Filtra quais desses meses anteriores estão pendentes (não quitados)
+        const unpaidPastMonths = recentPastMonths.filter(pm => !isMemberPaidInMonth(m.member, pm));
+        const allPreviousPending = unpaidPastMonths.length > 0 ? unpaidPastMonths : [prevMonthStr];
+        const allPreviousPendingSorted = [...allPreviousPending].sort((a, b) => {
+          const [ma, ya] = a.split('/').map(Number);
+          const [mb, yb] = b.split('/').map(Number);
+          return (ya * 12 + ma) - (yb * 12 + mb);
+        });
+
+        const allMonthsToPay = Array.from(new Set([...allPreviousPendingSorted, currentMonthStr])).sort((a, b) => {
+          const [ma, ya] = a.split('/').map(Number);
+          const [mb, yb] = b.split('/').map(Number);
+          return (ya * 12 + ma) - (yb * 12 + mb);
+        });
+
+        const customSelectedMonthKey = `${String(modalCustomMonth).padStart(2, '0')}/${modalCustomYear}`;
+        const isCustomMonthPaid = isMemberPaidInMonth(m.member, customSelectedMonthKey);
+
+        const MONTH_ITEMS = [
+          { num: 1, short: 'Jan', full: 'Janeiro' },
+          { num: 2, short: 'Fev', full: 'Fevereiro' },
+          { num: 3, short: 'Mar', full: 'Março' },
+          { num: 4, short: 'Abr', full: 'Abril' },
+          { num: 5, short: 'Mai', full: 'Maio' },
+          { num: 6, short: 'Jun', full: 'Junho' },
+          { num: 7, short: 'Jul', full: 'Julho' },
+          { num: 8, short: 'Ago', full: 'Agosto' },
+          { num: 9, short: 'Set', full: 'Setembro' },
+          { num: 10, short: 'Out', full: 'Outubro' },
+          { num: 11, short: 'Nov', full: 'Novembro' },
+          { num: 12, short: 'Dez', full: 'Dezembro' }
+        ];
+
+        const toggleMultiMonth = (mKey: string) => {
+          if (modalSelectedCustomMonths.includes(mKey)) {
+            setModalSelectedCustomMonths(modalSelectedCustomMonths.filter(item => item !== mKey));
+          } else {
+            setModalSelectedCustomMonths([...modalSelectedCustomMonths, mKey]);
+          }
+        };
+
+        const totalMultiAmount = modalSelectedCustomMonths.length * monthlyAmount;
+
+        return (
+          <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 animate-in fade-in duration-150">
+            <div className="bg-white rounded-3xl max-w-lg w-full p-4 sm:p-6 shadow-2xl border border-amber-200 space-y-4 max-h-[92vh] overflow-y-auto">
+              {/* Cabeçalho */}
+              <div className="flex items-start justify-between gap-3 border-b border-gray-100 pb-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-10 h-10 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center text-xl shrink-0">
+                    ⏰
+                  </div>
+                  <div>
+                    <h4 className="font-black text-gray-900 text-sm sm:text-base">
+                      Confirmar Pagamento
+                    </h4>
+                    <p className="text-[11px] text-amber-800 font-bold">
+                      {m.member.displayName || 'Sem Nome'} • {quotas} {quotas === 1 ? 'cota' : 'cotas'} (R$ {monthlyAmount.toFixed(2).replace('.', ',')}/mês)
+                    </p>
+                  </div>
                 </div>
-                <div>
-                  <h4 className="font-black text-gray-900 text-sm sm:text-base">
-                    Pagamento Pendente / Atrasado?
-                  </h4>
-                  <p className="text-[11px] text-amber-700 font-bold">
-                    Participante: {latePaymentModal.member.displayName}
-                  </p>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setLatePaymentModal(null)}
+                  className="text-gray-400 hover:text-gray-700 font-bold text-lg p-1 cursor-pointer"
+                  title="Fechar"
+                >
+                  ✕
+                </button>
               </div>
+
+              {/* Status do Participante */}
+              <div className="bg-amber-50/90 border border-amber-200/90 rounded-2xl p-3 text-xs text-amber-950 space-y-1">
+                <p className="font-bold flex items-center gap-1.5">
+                  <span className="text-red-600">●</span>
+                  <span>Status em {currentMonthStr}: <span className="underline text-red-700 font-black">Pendente</span></span>
+                </p>
+                {allPreviousPendingSorted.length > 0 && (
+                  <p className="text-[11px] text-amber-800">
+                    Detectados <strong>{allPreviousPendingSorted.length} mês(es) anterior(es)</strong> pendente(s): <strong>{allPreviousPendingSorted.join(', ')}</strong>.
+                  </p>
+                )}
+                <p className="text-[11px] text-amber-700">
+                  Escolha como deseja registrar a quitação:
+                </p>
+              </div>
+
+              {/* Ações Rápidas */}
+              <div className="space-y-2">
+                <div className="text-[11px] font-black text-gray-500 uppercase tracking-wider px-1">
+                  ⚡ Ações Rápidas:
+                </div>
+
+                {/* 1. Mês Atual Selecionado */}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setLatePaymentModal(null);
+                    await executePaymentStatusChange(m.member, 'Pago', 'current', m.currentMonthStr, m.prevMonthKey);
+                  }}
+                  className="w-full py-3 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs transition cursor-pointer shadow-xs flex items-center justify-between group"
+                >
+                  <span className="flex items-center gap-2.5 text-left">
+                    <span className="text-sm bg-white/20 px-1.5 py-0.5 rounded">✓</span>
+                    <div>
+                      <div>Quitar Mês Atual ({currentMonthStr})</div>
+                      <div className="text-[10px] text-emerald-100 font-normal">
+                        Pagamento regular • R$ {monthlyAmount.toFixed(2).replace('.', ',')}
+                      </div>
+                    </div>
+                  </span>
+                  <span className="text-emerald-100 group-hover:translate-x-0.5 transition">➔</span>
+                </button>
+
+                {/* 2. Mês Anterior */}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setLatePaymentModal(null);
+                    await executePaymentStatusChange(m.member, 'Pago', 'previous', m.prevMonthStr, m.prevMonthKey);
+                  }}
+                  className="w-full py-3 px-3.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-black text-xs transition cursor-pointer shadow-xs flex items-center justify-between group"
+                >
+                  <span className="flex items-center gap-2.5 text-left">
+                    <span className="text-sm bg-white/20 px-1.5 py-0.5 rounded">📅</span>
+                    <div>
+                      <div>Quitar Mês Anterior ({prevMonthStr})</div>
+                      <div className="text-[10px] text-amber-100 font-normal">
+                        Pagamento atrasado • R$ {monthlyAmount.toFixed(2).replace('.', ',')}
+                      </div>
+                    </div>
+                  </span>
+                  <span className="text-amber-100 group-hover:translate-x-0.5 transition">➔</span>
+                </button>
+
+                {/* 3. Quitar Todos os Meses Anteriores */}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setLatePaymentModal(null);
+                    await executePaymentForMultipleMonths(m.member, allPreviousPendingSorted);
+                  }}
+                  className="w-full py-3 px-3.5 rounded-xl bg-purple-700 hover:bg-purple-800 text-white font-black text-xs transition cursor-pointer shadow-xs flex items-center justify-between group"
+                >
+                  <span className="flex items-center gap-2.5 text-left">
+                    <span className="text-sm bg-white/20 px-1.5 py-0.5 rounded">⚡</span>
+                    <div>
+                      <div>Quitar Todos os Meses Anteriores ({allPreviousPendingSorted.length} {allPreviousPendingSorted.length === 1 ? 'mês' : 'meses'})</div>
+                      <div className="text-[10px] text-purple-200 font-normal">
+                        Meses: {allPreviousPendingSorted.join(', ')} • Total: R$ {(allPreviousPendingSorted.length * monthlyAmount).toFixed(2).replace('.', ',')}
+                      </div>
+                    </div>
+                  </span>
+                  <span className="text-purple-200 group-hover:translate-x-0.5 transition">➔</span>
+                </button>
+
+                {/* 4. Quitar Todos os Meses Anteriores + Mês Atual */}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setLatePaymentModal(null);
+                    await executePaymentForMultipleMonths(m.member, allMonthsToPay);
+                  }}
+                  className="w-full py-3 px-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs transition cursor-pointer shadow-xs flex items-center justify-between group"
+                >
+                  <span className="flex items-center gap-2.5 text-left">
+                    <span className="text-sm bg-white/20 px-1.5 py-0.5 rounded">✨</span>
+                    <div>
+                      <div>Quitar Todos Anteriores + Mês Atual ({allMonthsToPay.length} meses)</div>
+                      <div className="text-[10px] text-indigo-200 font-normal">
+                        Meses: {allMonthsToPay.join(', ')} • Total: R$ {(allMonthsToPay.length * monthlyAmount).toFixed(2).replace('.', ',')}
+                      </div>
+                    </div>
+                  </span>
+                  <span className="text-indigo-200 group-hover:translate-x-0.5 transition">➔</span>
+                </button>
+              </div>
+
+              {/* Seção 2: Escolher Qual Mês Quitar */}
+              <div className="pt-3 border-t border-slate-200/80 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-black text-slate-800 flex items-center gap-1.5">
+                    <span>🎯</span>
+                    <span>Ou Escolher Qual Mês Quitar:</span>
+                  </div>
+
+                  {/* Alternar Seleção de Múltiplos Meses */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !modalMultiSelect;
+                      setModalMultiSelect(next);
+                      if (next && modalSelectedCustomMonths.length === 0) {
+                        setModalSelectedCustomMonths([customSelectedMonthKey]);
+                      }
+                    }}
+                    className={`text-[10px] font-bold px-2 py-1 rounded-lg border transition cursor-pointer ${
+                      modalMultiSelect
+                        ? 'bg-indigo-50 border-indigo-300 text-indigo-700'
+                        : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    {modalMultiSelect ? '☑️ Vários Meses Ativo' : '☐ Selecionar Vários'}
+                  </button>
+                </div>
+
+                {/* Seletor de Ano */}
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-bold text-slate-500">Ano:</span>
+                  <div className="flex items-center gap-1">
+                    {[2024, 2025, 2026, 2027].map(y => (
+                      <button
+                        key={y}
+                        type="button"
+                        onClick={() => setModalCustomYear(y)}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                          modalCustomYear === y
+                            ? 'bg-slate-900 text-white shadow-2xs'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        }`}
+                      >
+                        {y}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Grade de 12 Meses */}
+                <div className="grid grid-cols-4 sm:grid-cols-6 gap-1.5">
+                  {MONTH_ITEMS.map(item => {
+                    const monthKeyToCheck = `${String(item.num).padStart(2, '0')}/${modalCustomYear}`;
+                    const isPaidThis = isMemberPaidInMonth(m.member, monthKeyToCheck);
+                    const isSelected = modalMultiSelect
+                      ? modalSelectedCustomMonths.includes(monthKeyToCheck)
+                      : modalCustomMonth === item.num;
+
+                    return (
+                      <button
+                        key={item.num}
+                        type="button"
+                        onClick={() => {
+                          if (modalMultiSelect) {
+                            toggleMultiMonth(monthKeyToCheck);
+                          } else {
+                            setModalCustomMonth(item.num);
+                          }
+                        }}
+                        className={`p-2 rounded-xl text-center text-xs font-bold transition cursor-pointer border relative flex flex-col items-center justify-center gap-0.5 ${
+                          isSelected
+                            ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                            : isPaidThis
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                              : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        <span className="text-xs">{item.short}</span>
+                        <span className={`text-[9px] font-medium leading-none ${
+                          isSelected
+                            ? 'text-emerald-100'
+                            : isPaidThis
+                              ? 'text-emerald-600 font-bold'
+                              : 'text-slate-400'
+                        }`}>
+                          {isPaidThis ? '✓ Pago' : 'Pendente'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Confirmação do Mês Personalizado */}
+                {modalMultiSelect ? (
+                  <div className="space-y-2 pt-1">
+                    <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200 text-xs flex items-center justify-between">
+                      <div>
+                        <span className="font-bold text-slate-700">Selecionados: </span>
+                        <span className="text-slate-900 font-black">
+                          {modalSelectedCustomMonths.length > 0 ? modalSelectedCustomMonths.join(', ') : 'Nenhum'}
+                        </span>
+                      </div>
+                      <span className="font-bold text-emerald-700">
+                        R$ {totalMultiAmount.toFixed(2).replace('.', ',')}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={modalSelectedCustomMonths.length === 0}
+                      onClick={async () => {
+                        setLatePaymentModal(null);
+                        await executePaymentForMultipleMonths(m.member, modalSelectedCustomMonths);
+                      }}
+                      className="w-full py-2.5 px-4 bg-slate-900 hover:bg-black text-white rounded-xl text-xs font-black transition shadow-xs cursor-pointer disabled:opacity-50"
+                    >
+                      Salvar Quitação de {modalSelectedCustomMonths.length} Mês(es) (R$ {totalMultiAmount.toFixed(2).replace('.', ',')})
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-2 pt-1">
+                    <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200 text-xs flex items-center justify-between">
+                      <div>
+                        <span className="font-bold text-slate-700">Mês escolhido: </span>
+                        <span className="text-slate-900 font-black">
+                          {MONTH_ITEMS[modalCustomMonth - 1]?.full} / {modalCustomYear} ({customSelectedMonthKey})
+                        </span>
+                        <span className={`ml-2 text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                          isCustomMonthPaid
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-rose-100 text-rose-800'
+                        }`}>
+                          {isCustomMonthPaid ? 'Já está pago' : 'Pendente'}
+                        </span>
+                      </div>
+                      <span className="font-bold text-emerald-700">
+                        R$ {monthlyAmount.toFixed(2).replace('.', ',')}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setLatePaymentModal(null);
+                        await executePaymentStatusChange(m.member, 'Pago', 'current', customSelectedMonthKey);
+                      }}
+                      className="w-full py-2.5 px-4 bg-slate-900 hover:bg-black text-white rounded-xl text-xs font-black transition shadow-xs cursor-pointer flex items-center justify-center gap-2"
+                    >
+                      <span>✓</span>
+                      <span>Salvar Pagamento em {customSelectedMonthKey}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Botão Cancelar */}
               <button
                 type="button"
                 onClick={() => setLatePaymentModal(null)}
-                className="text-gray-400 hover:text-gray-700 font-bold text-base p-1 cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-
-            <div className="bg-amber-50/80 border border-amber-200 rounded-2xl p-3.5 text-xs text-amber-950 space-y-1.5 leading-relaxed">
-              <p className="font-bold">
-                O participante estava com pagamento <span className="underline text-red-700">Pendente</span>.
-              </p>
-              <p>
-                Deseja registrar este pagamento como <strong>atrasado referente ao mês anterior ({latePaymentModal.prevMonthStr})</strong> ou no <strong>mês atual ({latePaymentModal.currentMonthStr})</strong>?
-              </p>
-            </div>
-
-            <div className="space-y-2.5 pt-1">
-              <button
-                type="button"
-                onClick={async () => {
-                  const m = latePaymentModal;
-                  setLatePaymentModal(null);
-                  await executePaymentStatusChange(m.member, 'Pago', 'previous', m.prevMonthStr, m.prevMonthKey);
-                }}
-                className="w-full py-3 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-black text-xs transition cursor-pointer shadow-sm flex items-center justify-between"
-              >
-                <span className="flex items-center gap-2">
-                  <span>📅</span>
-                  <span>Pagamento Atrasado — Salvar no Mês Anterior ({latePaymentModal.prevMonthStr})</span>
-                </span>
-                <span>➔</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={async () => {
-                  const m = latePaymentModal;
-                  setLatePaymentModal(null);
-                  await executePaymentStatusChange(m.member, 'Pago', 'current', m.currentMonthStr, m.prevMonthKey);
-                }}
-                className="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs transition cursor-pointer shadow-sm flex items-center justify-between"
-              >
-                <span className="flex items-center gap-2">
-                  <span>✓</span>
-                  <span>Pagamento Regular — Salvar no Mês Atual ({latePaymentModal.currentMonthStr})</span>
-                </span>
-                <span>➔</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setLatePaymentModal(null)}
-                className="w-full py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold text-xs transition cursor-pointer"
+                className="w-full py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold text-xs transition cursor-pointer mt-1"
               >
                 Cancelar
               </button>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Abas Rápidas de Filtragem */}
       <div className="flex flex-wrap border-b border-gray-200 bg-gray-100/90 p-1.5 gap-1.5 text-xs rounded-xl w-full">
@@ -1098,7 +1567,7 @@ export default function MembersList() {
             }`}
           >
             <span>💳</span>
-            <span>Pagamento Pendente ({approvedMembers.filter(m => m.paymentStatus === 'Pendente').length})</span>
+            <span>Pagamento Pendente ({approvedMembers.filter(m => !isMemberPaidInMonth(m, monthKey)).length})</span>
           </button>
         )}
         {isAdmin && (
@@ -1247,7 +1716,7 @@ export default function MembersList() {
         </div>
       )}
 
-      {/* Seletor de Mês e Ano */}
+      {/* Seletor de Mês e Ano com Setas de Navegação */}
       <div className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-2xs flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <span className="text-sm font-semibold text-slate-700 flex items-center gap-1.5">
@@ -1258,7 +1727,16 @@ export default function MembersList() {
           </span>
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <button
+            type="button"
+            onClick={handlePrevMonth}
+            className="h-8 w-8 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-black flex items-center justify-center transition border border-slate-200/80 cursor-pointer active:scale-95 text-xs shadow-2xs"
+            title="Mês anterior (retroceder)"
+          >
+            ◀
+          </button>
+
           <select
             value={filterMonth}
             onChange={(e) => setFilterMonth(Number(e.target.value))}
@@ -1291,6 +1769,15 @@ export default function MembersList() {
               <option key={y} value={y}>{y}</option>
             ))}
           </select>
+
+          <button
+            type="button"
+            onClick={handleNextMonth}
+            className="h-8 w-8 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-black flex items-center justify-center transition border border-slate-200/80 cursor-pointer active:scale-95 text-xs shadow-2xs"
+            title="Próximo mês (avançar)"
+          >
+            ▶
+          </button>
         </div>
       </div>
 
@@ -1767,7 +2254,7 @@ export default function MembersList() {
                                     }`}
                                   >
                                     <span>{isPaid ? '✓' : '⏳'}</span>
-                                    <span>{member.paymentStatus || 'Pendente'}</span>
+                                    <span>{isPaid ? 'Pago' : 'Pendente'}</span>
                                   </button>
                                 </td>
 
