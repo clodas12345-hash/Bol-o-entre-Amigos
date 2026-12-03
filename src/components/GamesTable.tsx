@@ -92,7 +92,15 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     if (cloudGamesReady) setGamesReady(true);
   }, [cloudGamesReady]);
 
-  const [renewalPopupDismissed, setRenewalPopupDismissed] = useState(false);
+  const [renewalPopupDismissed, setRenewalPopupDismissed] = useState(() => {
+    try {
+      const storedDate = localStorage.getItem('bolao_renewal_dismissed_date');
+      const todayKey = new Date().toISOString().split('T')[0];
+      return storedDate === todayKey;
+    } catch {
+      return false;
+    }
+  });
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [showVolantesComparator, setShowVolantesComparator] = useState(false);
   const [showThermometer, setShowThermometer] = useState(false);
@@ -1350,50 +1358,69 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
               )}
             </div>
 
-            <div className="px-5 py-4 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row gap-2 shrink-0">
-              {(isAdmin || canCreateGames) && (
+            <div className="px-5 py-4 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3 shrink-0">
+              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  className="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
+                  onChange={(e) => {
+                    if (e.target.checked) {
+                      try {
+                        const todayKey = new Date().toISOString().split('T')[0];
+                        localStorage.setItem('bolao_renewal_dismissed_date', todayKey);
+                      } catch {}
+                      setRenewalPopupDismissed(true);
+                    }
+                  }}
+                />
+                <span>Não lembrar mais hoje</span>
+              </label>
+
+              <div className="flex flex-col sm:flex-row gap-2 w-full sm:w-auto">
+                {(isAdmin || canCreateGames) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRenewalPopupDismissed(true);
+                      setPlannerPrefill({
+                        startDateStr: nextTenDaysForecast.firstValidDrawDateKey,
+                        startContest: nextTenDaysForecast.firstValidContestNumber
+                      });
+                      setShowTenDayPlanner(true);
+                    }}
+                    className="flex-1 min-h-[44px] py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold text-xs sm:text-sm rounded-xl transition flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                  >
+                    <CalendarCheck className="w-4 h-4 shrink-0" />
+                    <span>Planejar e Fazer Jogos</span>
+                  </button>
+                )}
+                {canCreateGames && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRenewalPopupDismissed(true);
+                      window.dispatchEvent(new CustomEvent('bolao_open_new_game_prefill', {
+                        detail: {
+                          contest: String(nextTenDaysForecast.firstValidContestNumber),
+                          gameDate: nextTenDaysForecast.firstValidDrawDateKey,
+                          monthRef: nextTenDaysForecast.firstValidMonthRef
+                        }
+                      }));
+                    }}
+                    className="min-h-[44px] py-2.5 px-4 bg-white hover:bg-slate-100 text-slate-900 font-semibold text-xs sm:text-sm rounded-xl border border-slate-300 transition flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <Plus className="w-4 h-4 shrink-0" />
+                    <span>Cadastrar 1º Jogo</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => {
-                    setRenewalPopupDismissed(true);
-                    setPlannerPrefill({
-                      startDateStr: nextTenDaysForecast.firstValidDrawDateKey,
-                      startContest: nextTenDaysForecast.firstValidContestNumber
-                    });
-                    setShowTenDayPlanner(true);
-                  }}
-                  className="flex-1 min-h-[44px] py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold text-xs sm:text-sm rounded-xl transition flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                  onClick={() => setRenewalPopupDismissed(true)}
+                  className="min-h-[44px] py-2.5 px-4 bg-transparent hover:bg-slate-200/70 text-slate-600 font-medium text-xs sm:text-sm rounded-xl transition cursor-pointer whitespace-nowrap"
                 >
-                  <CalendarCheck className="w-4 h-4 shrink-0" />
-                  <span>Planejar e Fazer Jogos</span>
+                  Lembrar Depois
                 </button>
-              )}
-              {canCreateGames && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRenewalPopupDismissed(true);
-                    window.dispatchEvent(new CustomEvent('bolao_open_new_game_prefill', {
-                      detail: {
-                        contest: String(nextTenDaysForecast.firstValidContestNumber),
-                        gameDate: nextTenDaysForecast.firstValidDrawDateKey,
-                        monthRef: nextTenDaysForecast.firstValidMonthRef
-                      }
-                    }));
-                  }}
-                  className="min-h-[44px] py-2.5 px-4 bg-white hover:bg-slate-100 text-slate-900 font-semibold text-xs sm:text-sm rounded-xl border border-slate-300 transition flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
-                >
-                  <Plus className="w-4 h-4 shrink-0" />
-                  <span>Cadastrar 1º Jogo</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setRenewalPopupDismissed(true)}
-                className="min-h-[44px] py-2.5 px-4 bg-transparent hover:bg-slate-200/70 text-slate-600 font-medium text-xs sm:text-sm rounded-xl transition cursor-pointer whitespace-nowrap"
-              >
-                Lembrar Depois
-              </button>
+              </div>
             </div>
           </div>
         </div>

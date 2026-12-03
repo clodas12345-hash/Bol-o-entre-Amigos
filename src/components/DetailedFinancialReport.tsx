@@ -23,7 +23,8 @@ import {
   ChevronDown,
   X,
   Calendar,
-  Users
+  Users,
+  UserPlus
 } from 'lucide-react';
 
 // Helpers de persistência local para contornar problemas de limite de cota do Firestore
@@ -514,14 +515,37 @@ export default function DetailedFinancialReport() {
               </div>
             )}
 
-            <button
-              type="button"
-              onClick={() => setShowPixModal(true)}
-              className="h-10 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs transition flex items-center justify-center gap-2 cursor-pointer shadow-xs active:scale-[0.98] whitespace-nowrap shrink-0"
-            >
-              <QrCode className="w-4 h-4" />
-              <span>Chave PIX</span>
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    const tabBtn = document.querySelector('[data-tab="members"]') || document.querySelector('button:has-text("Participantes")') || Array.from(document.querySelectorAll('button')).find(el => el.textContent?.includes('Participantes'));
+                    if (tabBtn) {
+                      (tabBtn as HTMLElement).click();
+                    } else {
+                      window.location.href = '/?tab=members';
+                    }
+                  } catch {
+                    window.location.href = '/';
+                  }
+                }}
+                className="h-10 px-3.5 rounded-xl bg-slate-900 hover:bg-black text-white font-semibold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer shadow-xs active:scale-[0.98] whitespace-nowrap shrink-0"
+                title="Cadastrar ou gerenciar membros"
+              >
+                <UserPlus className="w-4 h-4" />
+                <span>+ Membro</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowPixModal(true)}
+                className="h-10 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs transition flex items-center justify-center gap-2 cursor-pointer shadow-xs active:scale-[0.98] whitespace-nowrap shrink-0"
+              >
+                <QrCode className="w-4 h-4" />
+                <span>Chave PIX</span>
+              </button>
+            </div>
           </div>
         </div>
 
