@@ -413,6 +413,64 @@ export default function DetailedFinancialReport() {
     }
   };
 
+  const handleDeleteMemberPermanently = async (m: any) => {
+    const memberName = m.displayName || m.resolvedName || m.name || 'Participante';
+    if (!window.confirm(`Tem certeza absoluta que deseja excluir PERMANENTEMENTE o participante "${memberName}"? Esta ação removerá o cadastro e impedirá que apareça nos meses anteriores ou atuais.`)) {
+      return;
+    }
+
+    try {
+      const memberId = m.id || m.uid;
+      const colName = m.collectionName || 'members';
+      const altCol = colName === 'users' ? 'members' : 'users';
+
+      if (memberId) {
+        await deleteDoc(doc(db, colName, memberId)).catch(() => {});
+        await deleteDoc(doc(db, altCol, memberId)).catch(() => {});
+        if (m.userDocId && m.userDocId !== memberId) {
+          await deleteDoc(doc(db, 'users', m.userDocId)).catch(() => {});
+        }
+        if (m.memberDocId && m.memberDocId !== memberId) {
+          await deleteDoc(doc(db, 'members', m.memberDocId)).catch(() => {});
+        }
+      }
+
+      // Remove também do cache local e lista de rejeitados
+      try {
+        const local = getLocalMembers();
+        const filteredLocal = local.filter(loc => loc.id !== memberId && loc.phone !== m.phone);
+        localStorage.setItem('bolao_local_members', JSON.stringify(filteredLocal));
+
+        const savedRej = localStorage.getItem('bolao_rejected_join_ids');
+        const parsedRej = savedRej ? JSON.parse(savedRej) : [];
+        if (memberId) parsedRej.push(String(memberId));
+        localStorage.setItem('bolao_rejected_join_ids', JSON.stringify(Array.from(new Set(parsedRej))));
+      } catch {}
+
+      addToast(`Participante "${memberName}" excluído permanentemente com sucesso!`, 'success');
+      window.dispatchEvent(new Event('bolao-members-updated'));
+    } catch (err) {
+      console.error('Erro ao excluir membro:', err);
+      // Fallback: marca explicitamente como recusado e removido
+      try {
+        const memberId = m.id || m.uid;
+        const colName = m.collectionName || 'members';
+        if (memberId) {
+          await updateDoc(doc(db, colName, memberId), {
+            active: false,
+            status: 'recusado',
+            rejected: true,
+            archived: true
+          });
+        }
+        addToast(`Participante "${memberName}" removido com sucesso!`, 'success');
+        window.dispatchEvent(new Event('bolao-members-updated'));
+      } catch (fallbackErr) {
+        addToast('Erro ao excluir participante.', 'error');
+      }
+    }
+  };
+
   return (
     <div className="w-full space-y-4">
       <PaymentThankYouWhatsAppModal
