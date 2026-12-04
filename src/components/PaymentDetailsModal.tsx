@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { doc, updateDoc, addDoc, collection, serverTimestamp, arrayUnion, deleteDoc } from 'firebase/firestore';
+import { doc, updateDoc, addDoc, collection, serverTimestamp, arrayUnion, deleteDoc, getDocs } from 'firebase/firestore';
 import { db, auth } from '../lib/firebase';
 import { useToast } from './NotificationManager';
 import { formatFirstAndLastName, normalizeBrazilianPhoneDigits } from '../lib/formatters';
@@ -243,34 +243,61 @@ export default function PaymentDetailsModal({
 
     setIsUpdating(true);
     try {
-      if (memberId) {
-        await updateDoc(doc(db, 'members', memberId), {
-          active: false,
-          status: 'inativo',
-          removedMonth: targetMonth
-        }).catch(() => {});
-        await updateDoc(doc(db, 'users', memberId), {
-          active: false,
-          status: 'inativo',
-          removedMonth: targetMonth
-        }).catch(() => {});
-        if (matchedMember?.userDocId) {
-          await updateDoc(doc(db, 'users', matchedMember.userDocId), {
-            active: false,
-            status: 'inativo',
-            removedMonth: targetMonth
-          }).catch(() => {});
-        }
-        if (matchedMember?.memberDocId) {
-          await updateDoc(doc(db, 'members', matchedMember.memberDocId), {
-            active: false,
-            status: 'inativo',
-            removedMonth: targetMonth
-          }).catch(() => {});
-        }
+      const idsToUpdate = new Set<string>();
+      if (memberId) idsToUpdate.add(String(memberId));
+      if (matchedMember?.id) idsToUpdate.add(String(matchedMember.id));
+      if (matchedMember?.uid) idsToUpdate.add(String(matchedMember.uid));
+      if (matchedMember?.userDocId) idsToUpdate.add(String(matchedMember.userDocId));
+      if (matchedMember?.memberDocId) idsToUpdate.add(String(matchedMember.memberDocId));
+
+      const phoneClean = normalizeBrazilianPhoneDigits(payment.phone || matchedMember?.phone || '');
+
+      const updatePromises: Promise<any>[] = [];
+      for (const id of idsToUpdate) {
+        updatePromises.push(
+          updateDoc(doc(db, 'members', id), { active: false, status: 'inativo', removedMonth: targetMonth }).catch(() => {})
+        );
+        updatePromises.push(
+          updateDoc(doc(db, 'users', id), { active: false, status: 'inativo', removedMonth: targetMonth }).catch(() => {})
+        );
       }
 
+      if (phoneClean) {
+        try {
+          const membersSnap = await getDocs(collection(db, 'members'));
+          membersSnap.forEach(d => {
+            const data = d.data();
+            if (data.phone && normalizeBrazilianPhoneDigits(data.phone) === phoneClean) {
+              updatePromises.push(updateDoc(doc(db, 'members', d.id), { active: false, status: 'inativo', removedMonth: targetMonth }).catch(() => {}));
+            }
+          });
+          const usersSnap = await getDocs(collection(db, 'users'));
+          usersSnap.forEach(d => {
+            const data = d.data();
+            if (data.phone && normalizeBrazilianPhoneDigits(data.phone) === phoneClean) {
+              updatePromises.push(updateDoc(doc(db, 'users', d.id), { active: false, status: 'inativo', removedMonth: targetMonth }).catch(() => {}));
+            }
+          });
+        } catch {}
+      }
+
+      await Promise.all(updatePromises);
+
+      try {
+        const local = JSON.parse(localStorage.getItem('bolao_local_members') || '[]');
+        const updatedLocal = local.map((loc: any) => {
+          const matchId = loc.id === memberId || (matchedMember && loc.id === matchedMember.id);
+          const matchPhone = phoneClean && loc.phone && normalizeBrazilianPhoneDigits(loc.phone) === phoneClean;
+          if (matchId || matchPhone) {
+            return { ...loc, active: false, status: 'inativo', removedMonth: targetMonth };
+          }
+          return loc;
+        });
+        localStorage.setItem('bolao_local_members', JSON.stringify(updatedLocal));
+      } catch {}
+
       addToast(`Participante "${memberName}" removido do mês atual (mantido no histórico)!`, 'success');
+      window.dispatchEvent(new Event('bolao-members-updated'));
       onStatusUpdated?.();
       onClose();
     } catch (err) {
