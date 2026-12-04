@@ -59,7 +59,6 @@ export default function PaymentDetailsModal({
   const [adminNote, setAdminNote] = useState('');
   const [showEnlargedImage, setShowEnlargedImage] = useState(false);
   const [thankYouModalData, setThankYouModalData] = useState<PaymentThankYouPayload | null>(null);
-
   const currentStatus = payment.status || payment.paymentStatus || 'Pendente';
   const matchedMember = members.find(m =>
     (payment.memberId && (m.id === payment.memberId || m.uid === payment.memberId)) ||
@@ -69,6 +68,12 @@ export default function PaymentDetailsModal({
   const displayName = matchedMember?.displayName || matchedMember?.name || payment.memberName || payment.name || 'Participante';
   const receiptImg = payment.receiptUrl || payment.receiptURL || payment.imageBase64 || '';
   const collectionTarget = payment.collectionName || 'payments';
+
+  const [isEditingMember, setIsEditingMember] = useState(false);
+  const [editName, setEditName] = useState(displayName);
+  const [editPhone, setEditPhone] = useState(payment.phone || matchedMember?.phone || '');
+  const [editQuotas, setEditQuotas] = useState<number>(Number(matchedMember?.quotas || 1));
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   // Consolida o histórico vindo do documento ou de metadados legados
   const historyList: AuditHistoryEntry[] = (() => {
@@ -250,9 +255,6 @@ export default function PaymentDetailsModal({
       if (matchedMember?.userDocId) idsToUpdate.add(String(matchedMember.userDocId));
       if (matchedMember?.memberDocId) idsToUpdate.add(String(matchedMember.memberDocId));
 
-      const phoneClean = normalizeBrazilianPhoneDigits(payment.phone || matchedMember?.phone || '');
-      const nameLower = memberName.toLowerCase();
-
       const updatePromises: Promise<any>[] = [];
       for (const id of idsToUpdate) {
         updatePromises.push(
@@ -263,37 +265,13 @@ export default function PaymentDetailsModal({
         );
       }
 
-      try {
-        const membersSnap = await getDocs(collection(db, 'members'));
-        membersSnap.forEach(d => {
-          const data = d.data();
-          const dPhone = normalizeBrazilianPhoneDigits(data.phone || '');
-          const dName = (data.displayName || data.name || '').toLowerCase();
-          if ((phoneClean && dPhone && dPhone === phoneClean) || (nameLower && dName && (dName === nameLower || dName.includes(nameLower) || nameLower.includes(dName)))) {
-            updatePromises.push(updateDoc(doc(db, 'members', d.id), { active: false, status: 'inativo', removedMonth: targetMonth }).catch(() => {}));
-          }
-        });
-
-        const usersSnap = await getDocs(collection(db, 'users'));
-        usersSnap.forEach(d => {
-          const data = d.data();
-          const dPhone = normalizeBrazilianPhoneDigits(data.phone || '');
-          const dName = (data.displayName || data.name || '').toLowerCase();
-          if ((phoneClean && dPhone && dPhone === phoneClean) || (nameLower && dName && (dName === nameLower || dName.includes(nameLower) || nameLower.includes(dName)))) {
-            updatePromises.push(updateDoc(doc(db, 'users', d.id), { active: false, status: 'inativo', removedMonth: targetMonth }).catch(() => {}));
-          }
-        });
-      } catch {}
-
       await Promise.all(updatePromises);
 
       try {
         const local = JSON.parse(localStorage.getItem('bolao_local_members') || '[]');
         const updatedLocal = local.map((loc: any) => {
           const matchId = idsToUpdate.has(String(loc.id)) || (matchedMember && loc.id === matchedMember.id);
-          const matchName = nameLower && (loc.displayName || loc.name || '').toLowerCase().includes(nameLower);
-          const matchPhone = phoneClean && loc.phone && normalizeBrazilianPhoneDigits(loc.phone) === phoneClean;
-          if (matchId || matchName || matchPhone) {
+          if (matchId) {
             return { ...loc, active: false, status: 'inativo', removedMonth: targetMonth };
           }
           return loc;
@@ -310,6 +288,117 @@ export default function PaymentDetailsModal({
       addToast('Erro ao remover participante.', 'error');
     } finally {
       setIsUpdating(false);
+    }
+  };
+
+  const handleSaveMemberEdit = async () => {
+    if (!editName.trim()) {
+      addToast('O nome do participante é obrigatório.', 'warning');
+      return;
+    }
+
+    setIsSavingEdit(true);
+    try {
+      const memberId = payment.memberId || payment.userId || matchedMember?.id;
+      const normalizedPhone = editPhone.trim() ? normalizeBrazilianPhoneDigits(editPhone) : '';
+
+      const idsToUpdate = new Set<string>();
+      if (memberId && !String(memberId).startsWith('payment_')) idsToUpdate.add(String(memberId));
+      if (matchedMember?.id) idsToUpdate.add(String(matchedMember.id));
+      if (matchedMember?.uid) idsToUpdate.add(String(matchedMember.uid));
+      if (matchedMember?.userDocId) idsToUpdate.add(String(matchedMember.userDocId));
+      if (matchedMember?.memberDocId) idsToUpdate.add(String(matchedMember.memberDocId));
+
+      const updatePromises: Promise<any>[] = [];
+      for (const id of idsToUpdate) {
+        updatePromises.push(
+          updateDoc(doc(db, 'members', id), {
+            displayName: editName.trim(),
+            name: editName.trim(),
+            phone: normalizedPhone,
+            quotas: Number(editQuotas) || 1
+          }).catch(() => {})
+        );
+        updatePromises.push(
+          updateDoc(doc(db, 'users', id), {
+            displayName: editName.trim(),
+            name: editName.trim(),
+            phone: normalizedPhone,
+            quotas: Number(editQuotas) || 1
+          }).catch(() => {})
+        );
+      }
+
+      const phoneClean = normalizeBrazilianPhoneDigits(payment.phone || matchedMember?.phone || '');
+      const oldNameLower = displayName.toLowerCase();
+
+      try {
+        const membersSnap = await getDocs(collection(db, 'members'));
+        membersSnap.forEach(d => {
+          const data = d.data();
+          const dPhone = normalizeBrazilianPhoneDigits(data.phone || '');
+          const dName = (data.displayName || data.name || '').toLowerCase();
+          if ((phoneClean && dPhone && dPhone === phoneClean) || (oldNameLower && dName && (dName === oldNameLower || dName.includes(oldNameLower)))) {
+            updatePromises.push(
+              updateDoc(doc(db, 'members', d.id), {
+                displayName: editName.trim(),
+                name: editName.trim(),
+                phone: normalizedPhone,
+                quotas: Number(editQuotas) || 1
+              }).catch(() => {})
+            );
+          }
+        });
+
+        const usersSnap = await getDocs(collection(db, 'users'));
+        usersSnap.forEach(d => {
+          const data = d.data();
+          const dPhone = normalizeBrazilianPhoneDigits(data.phone || '');
+          const dName = (data.displayName || data.name || '').toLowerCase();
+          if ((phoneClean && dPhone && dPhone === phoneClean) || (oldNameLower && dName && (dName === oldNameLower || dName.includes(oldNameLower)))) {
+            updatePromises.push(
+              updateDoc(doc(db, 'users', d.id), {
+                displayName: editName.trim(),
+                name: editName.trim(),
+                phone: normalizedPhone,
+                quotas: Number(editQuotas) || 1
+              }).catch(() => {})
+            );
+          }
+        });
+      } catch {}
+
+      await Promise.all(updatePromises);
+
+      try {
+        const local = JSON.parse(localStorage.getItem('bolao_local_members') || '[]');
+        const updatedLocal = local.map((loc: any) => {
+          const matchId = idsToUpdate.has(String(loc.id)) || (matchedMember && loc.id === matchedMember.id);
+          const matchName = oldNameLower && (loc.displayName || loc.name || '').toLowerCase().includes(oldNameLower);
+          const matchPhone = phoneClean && loc.phone && normalizeBrazilianPhoneDigits(loc.phone) === phoneClean;
+          if (matchId || matchName || matchPhone) {
+            return {
+              ...loc,
+              displayName: editName.trim(),
+              name: editName.trim(),
+              phone: normalizedPhone,
+              quotas: Number(editQuotas) || 1
+            };
+          }
+          return loc;
+        });
+        localStorage.setItem('bolao_local_members', JSON.stringify(updatedLocal));
+      } catch {}
+
+      addToast(`Cadastro de "${editName}" atualizado com sucesso!`, 'success');
+      window.dispatchEvent(new Event('bolao-members-updated'));
+      setIsEditingMember(false);
+      onStatusUpdated?.();
+    } catch (err) {
+      console.error('Erro ao salvar edição de cadastro:', err);
+      addToast('Erro ao atualizar cadastro.', 'error');
+    } finally {
+      setIsSavingEdit(false);
     }
   };
 
@@ -368,45 +457,126 @@ export default function PaymentDetailsModal({
         {/* Conteúdo rolável */}
         <div className="p-4 sm:p-6 overflow-y-auto space-y-6">
           
-          {/* Card de Resumo do Pagamento */}
-          <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 block">Participante</span>
-              <p className="font-black text-slate-900 text-sm mt-0.5">{formatFirstAndLastName(displayName)}</p>
-              {payment.phone && <p className="text-xs font-mono text-indigo-700 font-bold">{payment.phone}</p>}
-            </div>
-
-            <div>
-              <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 block">Valor & Mês</span>
-              <p className="font-black text-emerald-700 text-base mt-0.5">
-                R$ {(Number(payment.amount || payment.value || 20)).toFixed(2)}
-                <span className="text-xs text-slate-600 font-normal ml-2">({payment.month || 'Mês vigente'})</span>
-              </p>
-            </div>
-
-            <div>
-              <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 block">Status Atual</span>
-              <div className="mt-1 flex items-center gap-2">
-                <span className={`text-xs font-black px-3 py-1 rounded-full border ${getStatusBadgeColor(currentStatus)}`}>
-                  {currentStatus.toUpperCase()}
-                </span>
-              </div>
-            </div>
-
-            <div>
-              <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 block">Comprovante</span>
-              {receiptImg ? (
+          {/* Card de Resumo do Participante & Edição */}
+          <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200 space-y-3">
+            <div className="flex items-center justify-between border-b pb-2">
+              <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Dados do Participante</span>
+              {!isEditingMember ? (
                 <button
                   type="button"
-                  onClick={() => setShowEnlargedImage(true)}
-                  className="mt-1 text-xs font-bold text-indigo-600 hover:text-indigo-800 underline flex items-center gap-1.5 cursor-pointer"
+                  onClick={() => {
+                    setEditName(displayName);
+                    setEditPhone(payment.phone || matchedMember?.phone || '');
+                    setEditQuotas(Number(matchedMember?.quotas || 1));
+                    setIsEditingMember(true);
+                  }}
+                  className="text-xs font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-1 cursor-pointer bg-indigo-50 px-2.5 py-1 rounded-lg border border-indigo-200 transition"
                 >
-                  <span>🖼️</span> Visualizar Comprovante PIX
+                  <span>✏️</span> Editar Cadastro
                 </button>
               ) : (
-                <span className="text-xs text-slate-400 mt-1 block">Nenhum comprovante anexado</span>
+                <button
+                  type="button"
+                  onClick={() => setIsEditingMember(false)}
+                  className="text-xs font-bold text-slate-600 hover:text-slate-800 flex items-center gap-1 cursor-pointer bg-slate-200 px-2.5 py-1 rounded-lg transition"
+                >
+                  Cancelar Edição
+                </button>
               )}
             </div>
+
+            {!isEditingMember ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 block">Participante</span>
+                  <p className="font-black text-slate-900 text-sm mt-0.5">{formatFirstAndLastName(displayName)}</p>
+                  {payment.phone && <p className="text-xs font-mono text-indigo-700 font-bold">{payment.phone}</p>}
+                </div>
+
+                <div>
+                  <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 block">Valor & Mês</span>
+                  <p className="font-black text-emerald-700 text-base mt-0.5">
+                    R$ {(Number(payment.amount || payment.value || 20)).toFixed(2)}
+                    <span className="text-xs text-slate-600 font-normal ml-2">({payment.month || 'Mês vigente'})</span>
+                  </p>
+                  {matchedMember?.quotas && (
+                    <p className="text-[11px] text-slate-500 font-bold mt-0.5">Cotas: {matchedMember.quotas}</p>
+                  )}
+                </div>
+
+                <div>
+                  <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 block">Status Atual</span>
+                  <div className="mt-1 flex items-center gap-2">
+                    <span className={`text-xs font-black px-3 py-1 rounded-full border ${getStatusBadgeColor(currentStatus)}`}>
+                      {currentStatus.toUpperCase()}
+                    </span>
+                  </div>
+                </div>
+
+                <div>
+                  <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 block">Comprovante</span>
+                  {receiptImg ? (
+                    <button
+                      type="button"
+                      onClick={() => setShowEnlargedImage(true)}
+                      className="mt-1 text-xs font-bold text-indigo-600 hover:text-indigo-800 underline flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <span>🖼️</span> Visualizar Comprovante PIX
+                    </button>
+                  ) : (
+                    <span className="text-xs text-slate-400 mt-1 block">Nenhum comprovante anexado</span>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">Nome Completo *</label>
+                    <input
+                      type="text"
+                      value={editName}
+                      onChange={(e) => setEditName(e.target.value)}
+                      className="w-full text-xs font-bold bg-white border border-slate-300 rounded-xl p-2.5 text-gray-800 focus:outline-indigo-500 shadow-2xs"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">WhatsApp / Telefone</label>
+                    <input
+                      type="tel"
+                      value={editPhone}
+                      onChange={(e) => setEditPhone(e.target.value)}
+                      placeholder="Ex: 11 99999-8888"
+                      className="w-full text-xs bg-white border border-slate-300 rounded-xl p-2.5 text-gray-800 focus:outline-indigo-500 shadow-2xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">Cotas</label>
+                    <input
+                      type="number"
+                      min="1"
+                      value={editQuotas}
+                      onChange={(e) => setEditQuotas(Math.max(1, Number(e.target.value)))}
+                      className="w-full text-xs font-black bg-white border border-slate-300 rounded-xl p-2.5 text-gray-800 focus:outline-indigo-500 shadow-2xs"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={isSavingEdit}
+                    onClick={handleSaveMemberEdit}
+                    className="w-full py-2.5 px-4 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white font-black text-xs transition shadow-md flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                  >
+                    <span>{isSavingEdit ? 'Salvando...' : '💾 Salvar Alterações de Cadastro'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Seção de Alteração de Status pelo Admin com Registro Auditável */}
