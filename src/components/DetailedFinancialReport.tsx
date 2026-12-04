@@ -249,6 +249,10 @@ export default function DetailedFinancialReport() {
       .filter(member => {
         if (member.rejected === true || member.status === 'recusado') return false;
 
+        if (!showAllTime && !isMemberActiveInMonth(member, monthKey)) {
+          return false;
+        }
+
         const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
         const allMemberPayments = payments.filter(p =>
           (p.userId && (p.userId === member.id || p.userId === member.uid)) ||
