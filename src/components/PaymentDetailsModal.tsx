@@ -244,13 +244,14 @@ export default function PaymentDetailsModal({
     setIsUpdating(true);
     try {
       const idsToUpdate = new Set<string>();
-      if (memberId) idsToUpdate.add(String(memberId));
+      if (memberId && !String(memberId).startsWith('payment_')) idsToUpdate.add(String(memberId));
       if (matchedMember?.id) idsToUpdate.add(String(matchedMember.id));
       if (matchedMember?.uid) idsToUpdate.add(String(matchedMember.uid));
       if (matchedMember?.userDocId) idsToUpdate.add(String(matchedMember.userDocId));
       if (matchedMember?.memberDocId) idsToUpdate.add(String(matchedMember.memberDocId));
 
       const phoneClean = normalizeBrazilianPhoneDigits(payment.phone || matchedMember?.phone || '');
+      const nameLower = memberName.toLowerCase();
 
       const updatePromises: Promise<any>[] = [];
       for (const id of idsToUpdate) {
@@ -262,13 +263,37 @@ export default function PaymentDetailsModal({
         );
       }
 
+      try {
+        const membersSnap = await getDocs(collection(db, 'members'));
+        membersSnap.forEach(d => {
+          const data = d.data();
+          const dPhone = normalizeBrazilianPhoneDigits(data.phone || '');
+          const dName = (data.displayName || data.name || '').toLowerCase();
+          if ((phoneClean && dPhone && dPhone === phoneClean) || (nameLower && dName && (dName === nameLower || dName.includes(nameLower) || nameLower.includes(dName)))) {
+            updatePromises.push(updateDoc(doc(db, 'members', d.id), { active: false, status: 'inativo', removedMonth: targetMonth }).catch(() => {}));
+          }
+        });
+
+        const usersSnap = await getDocs(collection(db, 'users'));
+        usersSnap.forEach(d => {
+          const data = d.data();
+          const dPhone = normalizeBrazilianPhoneDigits(data.phone || '');
+          const dName = (data.displayName || data.name || '').toLowerCase();
+          if ((phoneClean && dPhone && dPhone === phoneClean) || (nameLower && dName && (dName === nameLower || dName.includes(nameLower) || nameLower.includes(dName)))) {
+            updatePromises.push(updateDoc(doc(db, 'users', d.id), { active: false, status: 'inativo', removedMonth: targetMonth }).catch(() => {}));
+          }
+        });
+      } catch {}
+
       await Promise.all(updatePromises);
 
       try {
         const local = JSON.parse(localStorage.getItem('bolao_local_members') || '[]');
         const updatedLocal = local.map((loc: any) => {
           const matchId = idsToUpdate.has(String(loc.id)) || (matchedMember && loc.id === matchedMember.id);
-          if (matchId) {
+          const matchName = nameLower && (loc.displayName || loc.name || '').toLowerCase().includes(nameLower);
+          const matchPhone = phoneClean && loc.phone && normalizeBrazilianPhoneDigits(loc.phone) === phoneClean;
+          if (matchId || matchName || matchPhone) {
             return { ...loc, active: false, status: 'inativo', removedMonth: targetMonth };
           }
           return loc;
