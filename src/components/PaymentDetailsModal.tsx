@@ -262,33 +262,13 @@ export default function PaymentDetailsModal({
         );
       }
 
-      if (phoneClean) {
-        try {
-          const membersSnap = await getDocs(collection(db, 'members'));
-          membersSnap.forEach(d => {
-            const data = d.data();
-            if (data.phone && normalizeBrazilianPhoneDigits(data.phone) === phoneClean) {
-              updatePromises.push(updateDoc(doc(db, 'members', d.id), { active: false, status: 'inativo', removedMonth: targetMonth }).catch(() => {}));
-            }
-          });
-          const usersSnap = await getDocs(collection(db, 'users'));
-          usersSnap.forEach(d => {
-            const data = d.data();
-            if (data.phone && normalizeBrazilianPhoneDigits(data.phone) === phoneClean) {
-              updatePromises.push(updateDoc(doc(db, 'users', d.id), { active: false, status: 'inativo', removedMonth: targetMonth }).catch(() => {}));
-            }
-          });
-        } catch {}
-      }
-
       await Promise.all(updatePromises);
 
       try {
         const local = JSON.parse(localStorage.getItem('bolao_local_members') || '[]');
         const updatedLocal = local.map((loc: any) => {
-          const matchId = loc.id === memberId || (matchedMember && loc.id === matchedMember.id);
-          const matchPhone = phoneClean && loc.phone && normalizeBrazilianPhoneDigits(loc.phone) === phoneClean;
-          if (matchId || matchPhone) {
+          const matchId = idsToUpdate.has(String(loc.id)) || (matchedMember && loc.id === matchedMember.id);
+          if (matchId) {
             return { ...loc, active: false, status: 'inativo', removedMonth: targetMonth };
           }
           return loc;
