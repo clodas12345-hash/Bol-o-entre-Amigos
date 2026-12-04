@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { doc, updateDoc, addDoc, collection, serverTimestamp, arrayUnion } from 'firebase/firestore';
+import { doc, updateDoc, addDoc, collection, serverTimestamp, arrayUnion, deleteDoc } from 'firebase/firestore';
 import { db, auth } from '../lib/firebase';
 import { useToast } from './NotificationManager';
 import { formatFirstAndLastName, normalizeBrazilianPhoneDigits } from '../lib/formatters';
@@ -233,6 +233,55 @@ export default function PaymentDetailsModal({
     }
   };
 
+  const handleDeleteMember = async () => {
+    const memberId = payment.memberId || payment.userId || matchedMember?.id;
+    const memberName = displayName;
+    if (!window.confirm(`Tem certeza absoluta que deseja excluir PERMANENTEMENTE o participante "${memberName}"? Esta ação removerá o cadastro e histórico.`)) {
+      return;
+    }
+
+    setIsUpdating(true);
+    try {
+      if (memberId) {
+        await deleteDoc(doc(db, 'members', memberId)).catch(() => {});
+        await deleteDoc(doc(db, 'users', memberId)).catch(() => {});
+        if (matchedMember?.userDocId) {
+          await deleteDoc(doc(db, 'users', matchedMember.userDocId)).catch(() => {});
+        }
+        if (matchedMember?.memberDocId) {
+          await deleteDoc(doc(db, 'members', matchedMember.memberDocId)).catch(() => {});
+        }
+      }
+
+      const matchingPayments = payments.filter(p => 
+        (p.memberId && p.memberId === memberId) ||
+        (p.userId && p.userId === memberId) ||
+        (p.phone && payment.phone && normalizeBrazilianPhoneDigits(p.phone) === normalizeBrazilianPhoneDigits(payment.phone))
+      );
+      await Promise.all(matchingPayments.map(p => deleteDoc(doc(db, 'payments', p.id)).catch(() => {})));
+
+      try {
+        const local = JSON.parse(localStorage.getItem('bolao_local_members') || '[]');
+        const filteredLocal = local.filter((loc: any) => loc.id !== memberId && loc.phone !== payment.phone);
+        localStorage.setItem('bolao_local_members', JSON.stringify(filteredLocal));
+
+        const savedRej = localStorage.getItem('bolao_rejected_join_ids');
+        const parsedRej = savedRej ? JSON.parse(savedRej) : [];
+        if (memberId) parsedRej.push(String(memberId));
+        localStorage.setItem('bolao_rejected_join_ids', JSON.stringify(Array.from(new Set(parsedRej))));
+      } catch {}
+
+      addToast(`Participante "${memberName}" excluído permanentemente!`, 'success');
+      onStatusUpdated?.();
+      onClose();
+    } catch (err) {
+      console.error('Erro ao excluir membro:', err);
+      addToast('Erro ao excluir participante.', 'error');
+    } finally {
+      setIsUpdating(false);
+    }
+  };
+
   const getStatusBadgeColor = (st: string) => {
     const clean = (st || '').toLowerCase();
     if (clean === 'pago' || clean === 'validado' || clean === 'approved' || clean === 'homologado') {
@@ -441,7 +490,15 @@ export default function PaymentDetailsModal({
         </div>
 
         {/* Rodapé da Modal */}
-        <div className="p-4 bg-slate-50 border-t border-slate-200 flex justify-end">
+        <div className="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
+          <button
+            type="button"
+            disabled={isUpdating}
+            onClick={handleDeleteMember}
+            className="px-4 py-2.5 rounded-xl bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 font-bold text-xs transition shadow-2xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <span>🗑️</span> Excluir Membro
+          </button>
           <button
             type="button"
             onClick={onClose}
