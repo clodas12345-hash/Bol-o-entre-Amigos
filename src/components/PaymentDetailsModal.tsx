@@ -236,47 +236,46 @@ export default function PaymentDetailsModal({
   const handleDeleteMember = async () => {
     const memberId = payment.memberId || payment.userId || matchedMember?.id;
     const memberName = displayName;
-    if (!window.confirm(`Tem certeza absoluta que deseja excluir PERMANENTEMENTE o participante "${memberName}"? Esta ação removerá o cadastro e histórico.`)) {
+    const targetMonth = payment.month || `${String(new Date().getMonth() + 1).padStart(2, '0')}/${new Date().getFullYear()}`;
+    if (!window.confirm(`Deseja remover o participante "${memberName}" a partir deste mês (${targetMonth})? Ele continuará visível no histórico dos meses anteriores.`)) {
       return;
     }
 
     setIsUpdating(true);
     try {
       if (memberId) {
-        await deleteDoc(doc(db, 'members', memberId)).catch(() => {});
-        await deleteDoc(doc(db, 'users', memberId)).catch(() => {});
+        await updateDoc(doc(db, 'members', memberId), {
+          active: false,
+          status: 'inativo',
+          removedMonth: targetMonth
+        }).catch(() => {});
+        await updateDoc(doc(db, 'users', memberId), {
+          active: false,
+          status: 'inativo',
+          removedMonth: targetMonth
+        }).catch(() => {});
         if (matchedMember?.userDocId) {
-          await deleteDoc(doc(db, 'users', matchedMember.userDocId)).catch(() => {});
+          await updateDoc(doc(db, 'users', matchedMember.userDocId), {
+            active: false,
+            status: 'inativo',
+            removedMonth: targetMonth
+          }).catch(() => {});
         }
         if (matchedMember?.memberDocId) {
-          await deleteDoc(doc(db, 'members', matchedMember.memberDocId)).catch(() => {});
+          await updateDoc(doc(db, 'members', matchedMember.memberDocId), {
+            active: false,
+            status: 'inativo',
+            removedMonth: targetMonth
+          }).catch(() => {});
         }
       }
 
-      const matchingPayments = payments.filter(p => 
-        (p.memberId && p.memberId === memberId) ||
-        (p.userId && p.userId === memberId) ||
-        (p.phone && payment.phone && normalizeBrazilianPhoneDigits(p.phone) === normalizeBrazilianPhoneDigits(payment.phone))
-      );
-      await Promise.all(matchingPayments.map(p => deleteDoc(doc(db, 'payments', p.id)).catch(() => {})));
-
-      try {
-        const local = JSON.parse(localStorage.getItem('bolao_local_members') || '[]');
-        const filteredLocal = local.filter((loc: any) => loc.id !== memberId && loc.phone !== payment.phone);
-        localStorage.setItem('bolao_local_members', JSON.stringify(filteredLocal));
-
-        const savedRej = localStorage.getItem('bolao_rejected_join_ids');
-        const parsedRej = savedRej ? JSON.parse(savedRej) : [];
-        if (memberId) parsedRej.push(String(memberId));
-        localStorage.setItem('bolao_rejected_join_ids', JSON.stringify(Array.from(new Set(parsedRej))));
-      } catch {}
-
-      addToast(`Participante "${memberName}" excluído permanentemente!`, 'success');
+      addToast(`Participante "${memberName}" removido do mês atual (mantido no histórico)!`, 'success');
       onStatusUpdated?.();
       onClose();
     } catch (err) {
-      console.error('Erro ao excluir membro:', err);
-      addToast('Erro ao excluir participante.', 'error');
+      console.error('Erro ao remover membro:', err);
+      addToast('Erro ao remover participante.', 'error');
     } finally {
       setIsUpdating(false);
     }

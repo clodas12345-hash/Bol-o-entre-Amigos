@@ -2432,20 +2432,34 @@ export default function MembersList() {
                 />
               </div>
 
-              <div className="flex gap-2 pt-2 border-t">
+              <div className="flex flex-col gap-2 pt-2 border-t">
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCloseEdit}
+                    className="flex-1 bg-gray-100 hover:bg-gray-200 text-gray-700 py-2 rounded-lg text-xs font-bold transition cursor-pointer"
+                  >
+                    Voltar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingEdit}
+                    className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white py-2 rounded-lg text-xs font-black shadow-md transition disabled:opacity-50 cursor-pointer"
+                  >
+                    {isSavingEdit ? 'Salvando...' : 'Salvar Alterações'}
+                  </button>
+                </div>
                 <button
                   type="button"
-                  onClick={handleCloseEdit}
-                  className="flex-1 bg-gray-100 hover:bg-gray-200 text-gray-700 py-2 rounded-lg text-xs font-bold transition cursor-pointer"
+                  onClick={async () => {
+                    if (window.confirm(`Deseja excluir/desativar o contato "${editingMember.displayName || editingMember.name}" a partir do mês atual? Ele continuará visível no histórico anterior.`)) {
+                      await deleteMember(editingMember);
+                      handleCloseEdit();
+                    }
+                  }}
+                  className="w-full bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 py-2 rounded-lg text-xs font-bold transition cursor-pointer flex items-center justify-center gap-1.5"
                 >
-                  Voltar
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSavingEdit}
-                  className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white py-2 rounded-lg text-xs font-black shadow-md transition disabled:opacity-50 cursor-pointer"
-                >
-                  {isSavingEdit ? 'Salvando...' : 'Salvar Alterações'}
+                  <span>🗑️</span> Excluir Contato (Manter Histórico)
                 </button>
               </div>
             </form>
