@@ -628,17 +628,15 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       const isNativePlatform = Capacitor.isNativePlatform();
       let usedClientSideFallback = false;
 
-      if (isNativePlatform) {
-        const apiKey = await getGeminiApiKey();
-        if (apiKey) {
-          try {
-            updateItem(item.id, { status: 'ocr', progress: 60, message: 'Analisando no APK...' });
-            const ocrResult = await performClientSideOcr(compressed.base64, apiKey);
-            fetchRes = { success: true, data: { success: true, ...ocrResult } };
-            usedClientSideFallback = true;
-          } catch (err: any) {
-            console.error('[UploadQueue] Erro no OCR direto do cliente no APK:', err);
-          }
+      const apiKey = await getGeminiApiKey();
+      if (apiKey) {
+        try {
+          updateItem(item.id, { status: 'ocr', progress: 60, message: 'Analisando via IA...' });
+          const ocrResult = await performClientSideOcr(compressed.base64, apiKey);
+          fetchRes = { success: true, data: { success: true, ...ocrResult } };
+          usedClientSideFallback = true;
+        } catch (err: any) {
+          console.error('[UploadQueue] Erro no OCR direto do cliente:', err);
         }
       }
 
