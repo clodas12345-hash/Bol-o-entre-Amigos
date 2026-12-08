@@ -622,52 +622,51 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
 
       updateItem(item.id, { status: 'ocr', progress: 40, message: 'Enviando imagem...' });
 
-      const apiUrl = getApiUrl('/api/lotofacil/ocr-receipt');
+      // Tenta primeiro direto pelo cliente (evita falhas de rede no APK e CORS/timeout)
       let fetchRes: any = null;
       let success = false;
 
-      const maxRetries = 2;
-      for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      const apiKey = await getGeminiApiKey();
+      if (apiKey) {
         try {
-          updateItem(item.id, { progress: 60, message: 'Analisando com IA...' });
-          fetchRes = await safeFetchJson<any>(
-            apiUrl,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ images: [compressed] })
-            },
-            45000
-          );
-
-          if (fetchRes.success && fetchRes.data?.success && Array.isArray(fetchRes.data?.games) && fetchRes.data.games.length > 0) {
+          updateItem(item.id, { status: 'ocr', progress: 60, message: 'Analisando via IA...' });
+          const ocrResult = await performClientSideOcr(compressed.base64, apiKey);
+          if (ocrResult && Array.isArray(ocrResult.games) && ocrResult.games.length > 0) {
+            fetchRes = { success: true, data: { success: true, ...ocrResult } };
             success = true;
-            break;
           }
-
-          if (fetchRes.status === 429 || fetchRes.status === 403) {
-            break;
-          }
-
-          console.warn(`[UploadQueue] Tentativa ${attempt} no servidor falhou:`, fetchRes.message);
-        } catch (e: any) {
-          console.warn(`[UploadQueue] Erro de rede na tentativa ${attempt}:`, e?.message);
+        } catch (err: any) {
+          console.warn('[UploadQueue] Falha na análise direta, tentando servidor:', err);
         }
       }
 
-      // Se o servidor falhou (ex: no APK), tenta o fallback direto pelo cliente se houver chave
+      // Se falhou no cliente, tenta o servidor como fallback
       if (!success) {
-        const apiKey = await getGeminiApiKey();
-        if (apiKey) {
+        const apiUrl = getApiUrl('/api/lotofacil/ocr-receipt');
+        const maxRetries = 2;
+        for (let attempt = 1; attempt <= maxRetries; attempt++) {
           try {
-            updateItem(item.id, { status: 'ocr', progress: 65, message: 'Tentando conexão direta...' });
-            const ocrResult = await performClientSideOcr(compressed.base64, apiKey);
-            if (ocrResult && Array.isArray(ocrResult.games) && ocrResult.games.length > 0) {
-              fetchRes = { success: true, data: { success: true, ...ocrResult } };
+            updateItem(item.id, { progress: 65, message: `Reconectando ao servidor (${attempt}/${maxRetries})...` });
+            fetchRes = await safeFetchJson<any>(
+              apiUrl,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ images: [compressed] })
+              },
+              45000
+            );
+
+            if (fetchRes.success && fetchRes.data?.success && Array.isArray(fetchRes.data?.games) && fetchRes.data.games.length > 0) {
               success = true;
+              break;
             }
-          } catch (err: any) {
-            console.error('[UploadQueue] Erro no fallback direto do cliente:', err);
+
+            if (fetchRes.status === 429 || fetchRes.status === 403) {
+              break;
+            }
+          } catch (e: any) {
+            console.warn(`[UploadQueue] Erro de rede no servidor na tentativa ${attempt}:`, e?.message);
           }
         }
       }
