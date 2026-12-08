@@ -810,8 +810,8 @@ REGRAS CRÍTICAS:
 5. Retorne estritamente o JSON válido sem texto adicional.`;
 
     const response = await generateWithFallback({
-      primaryModel: 'gemini-4-hydrogen',
-      fallbackModels: ['gemini-3.1-flash-lite'],
+      primaryModel: 'gemini-2.5-flash',
+      fallbackModels: ['gemini-3.5-flash-lite'],
       contents: {
         parts: [
           ...imageParts,
