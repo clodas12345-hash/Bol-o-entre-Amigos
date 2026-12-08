@@ -161,8 +161,8 @@ async function generateWithFallback(params: {
   const {
     contents,
     config,
-    primaryModel = 'gemini-3.1-flash-lite',
-    fallbackModels = ['gemini-4-hydrogen']
+    primaryModel = 'gemini-2.5-flash',
+    fallbackModels = ['gemini-3.5-flash-lite']
   } = params;
 
   const modelsToTry = Array.from(new Set([primaryModel, ...fallbackModels]));
