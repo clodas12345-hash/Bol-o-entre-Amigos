@@ -624,55 +624,50 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
 
       const apiUrl = getApiUrl('/api/lotofacil/ocr-receipt');
       let fetchRes: any = null;
+      let success = false;
 
-      const isNativePlatform = Capacitor.isNativePlatform();
-      let usedClientSideFallback = false;
-
-      const apiKey = await getGeminiApiKey();
-      if (apiKey) {
+      const maxRetries = 2;
+      for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
-          updateItem(item.id, { status: 'ocr', progress: 60, message: 'Analisando via IA...' });
-          const ocrResult = await performClientSideOcr(compressed.base64, apiKey);
-          fetchRes = { success: true, data: { success: true, ...ocrResult } };
-          usedClientSideFallback = true;
-        } catch (err: any) {
-          console.error('[UploadQueue] Erro no OCR direto do cliente:', err);
+          updateItem(item.id, { progress: 60, message: 'Analisando com IA...' });
+          fetchRes = await safeFetchJson<any>(
+            apiUrl,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ images: [compressed] })
+            },
+            45000
+          );
+
+          if (fetchRes.success && fetchRes.data?.success && Array.isArray(fetchRes.data?.games) && fetchRes.data.games.length > 0) {
+            success = true;
+            break;
+          }
+
+          if (fetchRes.status === 429 || fetchRes.status === 403) {
+            break;
+          }
+
+          console.warn(`[UploadQueue] Tentativa ${attempt} no servidor falhou:`, fetchRes.message);
+        } catch (e: any) {
+          console.warn(`[UploadQueue] Erro de rede na tentativa ${attempt}:`, e?.message);
         }
       }
 
-      if (!usedClientSideFallback) {
-        const maxRetries = 2;
-        for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      // Se o servidor falhou (ex: no APK), tenta o fallback direto pelo cliente se houver chave
+      if (!success) {
+        const apiKey = await getGeminiApiKey();
+        if (apiKey) {
           try {
-            updateItem(item.id, { progress: 60, message: 'Analisando com IA...' });
-            fetchRes = await safeFetchJson<any>(
-              apiUrl,
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ images: [compressed] })
-              },
-              40000 // 40s para conexões lentas ou lotes grandes
-            );
-
-            if (fetchRes.success || fetchRes.status === 429 || fetchRes.status === 403) {
-              break;
+            updateItem(item.id, { status: 'ocr', progress: 65, message: 'Tentando conexão direta...' });
+            const ocrResult = await performClientSideOcr(compressed.base64, apiKey);
+            if (ocrResult && Array.isArray(ocrResult.games) && ocrResult.games.length > 0) {
+              fetchRes = { success: true, data: { success: true, ...ocrResult } };
+              success = true;
             }
-
-            console.warn(`[UploadQueue] Tentativa ${attempt} falhou:`, fetchRes.message);
-            if (attempt < maxRetries) {
-              updateItem(item.id, { 
-                message: `Reconectando (${attempt}/${maxRetries})...`,
-                progress: 40 + (attempt * 5)
-              });
-            }
-          } catch (e: any) {
-            console.error(`[UploadQueue] Erro inesperado na tentativa ${attempt}:`, e);
-            if (attempt === maxRetries) {
-              fetchRes = { success: false, message: e.message || 'Erro de conexão' };
-            } else {
-              await new Promise(r => setTimeout(r, 2000));
-            }
+          } catch (err: any) {
+            console.error('[UploadQueue] Erro no fallback direto do cliente:', err);
           }
         }
       }
