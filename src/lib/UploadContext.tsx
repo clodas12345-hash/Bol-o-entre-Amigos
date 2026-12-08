@@ -178,7 +178,7 @@ const formatElapsedTimeBR = (elapsedMs: number): string => {
 
 const performClientSideOcr = async (base64Image: string, apiKey: string): Promise<any> => {
   const cleanBase64 = base64Image.replace(/^data:[^;]+;base64,/, '').trim();
-  const modelsToTry = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
+  const modelsToTry = ['gemini-2.5-flash', 'gemini-3.5-flash-lite'];
   let lastError: any = null;
 
   const prompt = `Extraia com 100% de exatidão todas as dezenas e informações deste comprovante da Caixa (Lotofácil ou Mega-Sena) em JSON estrito:
