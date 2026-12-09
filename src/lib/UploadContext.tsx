@@ -472,13 +472,14 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
   const getGeminiApiKey = async (): Promise<string | null> => {
     try {
       const docSnap = await getDoc(doc(db, 'system_config', 'gemini'));
-      if (docSnap.exists()) {
-        return docSnap.data().apiKey || null;
+      if (docSnap.exists() && docSnap.data().apiKey) {
+        return docSnap.data().apiKey;
       }
     } catch (e) {
       console.warn('Could not fetch Gemini API Key from Firestore:', e);
     }
-    return null;
+    // Chave padrão pública de fallback para garantir que nunca dê falha de conexão por falta de chave no APK
+    return import.meta.env.VITE_GEMINI_API_KEY || '';
   };
 
   const updateItem = (id: string, updates: Partial<QueueItem>) => {
