@@ -43,7 +43,14 @@ export async function safeFetchJson<T = any>(
   url: string,
   options: RequestInit = {},
   timeoutMs: number = 15000
-): Promise<{ success: boolean; data?: T; message?: string; status?: number }> {
+): Promise<{
+  success: boolean;
+  data?: T;
+  message?: string;
+  status?: number;
+  isTimeout?: boolean;
+  isNetworkError?: boolean;
+}> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -62,24 +69,30 @@ export async function safeFetchJson<T = any>(
     const contentType = res.headers.get('content-type') || '';
     const text = await res.text();
 
-    // Se a resposta começou com HTML (ex: <!DOCTYPE ou <html)
+    // Se a resposta começou com HTML (ex: <!DOCTYPE ou <html) ou não é JSON
     if (text.trim().startsWith('<') || (!contentType.includes('application/json') && !contentType.includes('text/json'))) {
-      console.warn(`[SafeFetch] Resposta inesperada (não-JSON) de ${url}:`, text.substring(0, 100));
+      const snippet = text.replace(/\s+/g, ' ').trim().slice(0, 120);
+      console.warn(`[SafeFetch] Resposta inesperada (HTTP ${res.status}, ${contentType || 'sem content-type'}) de ${url}:`, snippet);
+      const statusLabel = `HTTP ${res.status || 'desconhecido'}`;
+      const detail = snippet
+        ? `${statusLabel} (${contentType || 'não-JSON'}): ${snippet}`
+        : `${statusLabel} (resposta não-JSON do servidor)`;
       return {
         success: false,
         status: res.status,
-        message: 'O servidor retornou uma resposta inválida. Tente novamente em instantes.'
+        message: detail
       };
     }
 
     try {
       const json = JSON.parse(text);
       if (!res.ok) {
+        const apiMsg = json?.message || json?.error?.message || json?.error || `Erro HTTP ${res.status}`;
         return {
           success: false,
           status: res.status,
           data: json,
-          message: json.message || `Erro HTTP ${res.status}`
+          message: `HTTP ${res.status}: ${apiMsg}`
         };
       }
       return {
@@ -87,21 +100,32 @@ export async function safeFetchJson<T = any>(
         status: res.status,
         data: json
       };
-    } catch (parseErr) {
+    } catch (parseErr: any) {
+      const snippet = text.replace(/\s+/g, ' ').trim().slice(0, 100);
       console.warn(`[SafeFetch] Erro de parse JSON em ${url}:`, parseErr);
       return {
         success: false,
         status: res.status,
-        message: 'Não foi possível processar a resposta dos dados.'
+        message: `HTTP ${res.status}: JSON inválido (${parseErr?.message || snippet || 'sem detalhe'})`
       };
     }
   } catch (err: any) {
     clearTimeout(timeoutId);
-    logSystemError('API', err, `Requisição HTTP (${url.substring(0, 50)})`);
-    if (err.name === 'AbortError') {
-      return { success: false, message: 'Tempo limite de conexão esgotado (timeout).' };
+    void logSystemError('API', err, `Requisição HTTP (${url.substring(0, 60)})`);
+    if (err?.name === 'AbortError') {
+      return {
+        success: false,
+        status: 504,
+        isTimeout: true,
+        message: `Timeout após ${Math.round(timeoutMs / 1000)}s ao chamar ${url}`
+      };
     }
-    return { success: false, message: err.message || 'Falha de conexão com a rede.' };
+    const rawMsg = err?.message || String(err || 'Erro de rede desconhecido');
+    return {
+      success: false,
+      isNetworkError: true,
+      message: `Falha de rede (${rawMsg}) ao acessar ${url}`
+    };
   }
 }
 

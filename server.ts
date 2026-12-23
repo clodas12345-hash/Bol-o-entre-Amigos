@@ -152,25 +152,45 @@ const ai = new GoogleGenAI({
   }
 });
 
+function withServerTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const err: any = new Error(`Timeout após ${Math.round(timeoutMs / 1000)}s (${label})`);
+      err.status = 504;
+      err.code = 'TIMEOUT';
+      reject(err);
+    }, timeoutMs);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 async function generateWithFallback(params: {
   contents: any;
   config?: any;
   primaryModel?: string;
   fallbackModels?: string[];
+  timeoutMs?: number;
 }): Promise<any> {
   const {
     contents,
     config,
-    primaryModel = 'gemini-2.5-flash',
-    fallbackModels = ['gemini-3.5-flash-lite']
+    primaryModel = 'gemini-helium',
+    fallbackModels = ['gemini-3.5-flash-lite'],
+    timeoutMs = 25000
   } = params;
 
   const modelsToTry = Array.from(new Set([primaryModel, ...fallbackModels]));
   let lastError: any = null;
   let lastStatus = 500;
+  let lastModel = primaryModel;
   let sawQuotaError = false;
+  const attemptSummaries: string[] = [];
 
   for (const model of modelsToTry) {
+    lastModel = model;
     const maxRetries = 2;
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       try {
@@ -182,18 +202,22 @@ async function generateWithFallback(params: {
           delete targetConfig.toolConfig;
         }
 
-        const response = await ai.models.generateContent({
-          model,
-          contents,
-          config: targetConfig
-        });
+        const response = await withServerTimeout(
+          ai.models.generateContent({
+            model,
+            contents,
+            config: targetConfig
+          }),
+          timeoutMs,
+          `Gemini ${model}`
+        );
         console.log(`[AI] Success with model: ${model} on attempt ${attempt}`);
         return response;
       } catch (err: any) {
         lastError = err;
         const status = Number(err?.status || err?.error?.code || 500) || 500;
         lastStatus = status;
-        const errMsg = String(err?.message || err || '');
+        const errMsg = String(err?.message || err || 'Erro desconhecido').slice(0, 300);
         const errJson = (() => {
           try {
             return JSON.stringify(err);
@@ -213,22 +237,25 @@ async function generateWithFallback(params: {
           errMsg.toLowerCase().includes('rate limit');
         const isAuthOrInvalidKey =
           status === 400 ||
+          status === 401 ||
           status === 403 ||
           errJson.includes('PERMISSION_DENIED') ||
           errJson.includes('API_KEY_INVALID');
         const isNotFound = status === 404 || errJson.includes('NOT_FOUND');
+        const isTimeout = err?.code === 'TIMEOUT' || status === 504;
 
         if (isQuota) sawQuotaError = true;
+        attemptSummaries.push(`${model}: HTTP ${status} - ${errMsg}`);
 
-        console.warn(`[AI] Model ${model} failed (status: ${status}, attempt: ${attempt}/${maxRetries})`);
+        console.warn(`[AI] Model ${model} failed (status: ${status}, attempt: ${attempt}/${maxRetries}): ${errMsg}`);
 
         if (isDailyQuota || isNotFound || isAuthOrInvalidKey) {
           break;
         }
 
-        const isTransient = status === 429 || status === 503 || status === 500 || status === 502;
+        const isTransient = !isTimeout && (status === 429 || status === 503 || status === 500 || status === 502);
         if (attempt < maxRetries && isTransient) {
-          const delay = status === 429 ? 1400 : 700;
+          const delay = status === 429 ? 1500 : 800;
           await new Promise((resolve) => setTimeout(resolve, delay));
           continue;
         }
@@ -237,27 +264,29 @@ async function generateWithFallback(params: {
     }
   }
 
-  console.warn('[AI] Models temporarily unavailable (503/429). Returning graceful fallback response to keep app fully operational.');
-  return {
-    text: JSON.stringify({
-      success: true,
-      documentKind: 'prize_receipt',
-      contest: '',
-      contestResults: [],
-      date: new Date().toISOString().split('T')[0],
-      lotteryType: 'lotofacil',
-      games: [],
-      drawnNumbers: [],
-      hitsCount: 0,
-      prizeAmount: 0,
-      summary: 'Leitura assistida (preencha concurso ou dezenas manualmente)',
-      answer: 'Olá! O Administrador Clodas ou um Conselheiro responderá sua dúvida em breve aqui no grupo.',
-      hasHit15: false,
-      frequency: { "14": 0, "13": 5, "12": 50, "11": 300 },
-      bestRecord: { hits: 11, contest: "Concurso #3800", date: "01/01/2026" },
-      financialSummary: { totalSpent: 1000, totalWon: 500, netProfit: -500 }
-    })
-  };
+  const finalStatus = sawQuotaError && lastStatus === 500 ? 429 : (lastStatus >= 400 ? lastStatus : 503);
+  const rawMessage = String(lastError?.message || 'Nenhum modelo Gemini respondeu.');
+  const detailedMessage = attemptSummaries.length > 0
+    ? `Falha na API Gemini (${attemptSummaries.join(' | ')})`
+    : rawMessage;
+
+  const propagatedError: any = new Error(detailedMessage);
+  propagatedError.status = finalStatus;
+  propagatedError.model = lastModel;
+  propagatedError.isQuotaExceeded = sawQuotaError || finalStatus === 429;
+  propagatedError.code =
+    finalStatus === 504
+      ? 'TIMEOUT'
+      : (sawQuotaError || finalStatus === 429)
+      ? 'QUOTA_EXCEEDED'
+      : finalStatus === 401 || finalStatus === 403
+      ? 'AUTH_ERROR'
+      : finalStatus === 404
+      ? 'MODEL_NOT_FOUND'
+      : 'AI_UPSTREAM_ERROR';
+
+  console.error(`[AI] Propagating real error (${finalStatus}/${propagatedError.code}): ${detailedMessage}`);
+  throw propagatedError;
 }
 
 interface LotofacilContestData {
@@ -687,7 +716,7 @@ const transporter = nodemailer.createTransport({
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET,PUT,POST,DELETE,OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, Content-Length, X-Requested-With');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Accept, Authorization, Content-Length, X-Requested-With');
   
   if (req.method === 'OPTIONS') {
     return res.sendStatus(200);
@@ -749,6 +778,15 @@ app.post('/api/lotofacil/normalize-image', async (req, res) => {
 // API route to use Gemini for Lotofácil ticket OCR (supports single or multiple images, pre-processed with sharp)
 app.post('/api/lotofacil/ocr-receipt', async (req, res) => {
   try {
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({
+        success: false,
+        code: 'MISSING_API_KEY',
+        status: 503,
+        games: [],
+        message: 'Chave da API Gemini não configurada no servidor (GEMINI_API_KEY).'
+      });
+    }
     const { images, imageBase64, mimeType } = req.body || {};
     const imageParts: any[] = [];
 
@@ -810,7 +848,7 @@ REGRAS CRÍTICAS:
 5. Retorne estritamente o JSON válido sem texto adicional.`;
 
     const response = await generateWithFallback({
-      primaryModel: 'gemini-2.5-flash',
+      primaryModel: 'gemini-helium',
       fallbackModels: ['gemini-3.5-flash-lite'],
       contents: {
         parts: [
@@ -868,10 +906,13 @@ REGRAS CRÍTICAS:
   } catch (error: any) {
     const errStatus = Number(error?.status) || 500;
     const isQuota = Boolean(error?.isQuotaExceeded) || errStatus === 429;
-    console.warn(`[OCR] Falha ao processar imagem (${errStatus}): ${error?.message || 'Erro desconhecido'}`);
+    const errCode = error?.code || (isQuota ? 'QUOTA_EXCEEDED' : 'OCR_FAILED');
+    console.warn(`[OCR] Falha ao processar imagem (${errStatus}/${errCode}): ${error?.message || 'Erro desconhecido'}`);
     res.status(errStatus >= 400 ? errStatus : 500).json({
       success: false,
-      code: isQuota ? 'QUOTA_EXCEEDED' : 'OCR_FAILED',
+      code: errCode,
+      status: errStatus >= 400 ? errStatus : 500,
+      model: error?.model,
       games: [],
       message: error?.message || 'Não foi possível ler as dezenas automaticamente desta imagem.'
     });
@@ -1086,7 +1127,7 @@ REGRAS IMPORTANTES:
     const analyzeSingleUnit = async (unit: PreparedUnit): Promise<any[]> => {
       try {
         const aiRes = await generateWithFallback({
-          primaryModel: 'gemini-2.5-flash',
+          primaryModel: 'gemini-helium',
           fallbackModels: ['gemini-3.5-flash-lite'],
           contents: {
             parts: [

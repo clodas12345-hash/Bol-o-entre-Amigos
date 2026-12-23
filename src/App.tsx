@@ -76,7 +76,7 @@ import { StatusBar, Style } from '@capacitor/status-bar';
 import logoImg from './assets/images/bolao_logo_app.png';
 
 function BackgroundUploadStatus() {
-  const { queue, batchStats, clearCompleted, retryFailed, removeItem, isProcessing } = useUpload();
+  const { queue, batchStats, clearCompleted, retryFailed, retryItem, removeItem, isProcessing } = useUpload();
   const [minimized, setMinimized] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const prevQueueLengthRef = useRef(0);
@@ -103,14 +103,17 @@ function BackgroundUploadStatus() {
   
   if (queue.length === 0) return null;
 
-  const totalItems = Math.max(batchStats.total, queue.length);
+  const totalItems = batchStats.total;
   const successItems = batchStats.success;
   const duplicateItems = batchStats.duplicate;
-  const failedItems = queue.filter(item => item.status === 'error').length;
-  const completedItems = successItems + duplicateItems;
-  const pendingItems = queue.filter(item => item.status !== 'success' && item.status !== 'duplicate' && item.status !== 'error').length;
-  const isCurrentlyAnalyzing = queue.some(item => item.status === 'ocr');
+  const failedItems = batchStats.error;
+  const completedItems = batchStats.completed;
+  const remainingItems = batchStats.remaining;
+  const isCurrentlyAnalyzing = isProcessing && queue.some(item => item.status === 'ocr');
   const overallProgressPercent = totalItems > 0 ? Math.min(100, Math.round((completedItems / totalItems) * 100)) : 0;
+
+  const isActiveItem = (status: string) =>
+    isProcessing && (status === 'compressing' || status === 'ocr' || status === 'saving');
 
   return (
     <div className={`fixed bottom-3 right-3 sm:bottom-4 sm:right-4 z-[9999] transition-all duration-300 ease-in-out ${minimized ? 'w-auto' : 'w-80 sm:w-96 max-w-[calc(100vw-1.5rem)]'}`}>
@@ -129,13 +132,13 @@ function BackgroundUploadStatus() {
           <div className="flex flex-col items-start relative z-10">
             <span className="text-[10px] font-black uppercase tracking-wider text-white leading-none">
               {isProcessing
-                ? (batchStats.round > 1 ? `Reprocessando (${batchStats.round}ª tent.)...` : 'Enviando Apostas...')
+                ? (batchStats.round > 1 ? `Retentando (${batchStats.round}/${batchStats.maxRounds})...` : 'Processando fila (1 por vez)...')
                 : failedItems > 0
-                ? 'Reprocessar Erros'
-                : 'Comprovantes Duplicados'}
+                ? `${failedItems} erro(s) para revisar`
+                : 'Fila concluída'}
             </span>
             <span className="text-[10px] font-black mt-0.5 text-amber-300 leading-none">
-              {completedItems} de {totalItems} salvos • Restam {queue.length}
+              {completedItems} de {totalItems} • Restam {remainingItems}
             </span>
           </div>
           <span className="text-xs font-bold bg-white/20 px-2 py-0.5 rounded-full relative z-10">
@@ -158,16 +161,16 @@ function BackgroundUploadStatus() {
                   <span className="text-[11px] font-black uppercase tracking-wider block leading-none">
                     {isProcessing
                       ? batchStats.round > 1
-                        ? `Retentando Erros (${batchStats.round}ª tentativa)...`
+                        ? `Retentando (${batchStats.round}/${batchStats.maxRounds})...`
                         : isCurrentlyAnalyzing
-                        ? 'Analisando Bilhetes...'
-                        : 'Subindo Apostas...'
+                        ? 'Analisando Bilhete (1 por vez)...'
+                        : 'Processando Apostas...'
                       : failedItems > 0
-                      ? 'Aguardando Reprocessamento'
-                      : 'Arquivo já processado'}
+                      ? 'Concluído com Erros'
+                      : 'Processamento Concluído'}
                   </span>
                   <span className="text-[10px] text-amber-300 font-black">
-                    Concluídos: {completedItems} de {totalItems} ({overallProgressPercent}%) • Restam: {queue.length}
+                    Concluídos: {completedItems} de {totalItems} ({overallProgressPercent}%) • Restam: {remainingItems}
                   </span>
                 </div>
               </div>
@@ -176,9 +179,9 @@ function BackgroundUploadStatus() {
                   <button 
                     onClick={retryFailed} 
                     className="bg-amber-400 hover:bg-amber-300 text-indigo-950 px-2 py-1 rounded-lg text-[9px] font-black uppercase transition cursor-pointer shadow-xs flex items-center gap-1"
-                    title="Tentar processar novamente as fotos que deram erro"
+                    title="Tentar processar novamente apenas os arquivos com erro"
                   >
-                    <span>🔄</span> Tentar Novamente
+                    <span>🔄</span> Tentar novamente
                   </button>
                 )}
                 {!isProcessing && queue.length > 0 && (
@@ -203,98 +206,128 @@ function BackgroundUploadStatus() {
             {/* Barra de Progresso Geral */}
             <div className="w-full bg-indigo-950/80 rounded-full h-2 overflow-hidden border border-white/15">
               <div
-                className={`h-full transition-all duration-300 ${isProcessing ? 'bg-gradient-to-r from-amber-400 to-emerald-400' : 'bg-emerald-400'}`}
-                style={{ width: `${Math.max(5, overallProgressPercent)}%` }}
+                className={`h-full transition-all duration-300 ${isProcessing ? 'bg-gradient-to-r from-amber-400 to-emerald-400' : failedItems > 0 ? 'bg-amber-400' : 'bg-emerald-400'}`}
+                style={{ width: `${overallProgressPercent}%` }}
               />
             </div>
 
             {/* Resumo Rápido dos Status */}
-            <div className="flex items-center justify-between text-[9px] font-black uppercase tracking-wide text-blue-100 pt-0.5">
+            <div className="flex items-center justify-between flex-wrap gap-x-2 gap-y-0.5 text-[9px] font-black uppercase tracking-wide text-blue-100 pt-0.5">
               <span className="text-emerald-300">✓ Salvos: {successItems}</span>
-              {duplicateItems > 0 && <span className="text-amber-300">! Duplic.: {duplicateItems}</span>}
-              {failedItems > 0 && <span className="text-red-300">✕ Com Erro: {failedItems}</span>}
-              <span className="text-indigo-200">⏳ Na Fila: {pendingItems}</span>
+              <span className="text-amber-300">! Duplic.: {duplicateItems}</span>
+              <span className="text-red-300">✕ Erros: {failedItems}</span>
+              <span className="text-indigo-200">⏳ Restam: {remainingItems}</span>
             </div>
           </div>
 
-          {/* Lista de itens (sucessos somem, mas duplicados e erros ficam visíveis com mensagem e botão de excluir) */}
+          {/* Lista de itens */}
           <div ref={containerRef} className="max-h-64 sm:max-h-80 overflow-y-auto overscroll-contain touch-pan-y p-2.5 space-y-1.5 bg-gray-50/60 divide-y divide-gray-100/50">
             {queue.filter(item => item.status !== 'success').length === 0 ? (
               <div className="p-4 text-center text-gray-500 text-xs font-bold">
                 🎉 Todos os bilhetes foram enviados com sucesso!
               </div>
             ) : (
-              queue.filter(item => item.status !== 'success').map((item, idx) => (
-                <div key={item.id} className={`p-2 rounded-xl border transition-all duration-300 ${
-                  (item.status !== 'success' && item.status !== 'error' && item.status !== 'duplicate') ? 'animate-pulse-item bg-indigo-50/70 border-indigo-200' : ''
-                } ${
-                  item.status === 'error' ? 'bg-red-50/90 border-red-300 shadow-xs' :
-                  item.status === 'duplicate' ? 'bg-amber-50/90 border-amber-300 shadow-xs' :
-                  'bg-white border-gray-200 shadow-2xs'
-                }`}>
-                  <div className="flex items-center justify-between gap-2.5">
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between gap-2 mb-1">
-                        <p className="text-[10px] font-bold text-gray-800 truncate flex items-center gap-1">
-                          <span className="text-[9px] font-black text-gray-400">#{idx + 1}</span>
-                          <span>📄</span>
-                          <span className="truncate">{item.name}</span>
-                        </p>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <span className={`text-[9px] font-black uppercase ${
-                            item.status === 'error' ? 'text-red-600' : 
-                            item.status === 'duplicate' ? 'text-amber-700 font-bold' :
-                            'text-indigo-700 animate-pulse'
-                          }`}>
-                            {item.status === 'ocr' ? '🔍 Analisando...' : item.status === 'duplicate' ? `⚠️ ${item.message || 'Já cadastrado no banco'}` : item.message}
-                          </span>
+              queue.filter(item => item.status !== 'success').map((item, idx) => {
+                const active = isActiveItem(item.status);
+                const waiting = isProcessing && item.status === 'pending';
+                const errorText = item.errorDetail || item.message;
+                return (
+                  <div key={item.id} className={`p-2 rounded-xl border transition-all duration-300 ${
+                    active ? 'animate-pulse-item bg-indigo-50/80 border-indigo-300' : ''
+                  } ${
+                    item.status === 'error' ? 'bg-red-50/95 border-red-300 shadow-xs' :
+                    item.status === 'duplicate' ? 'bg-amber-50/90 border-amber-300 shadow-xs' :
+                    'bg-white border-gray-200 shadow-2xs'
+                  }`}>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <p className="text-[10px] font-bold text-gray-800 truncate flex items-center gap-1">
+                            <span className="text-[9px] font-black text-gray-400">#{idx + 1}</span>
+                            <span>📄</span>
+                            <span className="truncate">{item.name}</span>
+                          </p>
+                          {typeof item.attempts === 'number' && item.attempts > 0 && (
+                            <span className="text-[8px] font-black uppercase text-gray-500 shrink-0">
+                              Tent. {item.attempts}/{item.maxAttempts || batchStats.maxRounds}
+                            </span>
+                          )}
                         </div>
+
+                        <p className={`text-[9px] leading-snug mb-1.5 break-words ${
+                          item.status === 'error' ? 'text-red-700 font-bold select-text' :
+                          item.status === 'duplicate' ? 'text-amber-800 font-bold' :
+                          active ? 'text-indigo-700 font-bold' :
+                          'text-gray-600 font-semibold'
+                        }`}>
+                          {item.status === 'duplicate'
+                            ? `⚠️ ${item.message || 'Já cadastrado no banco'}`
+                            : item.status === 'error'
+                            ? `✕ ${errorText}`
+                            : item.message}
+                        </p>
+
+                        <div className="w-full bg-gray-200 rounded-full h-1.5 overflow-hidden">
+                          <div 
+                            className={`h-full transition-all duration-300 ease-out ${
+                              item.status === 'error' ? 'bg-red-500' : 
+                              item.status === 'duplicate' ? 'bg-amber-500' : 
+                              'bg-indigo-600'
+                            }`} 
+                            style={{ width: `${item.progress}%` }} 
+                          />
+                        </div>
+
+                        {item.status === 'error' && (
+                          <div className="mt-1.5 flex items-center justify-between gap-2">
+                            <span className="text-[8px] font-bold uppercase text-red-500">
+                              {item.retryable === false ? 'Erro definitivo' : 'Limite de tentativas atingido'}
+                            </span>
+                            <button
+                              onClick={() => retryItem(item.id)}
+                              className="bg-amber-400 hover:bg-amber-300 text-indigo-950 px-2 py-0.5 rounded-md text-[9px] font-black uppercase transition cursor-pointer shadow-2xs"
+                            >
+                              Tentar novamente
+                            </button>
+                          </div>
+                        )}
                       </div>
                       
-                      <div className="w-full bg-gray-200 rounded-full h-1.5 overflow-hidden">
-                        <div 
-                          className={`h-full transition-all duration-500 ease-out ${
-                            item.status === 'error' ? 'bg-red-500' : 
-                            item.status === 'duplicate' ? 'bg-amber-500' : 
-                            'bg-indigo-600'
-                          }`} 
-                          style={{ width: `${item.progress}%` }} 
-                        />
+                      <div className="shrink-0 flex items-center gap-1 pt-0.5">
+                        {item.status === 'error' && (
+                          <div className="w-5 h-5 rounded-full bg-red-100 text-red-700 flex items-center justify-center text-[10px] font-black" title="Erro">✕</div>
+                        )}
+                        {item.status === 'duplicate' && (
+                          <div className="w-5 h-5 rounded-full bg-amber-100 text-amber-800 flex items-center justify-center text-[10px] font-black" title="Já cadastrado">!</div>
+                        )}
+                        {active && (
+                          <div className="w-4 h-4 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" title="Processando" />
+                        )}
+                        {waiting && (
+                          <span className="text-[10px] text-gray-400" title="Aguardando na fila">⏳</span>
+                        )}
+                        <button
+                          onClick={() => removeItem(item.id)}
+                          className="w-6 h-6 rounded-lg bg-gray-200 hover:bg-red-100 text-gray-600 hover:text-red-600 flex items-center justify-center text-[11px] transition cursor-pointer"
+                          title="Excluir este pedido da lista"
+                        >
+                          🗑️
+                        </button>
                       </div>
                     </div>
-                    
-                    <div className="shrink-0 flex items-center gap-1.5">
-                      {item.status === 'error' && (
-                        <div className="w-5 h-5 rounded-full bg-red-100 text-red-700 flex items-center justify-center text-[10px] font-black" title="Erro">✕</div>
-                      )}
-                      {item.status === 'duplicate' && (
-                        <div className="w-5 h-5 rounded-full bg-amber-100 text-amber-800 flex items-center justify-center text-[10px] font-black" title="Já cadastrado">!</div>
-                      )}
-                      {(item.status !== 'success' && item.status !== 'error' && item.status !== 'duplicate') && (
-                        <div className="w-4 h-4 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" />
-                      )}
-                      {/* Botão de Excluir este pedido de jogo individual */}
-                      <button
-                        onClick={() => removeItem(item.id)}
-                        className="w-6 h-6 rounded-lg bg-gray-200 hover:bg-red-100 text-gray-600 hover:text-red-600 flex items-center justify-center text-[11px] transition cursor-pointer"
-                        title="Excluir este pedido da lista"
-                      >
-                        🗑️
-                      </button>
-                    </div>
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
           
-          <div className="px-3 py-1.5 bg-indigo-50 border-t border-indigo-100 flex items-center justify-between">
+          <div className="px-3 py-1.5 bg-indigo-50 border-t border-indigo-100 flex items-center justify-between gap-2">
             <p className="text-[9px] text-indigo-800 font-bold flex items-center gap-1">
-              <span>⚡</span> Apostas salvas somem automaticamente • Erros continuam tentando
+              <span>⚡</span> 1 arquivo por vez • Até {batchStats.maxRounds} tentativas com pausa crescente
             </p>
             <button 
               onClick={() => setMinimized(true)}
-              className="text-[9px] font-black text-indigo-900 underline hover:no-underline cursor-pointer"
+              className="text-[9px] font-black text-indigo-900 underline hover:no-underline cursor-pointer shrink-0"
             >
               Minimizar
             </button>

@@ -1,6 +1,5 @@
-import React, { createContext, useContext, useState, useCallback } from 'react';
-import { collection, addDoc, getDocs, query, where, serverTimestamp, Timestamp, orderBy, limit, getDoc, doc, writeBatch } from 'firebase/firestore';
-import { Capacitor } from '@capacitor/core';
+import React, { createContext, useContext, useState, useCallback, useRef, useMemo } from 'react';
+import { collection, getDocs, query, where, serverTimestamp, Timestamp, orderBy, limit, getDoc, doc, writeBatch } from 'firebase/firestore';
 import { db, isQuotaError, isAIStudioPreview } from './firebase';
 import { addPreviewSandboxGames, getPreviewSandboxGames } from './previewSandbox';
 import { useToast } from '../components/NotificationManager';
@@ -17,6 +16,24 @@ import {
   isPdfFile,
   readFileAsDataUrl
 } from './imageUtils';
+import {
+  createSequentialQueueRunner,
+  computeQueueCounters,
+  formatUploadErrorMessage,
+  isRetryableUploadError,
+  withTimeout,
+  type ItemProcessOutcome,
+  type UploadErrorInfo
+} from './uploadQueueRunner';
+
+const MAX_UPLOAD_ATTEMPTS = 3;
+const ITEM_HARD_TIMEOUT_MS = 90000;
+const OCR_CLIENT_TIMEOUT_MS = 22000;
+const OCR_SERVER_TIMEOUT_MS = 28000;
+const FIRESTORE_READ_TIMEOUT_MS = 12000;
+const FIRESTORE_WRITE_TIMEOUT_MS = 15000;
+const FIRESTORE_KEY_TIMEOUT_MS = 5000;
+const HASH_TIMEOUT_MS = 8000;
 
 export interface QueueItem {
   id: string;
@@ -28,6 +45,11 @@ export interface QueueItem {
   durationMs?: number;
   options?: any;
   isReceiptHashDuplicate?: boolean;
+  attempts?: number;
+  maxAttempts?: number;
+  errorDetail?: string;
+  errorStatus?: number;
+  retryable?: boolean;
 }
 
 export interface ProcessedReceiptRecord {
@@ -42,7 +64,12 @@ export interface BatchStats {
   total: number;
   success: number;
   duplicate: number;
+  error: number;
+  completed: number;
+  remaining: number;
   round: number;
+  maxRounds: number;
+  activeItemId?: string | null;
 }
 
 interface UploadContextType {
@@ -51,6 +78,7 @@ interface UploadContextType {
   addToQueue: (files: File[], options: { poolId: string; contest?: string; gameDate?: string; monthRef?: string; isTeimosinha?: boolean; teimosinhaCount?: number }) => Promise<void>;
   clearCompleted: () => void;
   retryFailed: () => Promise<void>;
+  retryItem: (id: string) => Promise<void>;
   removeItem: (id: string) => void;
   isProcessing: boolean;
 }
@@ -113,17 +141,21 @@ export const computeBytesHash = async (bytes: Uint8Array): Promise<string> => {
     if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
       const copy = new Uint8Array(bytes.byteLength);
       copy.set(bytes);
-      const digest = await crypto.subtle.digest('SHA-256', copy.buffer);
+      const digest = await withTimeout(
+        crypto.subtle.digest('SHA-256', copy.buffer),
+        HASH_TIMEOUT_MS,
+        'hash SHA-256'
+      );
       return bytesToHex(new Uint8Array(digest));
     }
   } catch (err) {
-    console.warn('[UploadHash] WebCrypto indisponível, usando fallback:', err);
+    console.warn('[UploadHash] WebCrypto indisponível/timeout, usando fallback:', err);
   }
   return fallbackFastHash(bytes);
 };
 
 export const computeFileHash = async (file: File): Promise<string> => {
-  const buffer = await file.arrayBuffer();
+  const buffer = await withTimeout(file.arrayBuffer(), HASH_TIMEOUT_MS, `leitura de bytes (${file.name})`);
   return computeBytesHash(new Uint8Array(buffer));
 };
 
@@ -176,12 +208,29 @@ const formatElapsedTimeBR = (elapsedMs: number): string => {
   return mins > 0 ? `há ${hours}h ${mins}min` : `há ${hours}h`;
 };
 
-const performClientSideOcr = async (base64Image: string, apiKey: string): Promise<any> => {
-  const cleanBase64 = base64Image.replace(/^data:[^;]+;base64,/, '').trim();
-  const modelsToTry = ['gemini-2.5-flash', 'gemini-3.5-flash-lite'];
-  let lastError: any = null;
+const makeErrorInfo = (
+  rawMsg: string,
+  extra?: { status?: number; code?: string; isTimeout?: boolean; isNetworkError?: boolean }
+): UploadErrorInfo => {
+  const status = extra?.status;
+  const message = formatUploadErrorMessage(rawMsg, status);
+  return {
+    message,
+    status,
+    code: extra?.code,
+    isTimeout: extra?.isTimeout,
+    isNetworkError: extra?.isNetworkError,
+    retryable: isRetryableUploadError({
+      message,
+      status,
+      code: extra?.code,
+      isTimeout: extra?.isTimeout,
+      isNetworkError: extra?.isNetworkError
+    })
+  };
+};
 
-  const prompt = `Extraia com 100% de exatidão todas as dezenas e informações deste comprovante da Caixa (Lotofácil ou Mega-Sena) em JSON estrito:
+const OCR_PROMPT = `Extraia com 100% de exatidão todas as dezenas e informações deste comprovante da Caixa (Lotofácil ou Mega-Sena) em JSON estrito:
 {
   "success": true,
   "date": "YYYY-MM-DD",
@@ -207,12 +256,23 @@ REGRAS CRÍTICAS:
 4. Na Mega-Sena, cada aposta tem no mínimo 6 dezenas (entre 01 e 60).
 5. Retorne estritamente o JSON válido sem texto adicional.`;
 
+const performClientSideOcr = async (
+  base64Image: string,
+  mimeType: string,
+  apiKey: string
+): Promise<any> => {
+  const cleanBase64 = base64Image.replace(/^data:[^;]+;base64,/, '').trim();
+  const safeMimeType = mimeType && mimeType.includes('/') ? mimeType : 'image/jpeg';
+  const modelsToTry = ['gemini-helium', 'gemini-3.5-flash-lite'];
+  let lastError: any = null;
+  const details: string[] = [];
+
   for (const model of modelsToTry) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), OCR_CLIENT_TIMEOUT_MS);
+
     try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-      
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 35000); // 35 segundos para conexões móveis e lotes grandes
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
       const response = await fetch(url, {
         method: 'POST',
@@ -221,10 +281,10 @@ REGRAS CRÍTICAS:
           contents: [
             {
               parts: [
-                { text: prompt },
+                { text: OCR_PROMPT },
                 {
                   inlineData: {
-                    mimeType: 'image/jpeg',
+                    mimeType: safeMimeType,
                     data: cleanBase64
                   }
                 }
@@ -238,44 +298,89 @@ REGRAS CRÍTICAS:
       clearTimeout(timeoutId);
 
       if (!response.ok) {
-        throw new Error(`Erro ${response.status} com modelo ${model}`);
+        let apiMessage = '';
+        let apiCode = '';
+        try {
+          const errJson = await response.json();
+          apiMessage = errJson?.error?.message || errJson?.message || '';
+          apiCode = errJson?.error?.status || '';
+        } catch {
+          try {
+            apiMessage = (await response.text()).slice(0, 140);
+          } catch {}
+        }
+        const err: any = new Error(
+          `HTTP ${response.status} (${model})${apiMessage ? `: ${apiMessage}` : ''}`
+        );
+        err.status = response.status;
+        err.code = apiCode || (response.status === 429 ? 'QUOTA_EXCEEDED' : undefined);
+        details.push(err.message);
+        lastError = err;
+
+        // Erros de chave/permissão não devem ficar tentando outros modelos
+        if (response.status === 400 || response.status === 401 || response.status === 403) {
+          throw err;
+        }
+        continue;
       }
 
       const result = await response.json();
       const text = result.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      
       const jsonMatch = text.match(/\{[\s\S]*\}/);
-      const cleanJson = jsonMatch ? jsonMatch[0] : text;
-      
-      let parsed;
+      const cleanJson = (jsonMatch ? jsonMatch[0] : text).replace(/```json|```/gi, '').trim();
+
+      let parsed: any;
       try {
-        parsed = JSON.parse(cleanJson.replace(/```json|```/gi, '').trim());
-      } catch (e) {
-        console.warn('[Client OCR] JSON.parse falhou, tentando extração manual...', e);
-        // Fallback simples se o JSON completo falhar: tentar encontrar o objeto principal
+        parsed = JSON.parse(cleanJson);
+      } catch (e: any) {
         const subMatch = cleanJson.match(/\{[\s\S]*\}/);
         if (subMatch) {
-            parsed = JSON.parse(subMatch[0].replace(/```json|```/gi, '').trim());
+          parsed = JSON.parse(subMatch[0]);
         } else {
-            throw e;
+          throw new Error(`Resposta JSON inválida do modelo ${model}: ${e?.message || 'parse error'}`);
         }
       }
-      
+
       if (parsed && Array.isArray(parsed.games) && parsed.games.length > 0) {
         console.log(`[Client OCR] Success with model: ${model}`);
         return parsed;
       }
-    } catch (err) {
-      console.warn(`[Client OCR] Modelo ${model} falhou ou retornou inválido:`, err);
-      lastError = err;
+
+      const emptyErr: any = new Error(`Modelo ${model} não encontrou dezenas legíveis na imagem.`);
+      emptyErr.code = 'NO_NUMBERS';
+      details.push(emptyErr.message);
+      lastError = emptyErr;
+    } catch (err: any) {
+      clearTimeout(timeoutId);
+      if (err?.name === 'AbortError') {
+        const timeoutErr: any = new Error(`Timeout (${Math.round(OCR_CLIENT_TIMEOUT_MS / 1000)}s) no OCR direto (${model})`);
+        timeoutErr.status = 504;
+        timeoutErr.code = 'TIMEOUT';
+        timeoutErr.isTimeout = true;
+        details.push(timeoutErr.message);
+        lastError = timeoutErr;
+      } else {
+        const msg = err?.message || String(err);
+        if (!details.includes(msg)) details.push(msg);
+        lastError = err;
+        if (err?.status === 401 || err?.status === 403) {
+          throw err;
+        }
+      }
+      console.warn(`[Client OCR] Modelo ${model} falhou:`, err?.message || err);
     }
   }
 
-  throw lastError || new Error('Todos os modelos de OCR falharam');
+  const finalErr: any = new Error(details.length > 0 ? details.join(' | ') : (lastError?.message || 'Falha no OCR direto'));
+  finalErr.status = lastError?.status;
+  finalErr.code = lastError?.code;
+  finalErr.isTimeout = lastError?.isTimeout;
+  finalErr.isNetworkError = lastError?.message?.toLowerCase?.().includes('failed to fetch') || false;
+  throw finalErr;
 };
 
 /**
- * Consulta o Firestore em tempo real para verificar se já existe um jogo
+ * Consulta o cache em memória pré-carregado para verificar se já existe um jogo
  * com o mesmo número de concurso e as mesmas dezenas cadastradas.
  */
 export const checkGameDuplicateInFirestore = async (
@@ -290,15 +395,13 @@ export const checkGameDuplicateInFirestore = async (
     ? `contest::${contestNum}::${normalizedKey}`
     : `date::${dateStr || ''}::${normalizedKey}`;
 
-  // 1. Verificação ultra-rápida no cache da sessão / lote atual (Sem consumo de leitura do banco de dados!)
   if (inMemorySigs.has(sig)) {
-    return { 
-      isDuplicate: true, 
-      reason: contestNum > 0 ? `Concurso #${contestNum}` : `Data ${dateStr}` 
+    return {
+      isDuplicate: true,
+      reason: contestNum > 0 ? `Concurso #${contestNum}` : `Data ${dateStr}`
     };
   }
 
-  // O cache local pré-carregado é a única fonte necessária e evita 100% de leituras duplicadas.
   return { isDuplicate: false };
 };
 
@@ -366,7 +469,7 @@ export const getExistingSignatures = async (poolId?: string): Promise<Set<string
     const q = poolId
       ? query(collection(db, 'games'), where('poolId', '==', poolId))
       : query(collection(db, 'games'), limit(10000));
-    const snap = await getDocs(q);
+    const snap = await withTimeout(getDocs(q), FIRESTORE_READ_TIMEOUT_MS, 'leitura de assinaturas');
     return extractSignaturesAndRecentHashes(snap.docs).signatures;
   } catch (err) {
     console.warn('Aviso: Não foi possível obter histórico de duplicatas prévio:', err);
@@ -374,55 +477,72 @@ export const getExistingSignatures = async (poolId?: string): Promise<Set<string
   }
 };
 
-export const formatErrorMessage = (rawMsg: string): string => {
-  if (!rawMsg) return 'ERRO AO PROCESSAR';
-  const lower = String(rawMsg).toLowerCase();
-  if (
-    lower.includes('failed to fetch') || 
-    lower.includes('network') || 
-    lower.includes('abort') || 
-    lower.includes('timeout') || 
-    lower.includes('conexão') || 
-    lower.includes('connection')
-  ) {
-    return 'FALHA DE CONEXÃO';
-  }
-  if (
-    lower.includes('nenhuma dezena') || 
-    lower.includes('sem dezenas') || 
-    lower.includes('não contém') || 
-    lower.includes('legíveis') || 
-    lower.includes('sem dezenas legíveis') || 
-    lower.includes('no valid tens')
-  ) {
-    return 'NENHUMA DEZENA VÁLIDA';
-  }
-  if (lower.includes('quota') || lower.includes('exceeded') || lower.includes('429') || lower.includes('rate limit')) {
-    return 'LIMITE DE REQUISIÇÕES (IA)';
-  }
-  if (lower.includes('not found') || lower.includes('404')) {
-    return 'MODELO DE IA INDISPONÍVEL';
-  }
-  if (lower.includes('ocr') && lower.includes('falharam')) {
-    return 'FALHA NA LEITURA (IA)';
-  }
-  return rawMsg.toUpperCase();
+export const formatErrorMessage = (rawMsg: string, status?: number): string => {
+  return formatUploadErrorMessage(rawMsg, status);
 };
 
 export function UploadProvider({ children }: { children: React.ReactNode }) {
   const [queue, setQueue] = useState<QueueItem[]>([]);
-  const [batchStats, setBatchStats] = useState<BatchStats>({ total: 0, success: 0, duplicate: 0, round: 1 });
+  const [archivedCounts, setArchivedCounts] = useState({ success: 0, duplicate: 0 });
+  const [runnerRunning, setRunnerRunning] = useState(false);
+  const [currentRound, setCurrentRound] = useState(1);
+  const [activeItemId, setActiveItemId] = useState<string | null>(null);
+
   const { addToast } = useToast();
   const { pools, setIsQuotaExceeded } = usePool();
 
-  const processedReceiptsRef = React.useRef<Map<string, ProcessedReceiptRecord>>(new Map());
-  const inFlightHashesRef = React.useRef<Set<string>>(new Set());
+  const queueRef = useRef<QueueItem[]>([]);
+  const poolsRef = useRef(pools);
+  poolsRef.current = pools;
+
+  const processedReceiptsRef = useRef<Map<string, ProcessedReceiptRecord>>(new Map());
+  const inFlightHashesRef = useRef<Set<string>>(new Set());
+  const signaturesCacheRef = useRef<Map<string, Set<string>>>(new Map());
+  const preparedImagesRef = useRef<Map<string, { base64: string; mimeType: string; fileHash: string; compressedHash: string; fileTimestamp: number }>>(new Map());
+  const autoRemoveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const processedItemIdsRef = useRef<Set<string>>(new Set());
+
+  const setQueueSynced = useCallback((updater: (prev: QueueItem[]) => QueueItem[]) => {
+    setQueue(prev => {
+      const next = updater(prev);
+      queueRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const updateItem = useCallback((id: string, updates: Partial<QueueItem>) => {
+    setQueueSynced(prev => prev.map(item => item.id === id ? { ...item, ...updates } : item));
+  }, [setQueueSynced]);
+
+  const scheduleAutoRemove = useCallback((id: string, status: 'success' | 'duplicate') => {
+    const prevTimer = autoRemoveTimersRef.current.get(id);
+    if (prevTimer) clearTimeout(prevTimer);
+
+    const timer = setTimeout(() => {
+      autoRemoveTimersRef.current.delete(id);
+      preparedImagesRef.current.delete(id);
+      let removed = false;
+      setQueueSynced(prev => {
+        const exists = prev.some(q => q.id === id && (q.status === 'success' || q.status === 'duplicate'));
+        if (!exists) return prev;
+        removed = true;
+        return prev.filter(q => q.id !== id);
+      });
+      if (removed) {
+        setArchivedCounts(c => ({
+          success: c.success + (status === 'success' ? 1 : 0),
+          duplicate: c.duplicate + (status === 'duplicate' ? 1 : 0)
+        }));
+      }
+    }, 800);
+
+    autoRemoveTimersRef.current.set(id, timer);
+  }, [setQueueSynced]);
 
   const syncProcessedStoreFromRecords = useCallback((incoming: ProcessedReceiptRecord[]) => {
     const now = Date.now();
     const map = processedReceiptsRef.current;
 
-    // Limpa registros expirados (> 48h)
     for (const [key, rec] of map.entries()) {
       if (now - rec.processedAt > RECEIPT_DUPLICATE_WINDOW_MS) {
         map.delete(key);
@@ -469,86 +589,148 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
     writeStoredProcessedReceipts(Array.from(uniqueRecords.values()));
   }, [syncProcessedStoreFromRecords]);
 
-  const getGeminiApiKey = async (): Promise<string | null> => {
-    try {
-      const docSnap = await getDoc(doc(db, 'system_config', 'gemini'));
-      if (docSnap.exists() && docSnap.data().apiKey) {
-        return docSnap.data().apiKey;
+  const getGeminiApiKey = useCallback(async (): Promise<string> => {
+    if (!isAIStudioPreview) {
+      try {
+        const docSnap = await withTimeout(
+          getDoc(doc(db, 'system_config', 'gemini')),
+          FIRESTORE_KEY_TIMEOUT_MS,
+          'leitura da chave Gemini'
+        );
+        if (docSnap.exists() && docSnap.data()?.apiKey) {
+          return String(docSnap.data().apiKey).trim();
+        }
+      } catch (e) {
+        console.warn('[UploadQueue] Não foi possível ler chave Gemini do Firestore:', e);
       }
-    } catch (e) {
-      console.warn('Could not fetch Gemini API Key from Firestore:', e);
     }
-    // Chave padrão pública de fallback para garantir que nunca dê falha de conexão por falta de chave no APK
-    return import.meta.env.VITE_GEMINI_API_KEY || '';
-  };
+    return String(import.meta.env.VITE_GEMINI_API_KEY || '').trim();
+  }, []);
 
-  const updateItem = (id: string, updates: Partial<QueueItem>) => {
-    setQueue(prev => prev.map(item => item.id === id ? { ...item, ...updates } : item));
-  };
+  const loadBatchSignaturesAndHashes = useCallback(async (poolId?: string, forceRefresh = false): Promise<Set<string>> => {
+    const cacheKey = poolId || '__all__';
+    if (!forceRefresh && signaturesCacheRef.current.has(cacheKey)) {
+      syncProcessedStoreFromRecords([]);
+      return signaturesCacheRef.current.get(cacheKey)!;
+    }
 
-  const processQueueItem = async (item: QueueItem, options: any, existingSigs: Set<string>) => {
+    if (isAIStudioPreview) {
+      const sandboxGames = getPreviewSandboxGames().filter((g) => !poolId || g.poolId === poolId);
+      const { signatures, recentHashes } = extractSignaturesAndRecentHashes(
+        sandboxGames.map((g) => ({ data: () => g }))
+      );
+      syncProcessedStoreFromRecords(recentHashes);
+      signaturesCacheRef.current.set(cacheKey, signatures);
+      return signatures;
+    }
+
+    try {
+      const q = poolId
+        ? query(collection(db, 'games'), where('poolId', '==', poolId))
+        : query(collection(db, 'games'), limit(10000));
+      const snap = await withTimeout(getDocs(q), FIRESTORE_READ_TIMEOUT_MS, 'consulta de jogos existentes');
+      const { signatures, recentHashes } = extractSignaturesAndRecentHashes(snap.docs);
+      syncProcessedStoreFromRecords(recentHashes);
+      signaturesCacheRef.current.set(cacheKey, signatures);
+      return signatures;
+    } catch (err) {
+      console.warn('[UploadQueue] Aviso: Não foi possível carregar contexto de duplicidades do banco:', err);
+      syncProcessedStoreFromRecords([]);
+      const empty = signaturesCacheRef.current.get(cacheKey) ?? new Set<string>();
+      signaturesCacheRef.current.set(cacheKey, empty);
+      return empty;
+    }
+  }, [syncProcessedStoreFromRecords]);
+
+  const processSingleAttempt = useCallback(async (
+    itemId: string,
+    attempt: number,
+    maxAttempts: number
+  ): Promise<ItemProcessOutcome> => {
+    const item = queueRef.current.find(q => q.id === itemId);
+    if (!item) {
+      return { outcome: 'error', error: makeErrorInfo('Item removido da fila', { code: 'INVALID_FILE' }) };
+    }
+    if (processedItemIdsRef.current.has(itemId) || item.status === 'success' || item.status === 'duplicate') {
+      return { outcome: item.status === 'duplicate' ? 'duplicate' : 'success' };
+    }
+
+    const options = item.options || {};
     const { poolId, contest, gameDate, monthRef, isTeimosinha, teimosinhaCount } = options;
     const startTime = Date.now();
-    const currentPool = pools.find(p => p.id === poolId);
+    const currentPool = poolsRef.current.find(p => p.id === poolId);
     const isMegaSena = currentPool?.lotteryType === 'megasena';
     const prices = isMegaSena ? MEGASENA_PRICES : LOTOFACIL_PRICES;
     const reservedHashes: string[] = [];
+    const attemptLabel = `tentativa ${attempt}/${maxAttempts}`;
 
     try {
-      updateItem(item.id, { status: 'compressing', progress: 15, message: 'Verificando integridade do comprovante...' });
+      const existingSigs = await loadBatchSignaturesAndHashes(poolId);
 
-      const fileTimestamp = item.file?.lastModified || Date.now();
-      let fileHash = '';
-      if (item.file) {
-        try {
-          fileHash = await computeFileHash(item.file);
-        } catch (hashErr) {
-          console.warn('[UploadHash] Falha ao calcular hash do arquivo original:', hashErr);
-        }
-      }
+      // Reutiliza imagem já comprimida em retentativas para economizar CPU/memória no APK
+      let prepared = preparedImagesRef.current.get(itemId);
+      if (!prepared) {
+        updateItem(itemId, {
+          status: 'compressing',
+          progress: 15,
+          attempts: attempt,
+          maxAttempts,
+          errorDetail: undefined,
+          errorStatus: undefined,
+          message: `Verificando arquivo (${attemptLabel})...`
+        });
 
-      // Verifica duplicidade por hash da imagem original dentro da janela de 48h (antes de comprimir/OCR)
-      if (fileHash) {
-        const isInFlight = inFlightHashesRef.current.has(fileHash);
-        const recentDuplicate = findDuplicateReceiptWithin48h([fileHash]);
-
-        if (isInFlight || recentDuplicate) {
-          const elapsedText = recentDuplicate ? formatElapsedTimeBR(Date.now() - recentDuplicate.processedAt) : 'agora mesmo';
-          const dupMsg = `Arquivo já processado ${elapsedText} (últimas 48h)`;
-          addToast(`⚠️ Comprovante duplicado (${item.name}): este arquivo já foi processado ${elapsedText} (janela de 48h).`, 'warning');
-          updateItem(item.id, {
-            status: 'duplicate',
-            progress: 100,
-            message: dupMsg,
-            durationMs: Date.now() - startTime,
-            isReceiptHashDuplicate: true
-          });
-          setBatchStats(prev => ({
-            ...prev,
-            duplicate: prev.duplicate + 1
-          }));
-          return true;
-        }
-
-        inFlightHashesRef.current.add(fileHash);
-        reservedHashes.push(fileHash);
-      }
-
-      updateItem(item.id, { status: 'compressing', progress: 25, message: 'Preparando imagem para envio...' });
-
-      // 1. Processamento e Compressão (suporta qualquer formato de imagem/foto ou PDF)
-      let base64Data = '';
-      let mimeType = item.file?.type || 'image/jpeg';
-
-      if (item.file && isAnyImageFile(item.file)) {
-        try {
-          base64Data = await compressImage(item.file, 1024, 0.6);
-          mimeType = 'image/jpeg';
-        } catch (compressErr) {
-          console.warn('Falha na compressão local, tentando normalização no servidor:', compressErr);
-          const rawDataUrl = await readFileAsDataUrl(item.file);
-          const inferred = inferImageMimeType(item.file);
+        const fileTimestamp = item.file?.lastModified || Date.now();
+        let fileHash = '';
+        if (item.file) {
           try {
+            fileHash = await computeFileHash(item.file);
+          } catch (hashErr) {
+            console.warn('[UploadHash] Falha ao calcular hash do arquivo original:', hashErr);
+          }
+        }
+
+        if (fileHash) {
+          const isInFlight = inFlightHashesRef.current.has(fileHash);
+          const recentDuplicate = findDuplicateReceiptWithin48h([fileHash]);
+          if (isInFlight || recentDuplicate) {
+            const elapsedText = recentDuplicate ? formatElapsedTimeBR(Date.now() - recentDuplicate.processedAt) : 'agora mesmo';
+            const dupMsg = `Arquivo já processado ${elapsedText} (últimas 48h)`;
+            addToast(`⚠️ Comprovante duplicado (${item.name}): este arquivo já foi processado ${elapsedText}.`, 'warning');
+            processedItemIdsRef.current.add(itemId);
+            updateItem(itemId, {
+              status: 'duplicate',
+              progress: 100,
+              message: dupMsg,
+              durationMs: Date.now() - startTime,
+              isReceiptHashDuplicate: true,
+              attempts: attempt,
+              maxAttempts
+            });
+            scheduleAutoRemove(itemId, 'duplicate');
+            return { outcome: 'duplicate' };
+          }
+          inFlightHashesRef.current.add(fileHash);
+          reservedHashes.push(fileHash);
+        }
+
+        updateItem(itemId, {
+          status: 'compressing',
+          progress: 28,
+          message: `Comprimindo imagem (${attemptLabel})...`
+        });
+
+        let base64Data = '';
+        let mimeType = item.file?.type || 'image/jpeg';
+
+        if (item.file && isAnyImageFile(item.file)) {
+          try {
+            base64Data = await compressImage(item.file, 1024, 0.6, 15000);
+            mimeType = 'image/jpeg';
+          } catch (compressErr: any) {
+            console.warn('[UploadQueue] Falha na compressão local, tentando leitura/normalização:', compressErr?.message || compressErr);
+            const rawDataUrl = await readFileAsDataUrl(item.file, 12000);
+            const inferred = inferImageMimeType(item.file);
             const normRes = await safeFetchJson<{ success: boolean; dataUrl?: string; mimeType?: string }>(
               getApiUrl('/api/lotofacil/normalize-image'),
               {
@@ -560,7 +742,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
                   mimeType: inferred
                 })
               },
-              30000
+              15000
             );
             if (normRes.success && normRes.data?.dataUrl) {
               base64Data = normRes.data.dataUrl;
@@ -569,132 +751,180 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
               base64Data = rawDataUrl;
               mimeType = inferred;
             }
-          } catch {
-            base64Data = rawDataUrl;
-            mimeType = inferred;
+          }
+        } else if (item.file) {
+          base64Data = await readFileAsDataUrl(item.file, 12000);
+          mimeType = isPdfFile(item.file) ? 'application/pdf' : (item.file.type || 'application/octet-stream');
+        }
+
+        if (!base64Data) {
+          throw Object.assign(new Error('Falha ao ler/comprimir o conteúdo do arquivo.'), { code: 'INVALID_FILE' });
+        }
+
+        const compressedHash = await computeBase64Hash(base64Data);
+        if (compressedHash) {
+          const compInFlight = !reservedHashes.includes(compressedHash) && inFlightHashesRef.current.has(compressedHash);
+          const recentCompDuplicate = findDuplicateReceiptWithin48h([compressedHash]);
+          if (compInFlight || recentCompDuplicate) {
+            const elapsedText = recentCompDuplicate ? formatElapsedTimeBR(Date.now() - recentCompDuplicate.processedAt) : 'agora mesmo';
+            const dupMsg = `Arquivo já processado ${elapsedText} (últimas 48h)`;
+            addToast(`⚠️ Comprovante duplicado (${item.name}): este arquivo já foi processado ${elapsedText}.`, 'warning');
+            processedItemIdsRef.current.add(itemId);
+            updateItem(itemId, {
+              status: 'duplicate',
+              progress: 100,
+              message: dupMsg,
+              durationMs: Date.now() - startTime,
+              isReceiptHashDuplicate: true,
+              attempts: attempt,
+              maxAttempts
+            });
+            scheduleAutoRemove(itemId, 'duplicate');
+            return { outcome: 'duplicate' };
+          }
+          if (!reservedHashes.includes(compressedHash)) {
+            inFlightHashesRef.current.add(compressedHash);
+            reservedHashes.push(compressedHash);
           }
         }
-      } else if (item.file) {
-        base64Data = await readFileAsDataUrl(item.file);
-        mimeType = isPdfFile(item.file) ? 'application/pdf' : (item.file.type || 'application/octet-stream');
-      }
 
-      if (!base64Data) throw new Error('Falha ao processar arquivo');
-
-      const compressedHash = await computeBase64Hash(base64Data);
-      const effectiveReceiptHash = fileHash || compressedHash;
-
-      // Verifica duplicidade também pelo hash da imagem comprimida (caso o mesmo conteúdo venha sem File ou reenviado)
-      if (compressedHash) {
-        const compInFlight = !reservedHashes.includes(compressedHash) && inFlightHashesRef.current.has(compressedHash);
-        const recentCompDuplicate = findDuplicateReceiptWithin48h([compressedHash]);
-
-        if (compInFlight || recentCompDuplicate) {
-          const elapsedText = recentCompDuplicate ? formatElapsedTimeBR(Date.now() - recentCompDuplicate.processedAt) : 'agora mesmo';
-          const dupMsg = `Arquivo já processado ${elapsedText} (últimas 48h)`;
-          addToast(`⚠️ Comprovante duplicado (${item.name}): este arquivo já foi processado ${elapsedText} (janela de 48h).`, 'warning');
-          updateItem(item.id, {
-            status: 'duplicate',
-            progress: 100,
-            message: dupMsg,
-            durationMs: Date.now() - startTime,
-            isReceiptHashDuplicate: true
-          });
-          setBatchStats(prev => ({
-            ...prev,
-            duplicate: prev.duplicate + 1
-          }));
-          return true;
+        const dataSize = getBase64Size(base64Data);
+        if (dataSize > 1000000) {
+          throw Object.assign(
+            new Error(`Arquivo muito grande após compressão (${Math.round(dataSize / 1024)}KB; limite 1MB).`),
+            { code: 'INVALID_FILE' }
+          );
         }
 
-        if (!reservedHashes.includes(compressedHash)) {
-          inFlightHashesRef.current.add(compressedHash);
-          reservedHashes.push(compressedHash);
+        prepared = {
+          base64: base64Data,
+          mimeType,
+          fileHash,
+          compressedHash,
+          fileTimestamp
+        };
+        preparedImagesRef.current.set(itemId, prepared);
+      } else {
+        if (prepared.fileHash && !reservedHashes.includes(prepared.fileHash)) {
+          inFlightHashesRef.current.add(prepared.fileHash);
+          reservedHashes.push(prepared.fileHash);
+        }
+        if (prepared.compressedHash && !reservedHashes.includes(prepared.compressedHash)) {
+          inFlightHashesRef.current.add(prepared.compressedHash);
+          reservedHashes.push(prepared.compressedHash);
         }
       }
 
-      // 2. Validação de tamanho final (Firestore tem limite de 1MB por documento)
-      const dataSize = getBase64Size(base64Data);
-      if (dataSize > 1000000) {
-        throw new Error('Arquivo muito grande para o banco de dados (Limite 1MB). Tente tirar uma foto com menor resolução.');
-      }
+      const compressed = { base64: prepared.base64, mimeType: prepared.mimeType };
+      const effectiveReceiptHash = prepared.fileHash || prepared.compressedHash;
 
-      const compressed = { base64: base64Data, mimeType };
+      updateItem(itemId, {
+        status: 'ocr',
+        progress: 45,
+        message: `Analisando bilhete (${attemptLabel})...`
+      });
 
-      updateItem(item.id, { status: 'ocr', progress: 40, message: 'Enviando imagem...' });
-
-      // Tenta primeiro direto pelo cliente (evita falhas de rede no APK e CORS/timeout)
       let fetchRes: any = null;
-      let success = false;
+      let ocrSucceeded = false;
+      let clientError: UploadErrorInfo | null = null;
+      let serverError: UploadErrorInfo | null = null;
 
+      // 1) Tenta OCR direto pelo cliente se houver chave Gemini configurada
       const apiKey = await getGeminiApiKey();
       if (apiKey) {
         try {
-          updateItem(item.id, { status: 'ocr', progress: 60, message: 'Analisando via IA...' });
-          const ocrResult = await performClientSideOcr(compressed.base64, apiKey);
+          updateItem(itemId, {
+            status: 'ocr',
+            progress: 55,
+            message: `Analisando via Gemini direto (${attemptLabel})...`
+          });
+          const ocrResult = await performClientSideOcr(compressed.base64, compressed.mimeType, apiKey);
           if (ocrResult && Array.isArray(ocrResult.games) && ocrResult.games.length > 0) {
             fetchRes = { success: true, data: { success: true, ...ocrResult } };
-            success = true;
+            ocrSucceeded = true;
           }
         } catch (err: any) {
-          console.warn('[UploadQueue] Falha na análise direta, tentando servidor:', err);
+          clientError = makeErrorInfo(err?.message || 'Erro no OCR direto', {
+            status: err?.status,
+            code: err?.code,
+            isTimeout: err?.isTimeout,
+            isNetworkError: err?.isNetworkError
+          });
+          console.warn(`[UploadQueue] Falha no OCR direto (${attemptLabel}):`, clientError.message);
         }
       }
 
-      // Se falhou no cliente, tenta o servidor como fallback
-      if (!success) {
+      // 2) Fallback para o backend (1 chamada por tentativa — o runner controla backoff/limite!)
+      if (!ocrSucceeded) {
         const apiUrl = getApiUrl('/api/lotofacil/ocr-receipt');
-        const maxRetries = 2;
-        for (let attempt = 1; attempt <= maxRetries; attempt++) {
-          try {
-            updateItem(item.id, { progress: 65, message: `Reconectando ao servidor (${attempt}/${maxRetries})...` });
-            fetchRes = await safeFetchJson<any>(
-              apiUrl,
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ images: [compressed] })
-              },
-              45000
-            );
+        updateItem(itemId, {
+          status: 'ocr',
+          progress: 65,
+          message: `Enviando ao servidor (${attemptLabel})...`
+        });
+        fetchRes = await safeFetchJson<any>(
+          apiUrl,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ images: [compressed] })
+          },
+          OCR_SERVER_TIMEOUT_MS
+        );
 
-            if (fetchRes.success && fetchRes.data?.success && Array.isArray(fetchRes.data?.games) && fetchRes.data.games.length > 0) {
-              success = true;
-              break;
-            }
-
-            if (fetchRes.status === 429 || fetchRes.status === 403) {
-              break;
-            }
-          } catch (e: any) {
-            console.warn(`[UploadQueue] Erro de rede no servidor na tentativa ${attempt}:`, e?.message);
-          }
+        if (
+          fetchRes.success &&
+          fetchRes.data?.success &&
+          Array.isArray(fetchRes.data?.games) &&
+          fetchRes.data.games.length > 0
+        ) {
+          ocrSucceeded = true;
+        } else {
+          const rawServerMsg = fetchRes?.data?.message || fetchRes?.message || 'Servidor não retornou dezenas válidas.';
+          const serverCode = fetchRes?.data?.code || (fetchRes?.isTimeout ? 'TIMEOUT' : undefined);
+          serverError = makeErrorInfo(rawServerMsg, {
+            status: fetchRes?.status || fetchRes?.data?.status,
+            code: serverCode,
+            isTimeout: fetchRes?.isTimeout,
+            isNetworkError: fetchRes?.isNetworkError
+          });
         }
       }
 
-      if (!fetchRes || !fetchRes.success || !fetchRes.data?.success || !fetchRes.data?.games?.length) {
-        const rawNotice = fetchRes?.data?.message || fetchRes?.message || 'Nenhuma dezena válida';
-        const noticeMsg = formatErrorMessage(rawNotice);
-        if (fetchRes?.status === 429 || noticeMsg === 'LIMITE DE REQUISIÇÕES (IA)') {
-          addToast(
-            'Limite de requisições da IA (Gemini) atingido. Verifique a chave/faturamento em Settings > Secrets ou tente novamente em instantes.',
-            'warning'
-          );
-        }
-        updateItem(item.id, { status: 'error', progress: 100, message: noticeMsg, durationMs: Date.now() - startTime });
-        return false;
+      if (!ocrSucceeded) {
+        const combinedMessage = clientError && serverError
+          ? `Direto: ${clientError.message} | Servidor: ${serverError.message}`
+          : (serverError?.message || clientError?.message || 'Nenhuma dezena válida encontrada no comprovante.');
+
+        const chosenStatus = serverError?.status ?? clientError?.status;
+        const chosenCode = serverError?.code ?? clientError?.code;
+        const isTimeout = Boolean(serverError?.isTimeout || clientError?.isTimeout);
+        const isNetworkError = Boolean(serverError?.isNetworkError || clientError?.isNetworkError);
+        const retryable = Boolean(
+          (serverError ? serverError.retryable : false) ||
+          (clientError ? clientError.retryable : false)
+        );
+
+        const errorInfo: UploadErrorInfo = {
+          message: formatUploadErrorMessage(combinedMessage),
+          status: chosenStatus,
+          code: chosenCode,
+          isTimeout,
+          isNetworkError,
+          retryable
+        };
+
+        void logSystemError('API', new Error(errorInfo.message), `OCR do Bilhete (${item.name}, ${attemptLabel})`);
+        return { outcome: 'error', error: errorInfo };
       }
 
       const data = fetchRes.data;
+      updateItem(itemId, { status: 'saving', progress: 80, message: 'Salvando apostas...' });
 
-      updateItem(item.id, { status: 'saving', progress: 70, message: 'Verificando duplicidades no banco...' });
-
-      const receiptURL = compressed.base64;
       let parsedDate = data.date ? parseDateSafely(data.date) : parseDateSafely(gameDate);
       const contestStr = data.contest ? String(data.contest).trim() : (contest || '').trim();
-      let startContestNum = parseInt(contestStr, 10) || 0;
+      const startContestNum = parseInt(contestStr, 10) || 0;
 
-      // Se a IA não capturou a data do bilhete mas o Mês Ref ou Concurso é de ano anterior, ajusta o ano de parsedDate
       const currentCalendarYear = new Date().getFullYear();
       if (!data.date && monthRef && typeof monthRef === 'string' && monthRef.includes('/')) {
         const [mPart, yPart] = monthRef.split('/').map(Number);
@@ -707,7 +937,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       const currentMonth = (data.date || parsedDate.getFullYear() < currentCalendarYear)
         ? formatDateToMonthRef(parsedDate)
         : (monthRef || formatDateToMonthRef(parsedDate));
-      
+
       const extractNumbersArray = (g: any): any[] => {
         if (Array.isArray(g)) return g;
         if (g && typeof g === 'object') {
@@ -724,7 +954,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
 
       const rawGames = (Array.isArray(data.games) ? data.games : [])
         .map(extractNumbersArray)
-        .map((g: any[]) => 
+        .map((g: any[]) =>
           g
             .map((n: any) => Number(n))
             .filter((n: number) => !isNaN(n) && (isMegaSena ? (n >= 1 && n <= 60) : (n >= 1 && n <= 25)))
@@ -733,19 +963,24 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         );
 
       const validGames = rawGames.filter((g: number[]) => isMegaSena ? (g.length >= 6) : (g.length >= 10));
-      if (!validGames.length) throw new Error('Nenhuma dezena válida');
+      if (!validGames.length) {
+        return {
+          outcome: 'error',
+          error: makeErrorInfo('Nenhuma dezena válida foi reconhecida neste comprovante.', { code: 'NO_NUMBERS' })
+        };
+      }
 
       let savedCount = 0;
       let duplicateCount = 0;
-      const batch = writeBatch(db);
+      let batch = writeBatch(db);
       let batchCount = 0;
       const previewGamesPayloads: any[] = [];
+      const newSigsToAdd: string[] = [];
 
-      // Prioritize IA extraction for Teimosinha if present, otherwise fall back to manual options
-      const isTeim = typeof data.isTeimosinha === 'boolean' 
-        ? data.isTeimosinha 
+      const isTeim = typeof data.isTeimosinha === 'boolean'
+        ? data.isTeimosinha
         : (isTeimosinha === true || isTeimosinha === 'true' || Number(isTeimosinha) === 1);
-        
+
       const teimCount = typeof data.isTeimosinha === 'boolean'
         ? (data.isTeimosinha ? (Number(data.teimosinhaCount) || 1) : 1)
         : (teimosinhaCount && Number(teimosinhaCount) > 0 ? Number(teimosinhaCount) : 1);
@@ -759,22 +994,13 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         if (isTeim && startContestNum > 0) {
           let startDate = new Date(parsedDate);
           if (isNaN(startDate.getTime())) startDate = new Date();
-
           const sequence = getValidDrawSequence(startDate, teimCount, isMegaSena ? 'megasena' : 'lotofacil');
 
           for (let k = 0; k < sequence.length; k++) {
             const seqItem = sequence[k];
             const currentContestNum = startContestNum + k;
             const dateStr = formatDateToYYYYMMDD(seqItem.date);
-
-            // Verificação de duplicidade no Firestore (dezenas + número do concurso)
-            const dupCheck = await checkGameDuplicateInFirestore(
-              currentContestNum,
-              numbersKey,
-              gameNums,
-              existingSigs,
-              dateStr
-            );
+            const dupCheck = await checkGameDuplicateInFirestore(currentContestNum, numbersKey, gameNums, existingSigs, dateStr);
 
             if (dupCheck.isDuplicate) {
               duplicateCount++;
@@ -789,11 +1015,11 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
                 month: formatDateToMonthRef(seqItem.date),
                 cost: unitTotal,
                 date: Timestamp.fromDate(seqItem.date),
-                receiptURL,
+                receiptURL: compressed.base64,
                 receiptHash: effectiveReceiptHash,
-                receiptCompressedHash: compressedHash,
+                receiptCompressedHash: prepared.compressedHash,
                 receiptFileName: item.name,
-                receiptTimestamp: fileTimestamp,
+                receiptTimestamp: prepared.fileTimestamp,
                 processedAt: Date.now(),
                 createdAt: serverTimestamp(),
               };
@@ -805,30 +1031,22 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
                 batch.set(newGameRef, payload);
                 batchCount++;
                 if (batchCount >= 450) {
-                  await batch.commit();
+                  await withTimeout(batch.commit(), FIRESTORE_WRITE_TIMEOUT_MS, 'gravação de apostas no Firestore');
+                  batch = writeBatch(db);
                   batchCount = 0;
                 }
               }
 
               savedCount++;
               existingSigs.add(sig);
+              newSigsToAdd.push(sig);
             }
           }
         } else {
           const contestLabel = startContestNum > 0 ? `Concurso #${startContestNum}${gameLabel}` : `Concurso Futuro${gameLabel}`;
-          
-          // Ajusta a data para o próximo dia válido de sorteio (sem domingos ou feriados)
           const nextDraw = getNextDrawDate(parsedDate, isMegaSena ? 'megasena' : 'lotofacil');
           const dateStr = formatDateToYYYYMMDD(nextDraw.date);
-
-          // Verificação de duplicidade no Firestore (dezenas + número do concurso)
-          const dupCheck = await checkGameDuplicateInFirestore(
-            startContestNum,
-            numbersKey,
-            gameNums,
-            existingSigs,
-            dateStr
-          );
+          const dupCheck = await checkGameDuplicateInFirestore(startContestNum, numbersKey, gameNums, existingSigs, dateStr);
 
           if (dupCheck.isDuplicate) {
             duplicateCount++;
@@ -843,11 +1061,11 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
               month: currentMonth,
               cost: isTeim ? unitTotal * teimCount : unitTotal,
               date: Timestamp.fromDate(parsedDate),
-              receiptURL,
+              receiptURL: compressed.base64,
               receiptHash: effectiveReceiptHash,
-              receiptCompressedHash: compressedHash,
+              receiptCompressedHash: prepared.compressedHash,
               receiptFileName: item.name,
-              receiptTimestamp: fileTimestamp,
+              receiptTimestamp: prepared.fileTimestamp,
               processedAt: Date.now(),
               createdAt: serverTimestamp(),
             };
@@ -859,13 +1077,15 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
               batch.set(newGameRef, payload);
               batchCount++;
               if (batchCount >= 450) {
-                await batch.commit();
+                await withTimeout(batch.commit(), FIRESTORE_WRITE_TIMEOUT_MS, 'gravação de apostas no Firestore');
+                batch = writeBatch(db);
                 batchCount = 0;
               }
             }
 
             savedCount++;
             existingSigs.add(sig);
+            newSigsToAdd.push(sig);
           }
         }
       }
@@ -875,38 +1095,42 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
           addPreviewSandboxGames(previewGamesPayloads);
         }
       } else if (batchCount > 0) {
-        await batch.commit();
+        await withTimeout(batch.commit(), FIRESTORE_WRITE_TIMEOUT_MS, 'gravação de apostas no Firestore');
+      }
+
+      // Garante que as assinaturas salvas também reflitam no cache deste pool
+      const cacheKey = poolId || '__all__';
+      const cachedSet = signaturesCacheRef.current.get(cacheKey);
+      if (cachedSet) {
+        newSigsToAdd.forEach(s => cachedSet.add(s));
       }
 
       registerProcessedReceipt({
         hash: effectiveReceiptHash,
-        compressedHash,
+        compressedHash: prepared.compressedHash,
         fileName: item.name,
-        fileTimestamp,
+        fileTimestamp: prepared.fileTimestamp,
         processedAt: Date.now()
       });
 
-      // Calculate hits against latest official result if available
       let hitsSummary = '';
       if (!isAIStudioPreview) {
         try {
           const resultsCol = isMegaSena ? 'megasena_results' : 'lotofacil_results';
           const qResults = query(collection(db, resultsCol), orderBy('contest', 'desc'), limit(1));
-          const resSnap = await getDocs(qResults);
+          const resSnap = await withTimeout(getDocs(qResults), 8000, 'consulta do último resultado');
           if (!resSnap.empty) {
             const official = resSnap.docs[0].data();
             const drawn = Array.isArray(official.numbers) ? official.numbers.map(Number) : [];
             if (drawn.length > 0) {
               const firstGameHits = validGames[0].filter((n: number) => drawn.includes(n)).length;
-              if (validGames.length === 1) {
-                hitsSummary = ` (${firstGameHits} acertos no Concurso ${official.contest})`;
-              } else {
-                hitsSummary = ` (${validGames.length} jogos conferidos)`;
-              }
+              hitsSummary = validGames.length === 1
+                ? ` (${firstGameHits} acertos no Concurso ${official.contest})`
+                : ` (${validGames.length} jogos conferidos)`;
             }
           }
         } catch (e) {
-          console.warn('Could not fetch results for immediate comparison:', e);
+          console.warn('[UploadQueue] Could not fetch results for immediate comparison:', e);
         }
       }
 
@@ -923,170 +1147,237 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         addToast(`⚠️ ${item.name}: Jogo já cadastrado${contestInfo}. Duplicidade evitada!`, 'info');
       }
 
-      const finalStatus = savedCount > 0 ? 'success' : 'duplicate';
-      updateItem(item.id, { 
-        status: finalStatus, 
-        progress: 100, 
+      const finalStatus: 'success' | 'duplicate' = savedCount > 0 ? 'success' : 'duplicate';
+      processedItemIdsRef.current.add(itemId);
+      updateItem(itemId, {
+        status: finalStatus,
+        progress: 100,
         message: finalMessage,
-        durationMs: Date.now() - startTime 
+        durationMs: Date.now() - startTime,
+        attempts: attempt,
+        maxAttempts,
+        errorDetail: undefined,
+        errorStatus: undefined,
+        retryable: false
       });
 
-      setBatchStats(prev => ({
-        ...prev,
-        success: prev.success + (finalStatus === 'success' ? 1 : 0),
-        duplicate: prev.duplicate + (finalStatus === 'duplicate' ? 1 : 0),
-      }));
-
-      // Itens salvos com sucesso ou duplicados somem automaticamente da tela.
-      if (finalStatus === 'success' || finalStatus === 'duplicate') {
-        setTimeout(() => {
-          setQueue(prev => prev.filter(q => q.id !== item.id));
-        }, 650);
-      }
-
-      return true;
+      scheduleAutoRemove(itemId, finalStatus);
+      return { outcome: finalStatus };
     } catch (err: any) {
-      console.warn('Aviso no envio em segundo plano:', err.message || err);
-      logSystemError('Camera', err, `Upload/OCR do Bilhete (${item.name})`);
       if (isQuotaError(err)) setIsQuotaExceeded(true);
-      const friendlyError = formatErrorMessage(err?.message || 'Falha de processamento');
-      updateItem(item.id, { status: 'error', progress: 100, message: friendlyError });
-      return false;
+      const errorInfo = makeErrorInfo(err?.message || 'Falha inesperada no processamento', {
+        status: err?.status,
+        code: err?.code,
+        isTimeout: Boolean(err?.isTimeout || err?.name === 'UploadTimeoutError' || err?.name === 'AbortError'),
+        isNetworkError: Boolean(err?.isNetworkError || String(err?.message || '').toLowerCase().includes('failed to fetch'))
+      });
+      void logSystemError('Camera', err, `Upload/OCR do Bilhete (${item.name}, ${attemptLabel})`);
+      return { outcome: 'error', error: errorInfo };
     } finally {
       for (const h of reservedHashes) {
         inFlightHashesRef.current.delete(h);
       }
     }
-  };
+  }, [
+    addToast,
+    findDuplicateReceiptWithin48h,
+    getGeminiApiKey,
+    loadBatchSignaturesAndHashes,
+    registerProcessedReceipt,
+    scheduleAutoRemove,
+    setIsQuotaExceeded,
+    updateItem
+  ]);
 
-  // Executa lote de itens e, após finalizar o último, volta automaticamente tentando subir os que deram erro até que todos deem certo
-  const runBatchUntilAllSucceed = async (itemsToProcess: QueueItem[], existingSigs: Set<string>) => {
-    let pendingList = [...itemsToProcess];
-    let round = 1;
+  const processSingleAttemptRef = useRef(processSingleAttempt);
+  processSingleAttemptRef.current = processSingleAttempt;
 
-    while (pendingList.length > 0) {
-      const failedInThisRound: QueueItem[] = [];
-      setBatchStats(prev => ({ ...prev, round }));
-
-      if (round > 1) {
-        // Pausa rápida para o usuário visualizar na tela quais itens deram erro antes de iniciar a próxima tentativa automática
-        await new Promise(r => setTimeout(r, 1500));
-
-        const retryIds = new Set(pendingList.map(i => i.id));
-        setQueue(prev =>
-          prev.map(q =>
-            retryIds.has(q.id)
-              ? { ...q, status: 'pending', progress: 15, message: `Tentando novamente (${round}ª tentativa)...` }
-              : q
-          )
-        );
-        await new Promise(r => setTimeout(r, 200));
-      }
-
-      // Processamento paralelo limitado (até 3 requisições simultâneas) para não sobrecarregar a conexão
-      const concurrencyLimit = 3;
-      for (let i = 0; i < pendingList.length; i += concurrencyLimit) {
-        const batch = pendingList.slice(i, i + concurrencyLimit);
-        const results = await Promise.all(
-          batch.map(item => processQueueItem(item, item.options || {}, existingSigs))
-        );
-        
-        results.forEach((succeeded, idx) => {
-          if (!succeeded) failedInThisRound.push(batch[idx]);
+  const runnerRef = useRef<ReturnType<typeof createSequentialQueueRunner> | null>(null);
+  if (!runnerRef.current) {
+    runnerRef.current = createSequentialQueueRunner({
+      maxAttempts: MAX_UPLOAD_ATTEMPTS,
+      baseBackoffMs: 1500,
+      maxBackoffMs: 6000,
+      itemTimeoutMs: ITEM_HARD_TIMEOUT_MS,
+      isAlreadyCompleted: (id) => processedItemIdsRef.current.has(id),
+      onRunningChange: (running) => {
+        setRunnerRunning(running);
+        if (!running) {
+          setActiveItemId(null);
+          setCurrentRound(1);
+        }
+      },
+      onAttemptStart: (id, attempt, maxAttempts) => {
+        setActiveItemId(id);
+        setCurrentRound(attempt);
+        updateItem(id, {
+          attempts: attempt,
+          maxAttempts,
+          status: 'compressing',
+          progress: 12,
+          message: attempt > 1 ? `Retentando (${attempt}/${maxAttempts})...` : 'Iniciando processamento...'
         });
-      }
-
-      if (failedInThisRound.length === 0) {
-        break; // Todos deram certo e sumiram da lista!
-      }
-
-      round++;
-      pendingList = failedInThisRound;
-    }
-  };
-
-  const [signaturesCache, setSignaturesCache] = useState<Set<string> | null>(null);
-
-  const loadBatchSignaturesAndHashes = useCallback(async (poolId?: string): Promise<Set<string>> => {
-    if (isAIStudioPreview) {
-      const sandboxGames = getPreviewSandboxGames().filter((g) => !poolId || g.poolId === poolId);
-      const { signatures, recentHashes } = extractSignaturesAndRecentHashes(
-        sandboxGames.map((g) => ({ data: () => g }))
-      );
-      syncProcessedStoreFromRecords(recentHashes);
-      return signatures;
-    }
-    try {
-      const q = poolId
-        ? query(collection(db, 'games'), where('poolId', '==', poolId))
-        : query(collection(db, 'games'), limit(10000));
-      const snap = await getDocs(q);
-      const { signatures, recentHashes } = extractSignaturesAndRecentHashes(snap.docs);
-      syncProcessedStoreFromRecords(recentHashes);
-      return signatures;
-    } catch (err) {
-      console.warn('Aviso: Não foi possível carregar contexto de duplicidades do banco:', err);
-      syncProcessedStoreFromRecords([]);
-      return new Set<string>();
-    }
-  }, [syncProcessedStoreFromRecords]);
+      },
+      onRetryScheduled: (id, nextAttempt, maxAttempts, delayMs, error) => {
+        const secs = Math.max(1, Math.round(delayMs / 1000));
+        updateItem(id, {
+          status: 'pending',
+          progress: 10,
+          attempts: nextAttempt - 1,
+          maxAttempts,
+          errorDetail: error.message,
+          errorStatus: error.status,
+          retryable: true,
+          message: `Falha temporária (${error.message.slice(0, 70)}). Tentativa ${nextAttempt}/${maxAttempts} em ${secs}s...`
+        });
+      },
+      onItemFinalized: (id, result, attemptsUsed) => {
+        if (result.outcome === 'error') {
+          const errMsg = result.error.message;
+          updateItem(id, {
+            status: 'error',
+            progress: 100,
+            attempts: attemptsUsed,
+            maxAttempts: MAX_UPLOAD_ATTEMPTS,
+            errorDetail: errMsg,
+            errorStatus: result.error.status,
+            retryable: result.error.retryable,
+            message: errMsg
+          });
+          if (result.error.status === 429 || errMsg.toLowerCase().includes('quota') || errMsg.toLowerCase().includes('rate limit')) {
+            addToast(
+              'Limite de requisições da IA (Gemini) atingido. Aguarde alguns instantes e clique em "Tentar novamente".',
+              'warning'
+            );
+          }
+        }
+      },
+      processItem: (id, attempt, maxAttempts) => processSingleAttemptRef.current(id, attempt, maxAttempts)
+    });
+  }
 
   const addToQueue = useCallback(async (files: File[], options: any) => {
-    const newItems: QueueItem[] = files.map(file => ({
-      id: `up_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
+    if (!files || files.length === 0) return;
+
+    const now = Date.now();
+    const newItems: QueueItem[] = files.map((file, idx) => ({
+      id: `up_${now}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
       file,
       name: file.name,
       status: 'pending',
       progress: 0,
-      message: 'Aguardando...',
+      message: 'Aguardando na fila (1 por vez)...',
+      attempts: 0,
+      maxAttempts: MAX_UPLOAD_ATTEMPTS,
       options
     }));
 
-    setQueue(prev => {
-      const isFreshBatch = prev.length === 0;
-      setBatchStats(s =>
-        isFreshBatch
-          ? { total: newItems.length, success: 0, duplicate: 0, round: 1 }
-          : { ...s, total: s.total + newItems.length }
-      );
-      return [...prev, ...newItems];
-    });
-
-    // Pre-fetch signatures + recent 48h receipt hashes once or use cache for the batch
-    const targetPoolId = options?.poolId;
-    let existingSigs = signaturesCache;
-    if (!existingSigs) {
-      existingSigs = await loadBatchSignaturesAndHashes(targetPoolId);
-      setSignaturesCache(existingSigs);
-    } else {
-      syncProcessedStoreFromRecords([]);
+    // Se a fila anterior já encerrou e não sobraram itens, zera os arquivados para iniciar um lote limpo
+    if (!runnerRef.current?.isRunning() && queueRef.current.length === 0) {
+      setArchivedCounts({ success: 0, duplicate: 0 });
     }
 
-    await runBatchUntilAllSucceed(newItems, existingSigs);
-  }, [pools, setIsQuotaExceeded, signaturesCache, loadBatchSignaturesAndHashes, syncProcessedStoreFromRecords]);
+    setQueueSynced(prev => [...prev, ...newItems]);
+
+    await runnerRef.current?.enqueue(newItems.map(i => i.id), false);
+  }, [setQueueSynced]);
 
   const retryFailed = useCallback(async () => {
-    const failedItems = queue.filter(item => item.status === 'error');
-    if (failedItems.length === 0) return;
+    const failedIds = queueRef.current
+      .filter(item => item.status === 'error' && !processedItemIdsRef.current.has(item.id))
+      .map(item => item.id);
+    if (failedIds.length === 0) return;
 
-    // Tenta obter o poolId do primeiro item falho para otimizar
-    const targetPoolId = failedItems[0]?.options?.poolId;
-    const existingSigs = await loadBatchSignaturesAndHashes(targetPoolId);
-    await runBatchUntilAllSucceed(failedItems, existingSigs);
-  }, [queue, pools, loadBatchSignaturesAndHashes]);
+    const retrySet = new Set(failedIds);
+    setQueueSynced(prev =>
+      prev.map(item =>
+        retrySet.has(item.id)
+          ? {
+              ...item,
+              status: 'pending',
+              progress: 0,
+              attempts: 0,
+              errorDetail: undefined,
+              errorStatus: undefined,
+              message: 'Aguardando nova tentativa...'
+            }
+          : item
+      )
+    );
 
-  const clearCompleted = () => {
-    setQueue(prev => prev.filter(item => item.status === 'pending' || item.status === 'compressing' || item.status === 'ocr' || item.status === 'saving' || item.status === 'error'));
-  };
+    await runnerRef.current?.enqueue(failedIds, true);
+  }, [setQueueSynced]);
 
-  const removeItem = (id: string) => {
-    setQueue(prev => prev.filter(item => item.id !== id));
-  };
+  const retryItem = useCallback(async (id: string) => {
+    const target = queueRef.current.find(item => item.id === id);
+    if (!target || target.status !== 'error' || processedItemIdsRef.current.has(id)) return;
 
-  const isProcessing = queue.some(item => item.status !== 'success' && item.status !== 'error' && item.status !== 'duplicate');
+    updateItem(id, {
+      status: 'pending',
+      progress: 0,
+      attempts: 0,
+      errorDetail: undefined,
+      errorStatus: undefined,
+      message: 'Aguardando nova tentativa...'
+    });
+
+    await runnerRef.current?.enqueue([id], true);
+  }, [updateItem]);
+
+  const clearCompleted = useCallback(() => {
+    setQueueSynced(prev => {
+      const kept = prev.filter(item =>
+        item.status === 'pending' ||
+        item.status === 'compressing' ||
+        item.status === 'ocr' ||
+        item.status === 'saving' ||
+        item.status === 'error'
+      );
+      if (kept.length === 0 && !runnerRef.current?.isRunning()) {
+        setArchivedCounts({ success: 0, duplicate: 0 });
+        runnerRef.current?.clearState();
+      }
+      return kept;
+    });
+  }, [setQueueSynced]);
+
+  const removeItem = useCallback((id: string) => {
+    const timer = autoRemoveTimersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      autoRemoveTimersRef.current.delete(id);
+    }
+    preparedImagesRef.current.delete(id);
+    runnerRef.current?.forget(id);
+
+    setQueueSynced(prev => {
+      const next = prev.filter(item => item.id !== id);
+      if (next.length === 0 && !runnerRef.current?.isRunning()) {
+        setArchivedCounts({ success: 0, duplicate: 0 });
+      }
+      return next;
+    });
+  }, [setQueueSynced]);
+
+  const batchStats = useMemo<BatchStats>(() => {
+    const counts = computeQueueCounters(queue, archivedCounts.success, archivedCounts.duplicate);
+    return {
+      total: counts.total,
+      success: counts.success,
+      duplicate: counts.duplicate,
+      error: counts.error,
+      completed: counts.completed,
+      remaining: counts.remaining,
+      round: currentRound,
+      maxRounds: MAX_UPLOAD_ATTEMPTS,
+      activeItemId
+    };
+  }, [queue, archivedCounts, currentRound, activeItemId]);
+
+  const isProcessing = runnerRunning;
 
   return (
-    <UploadContext.Provider value={{ queue, batchStats, addToQueue, clearCompleted, retryFailed, removeItem, isProcessing }}>
+    <UploadContext.Provider value={{ queue, batchStats, addToQueue, clearCompleted, retryFailed, retryItem, removeItem, isProcessing }}>
       {children}
     </UploadContext.Provider>
   );
