@@ -1,11 +1,12 @@
 import React, { createContext, useContext, useState, useCallback, useRef, useMemo } from 'react';
-import { collection, getDocs, query, where, serverTimestamp, Timestamp, orderBy, limit, getDoc, doc, writeBatch } from 'firebase/firestore';
+import { Capacitor } from '@capacitor/core';
+import { collection, getDocs, query, where, serverTimestamp, Timestamp, orderBy, limit, doc, writeBatch } from 'firebase/firestore';
 import { db, isQuotaError, isAIStudioPreview } from './firebase';
 import { addPreviewSandboxGames, getPreviewSandboxGames } from './previewSandbox';
 import { useToast } from '../components/NotificationManager';
 import { usePool } from './PoolContext';
 import { LOTOFACIL_PRICES, MEGASENA_PRICES } from './prizes';
-import { getApiUrl, safeFetchJson } from './apiHelper';
+import { getApiUrl, isExternalBackendConfigured, safeFetchJson } from './apiHelper';
 import { getValidDrawSequence, getNextDrawDate, formatDateToYYYYMMDD } from './drawCalendar';
 import { logSystemError } from './systemErrorLogger';
 import {
@@ -28,11 +29,9 @@ import {
 
 const MAX_UPLOAD_ATTEMPTS = 3;
 const ITEM_HARD_TIMEOUT_MS = 90000;
-const OCR_CLIENT_TIMEOUT_MS = 22000;
 const OCR_SERVER_TIMEOUT_MS = 28000;
 const FIRESTORE_READ_TIMEOUT_MS = 12000;
 const FIRESTORE_WRITE_TIMEOUT_MS = 15000;
-const FIRESTORE_KEY_TIMEOUT_MS = 5000;
 const HASH_TIMEOUT_MS = 8000;
 
 export interface QueueItem {
@@ -230,154 +229,6 @@ const makeErrorInfo = (
   };
 };
 
-const OCR_PROMPT = `Extraia com 100% de exatidão todas as dezenas e informações deste comprovante da Caixa (Lotofácil ou Mega-Sena) em JSON estrito:
-{
-  "success": true,
-  "date": "YYYY-MM-DD",
-  "contest": "número do concurso",
-  "isTeimosinha": boolean,
-  "teimosinhaCount": number,
-  "games": [
-    [dezenas_jogo_1],
-    [dezenas_jogo_2]
-  ]
-}
-REGRAS CRÍTICAS:
-1. PRINTS DO APLICATIVO "LOTERIAS CAIXA":
-   - A imagem pode ser um print do aplicativo oficial da Caixa (fundo roxo/violeta, tela 'Apostas da Compra').
-   - Cada bloco de dezenas dentro de círculos sob o cabeçalho 'Seus números' ou 'Lotofácil' representa UM jogo independente.
-   - Extraia TODOS os jogos visíveis na imagem como arrays separados dentro de "games" (se houver 2 jogos, retorne os 2; se houver 3, retorne os 3; etc.).
-   - Concurso: capture o número após "Conc." (ex: "Conc. 3800" -> "3800").
-   - Data: capture a data informada (ex: "08/10/2026" -> "2026-10-08").
-   - Teimosinha: se contiver "12 Teimosinhas" ou similar, retorne isTeimosinha: true e teimosinhaCount: 12.
-2. BILHETES FÍSICOS DA LOTÉRICA:
-   - Extraia todas as dezenas assinaladas ou impressas de cada jogo (Jogo A, Jogo B, etc.).
-3. Na Lotofácil, cada aposta tem 15 dezenas (entre 01 e 25), ordenadas crescentemente.
-4. Na Mega-Sena, cada aposta tem no mínimo 6 dezenas (entre 01 e 60).
-5. Retorne estritamente o JSON válido sem texto adicional.`;
-
-const performClientSideOcr = async (
-  base64Image: string,
-  mimeType: string,
-  apiKey: string
-): Promise<any> => {
-  const cleanBase64 = base64Image.replace(/^data:[^;]+;base64,/, '').trim();
-  const safeMimeType = mimeType && mimeType.includes('/') ? mimeType : 'image/jpeg';
-  const modelsToTry = ['gemini-helium', 'gemini-3.5-flash-lite'];
-  let lastError: any = null;
-  const details: string[] = [];
-
-  for (const model of modelsToTry) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), OCR_CLIENT_TIMEOUT_MS);
-
-    try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                { text: OCR_PROMPT },
-                {
-                  inlineData: {
-                    mimeType: safeMimeType,
-                    data: cleanBase64
-                  }
-                }
-              ]
-            }
-          ]
-        }),
-        signal: controller.signal
-      });
-
-      clearTimeout(timeoutId);
-
-      if (!response.ok) {
-        let apiMessage = '';
-        let apiCode = '';
-        try {
-          const errJson = await response.json();
-          apiMessage = errJson?.error?.message || errJson?.message || '';
-          apiCode = errJson?.error?.status || '';
-        } catch {
-          try {
-            apiMessage = (await response.text()).slice(0, 140);
-          } catch {}
-        }
-        const err: any = new Error(
-          `HTTP ${response.status} (${model})${apiMessage ? `: ${apiMessage}` : ''}`
-        );
-        err.status = response.status;
-        err.code = apiCode || (response.status === 429 ? 'QUOTA_EXCEEDED' : undefined);
-        details.push(err.message);
-        lastError = err;
-
-        // Erros de chave/permissão não devem ficar tentando outros modelos
-        if (response.status === 400 || response.status === 401 || response.status === 403) {
-          throw err;
-        }
-        continue;
-      }
-
-      const result = await response.json();
-      const text = result.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      const jsonMatch = text.match(/\{[\s\S]*\}/);
-      const cleanJson = (jsonMatch ? jsonMatch[0] : text).replace(/```json|```/gi, '').trim();
-
-      let parsed: any;
-      try {
-        parsed = JSON.parse(cleanJson);
-      } catch (e: any) {
-        const subMatch = cleanJson.match(/\{[\s\S]*\}/);
-        if (subMatch) {
-          parsed = JSON.parse(subMatch[0]);
-        } else {
-          throw new Error(`Resposta JSON inválida do modelo ${model}: ${e?.message || 'parse error'}`);
-        }
-      }
-
-      if (parsed && Array.isArray(parsed.games) && parsed.games.length > 0) {
-        console.log(`[Client OCR] Success with model: ${model}`);
-        return parsed;
-      }
-
-      const emptyErr: any = new Error(`Modelo ${model} não encontrou dezenas legíveis na imagem.`);
-      emptyErr.code = 'NO_NUMBERS';
-      details.push(emptyErr.message);
-      lastError = emptyErr;
-    } catch (err: any) {
-      clearTimeout(timeoutId);
-      if (err?.name === 'AbortError') {
-        const timeoutErr: any = new Error(`Timeout (${Math.round(OCR_CLIENT_TIMEOUT_MS / 1000)}s) no OCR direto (${model})`);
-        timeoutErr.status = 504;
-        timeoutErr.code = 'TIMEOUT';
-        timeoutErr.isTimeout = true;
-        details.push(timeoutErr.message);
-        lastError = timeoutErr;
-      } else {
-        const msg = err?.message || String(err);
-        if (!details.includes(msg)) details.push(msg);
-        lastError = err;
-        if (err?.status === 401 || err?.status === 403) {
-          throw err;
-        }
-      }
-      console.warn(`[Client OCR] Modelo ${model} falhou:`, err?.message || err);
-    }
-  }
-
-  const finalErr: any = new Error(details.length > 0 ? details.join(' | ') : (lastError?.message || 'Falha no OCR direto'));
-  finalErr.status = lastError?.status;
-  finalErr.code = lastError?.code;
-  finalErr.isTimeout = lastError?.isTimeout;
-  finalErr.isNetworkError = lastError?.message?.toLowerCase?.().includes('failed to fetch') || false;
-  throw finalErr;
-};
 
 /**
  * Consulta o cache em memória pré-carregado para verificar se já existe um jogo
@@ -588,24 +439,6 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
     }
     writeStoredProcessedReceipts(Array.from(uniqueRecords.values()));
   }, [syncProcessedStoreFromRecords]);
-
-  const getGeminiApiKey = useCallback(async (): Promise<string> => {
-    if (!isAIStudioPreview) {
-      try {
-        const docSnap = await withTimeout(
-          getDoc(doc(db, 'system_config', 'gemini')),
-          FIRESTORE_KEY_TIMEOUT_MS,
-          'leitura da chave Gemini'
-        );
-        if (docSnap.exists() && docSnap.data()?.apiKey) {
-          return String(docSnap.data().apiKey).trim();
-        }
-      } catch (e) {
-        console.warn('[UploadQueue] Não foi possível ler chave Gemini do Firestore:', e);
-      }
-    }
-    return String(import.meta.env.VITE_GEMINI_API_KEY || '').trim();
-  }, []);
 
   const loadBatchSignaturesAndHashes = useCallback(async (poolId?: string, forceRefresh = false): Promise<Set<string>> => {
     const cacheKey = poolId || '__all__';
@@ -826,93 +659,58 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
 
       let fetchRes: any = null;
       let ocrSucceeded = false;
-      let clientError: UploadErrorInfo | null = null;
       let serverError: UploadErrorInfo | null = null;
 
-      // 1) Tenta OCR direto pelo cliente se houver chave Gemini configurada
-      const apiKey = await getGeminiApiKey();
-      if (apiKey) {
-        try {
-          updateItem(itemId, {
-            status: 'ocr',
-            progress: 55,
-            message: `Analisando via Gemini direto (${attemptLabel})...`
-          });
-          const ocrResult = await performClientSideOcr(compressed.base64, compressed.mimeType, apiKey);
-          if (ocrResult && Array.isArray(ocrResult.games) && ocrResult.games.length > 0) {
-            fetchRes = { success: true, data: { success: true, ...ocrResult } };
-            ocrSucceeded = true;
-          }
-        } catch (err: any) {
-          clientError = makeErrorInfo(err?.message || 'Erro no OCR direto', {
-            status: err?.status,
-            code: err?.code,
-            isTimeout: err?.isTimeout,
-            isNetworkError: err?.isNetworkError
-          });
-          console.warn(`[UploadQueue] Falha no OCR direto (${attemptLabel}):`, clientError.message);
-        }
+      // Verifica se o APK nativo possui backend externo permanente configurado (VITE_API_URL)
+      if (Capacitor.isNativePlatform() && !isExternalBackendConfigured()) {
+        const configErr = makeErrorInfo(
+          'Backend externo não configurado (VITE_API_URL ausente). Configure a URL pública do servidor Render no build do APK.',
+          { code: 'MISSING_API_KEY' }
+        );
+        void logSystemError('API', new Error(configErr.message), `OCR do Bilhete (${item.name}, ${attemptLabel})`);
+        return { outcome: 'error', error: { ...configErr, retryable: false } };
       }
 
-      // 2) Fallback para o backend (1 chamada por tentativa — o runner controla backoff/limite!)
-      if (!ocrSucceeded) {
-        const apiUrl = getApiUrl('/api/lotofacil/ocr-receipt');
-        updateItem(itemId, {
-          status: 'ocr',
-          progress: 65,
-          message: `Enviando ao servidor (${attemptLabel})...`
+      // OCR executado exclusivamente no backend (GEMINI_API_KEY nunca fica exposta no cliente/Firestore)
+      const apiUrl = getApiUrl('/api/lotofacil/ocr-receipt');
+      updateItem(itemId, {
+        status: 'ocr',
+        progress: 60,
+        message: `Analisando no servidor (${attemptLabel})...`
+      });
+      fetchRes = await safeFetchJson<any>(
+        apiUrl,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ images: [compressed] })
+        },
+        OCR_SERVER_TIMEOUT_MS
+      );
+
+      if (
+        fetchRes.success &&
+        fetchRes.data?.success &&
+        Array.isArray(fetchRes.data?.games) &&
+        fetchRes.data.games.length > 0
+      ) {
+        ocrSucceeded = true;
+      } else {
+        const rawServerMsg = fetchRes?.data?.message || fetchRes?.message || 'Servidor não retornou dezenas válidas.';
+        const serverCode = fetchRes?.data?.code || (fetchRes?.isTimeout ? 'TIMEOUT' : undefined);
+        serverError = makeErrorInfo(rawServerMsg, {
+          status: fetchRes?.status || fetchRes?.data?.status,
+          code: serverCode,
+          isTimeout: fetchRes?.isTimeout,
+          isNetworkError: fetchRes?.isNetworkError
         });
-        fetchRes = await safeFetchJson<any>(
-          apiUrl,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ images: [compressed] })
-          },
-          OCR_SERVER_TIMEOUT_MS
-        );
-
-        if (
-          fetchRes.success &&
-          fetchRes.data?.success &&
-          Array.isArray(fetchRes.data?.games) &&
-          fetchRes.data.games.length > 0
-        ) {
-          ocrSucceeded = true;
-        } else {
-          const rawServerMsg = fetchRes?.data?.message || fetchRes?.message || 'Servidor não retornou dezenas válidas.';
-          const serverCode = fetchRes?.data?.code || (fetchRes?.isTimeout ? 'TIMEOUT' : undefined);
-          serverError = makeErrorInfo(rawServerMsg, {
-            status: fetchRes?.status || fetchRes?.data?.status,
-            code: serverCode,
-            isTimeout: fetchRes?.isTimeout,
-            isNetworkError: fetchRes?.isNetworkError
-          });
-        }
       }
 
       if (!ocrSucceeded) {
-        const combinedMessage = clientError && serverError
-          ? `Direto: ${clientError.message} | Servidor: ${serverError.message}`
-          : (serverError?.message || clientError?.message || 'Nenhuma dezena válida encontrada no comprovante.');
-
-        const chosenStatus = serverError?.status ?? clientError?.status;
-        const chosenCode = serverError?.code ?? clientError?.code;
-        const isTimeout = Boolean(serverError?.isTimeout || clientError?.isTimeout);
-        const isNetworkError = Boolean(serverError?.isNetworkError || clientError?.isNetworkError);
-        const retryable = Boolean(
-          (serverError ? serverError.retryable : false) ||
-          (clientError ? clientError.retryable : false)
+        const errorInfo: UploadErrorInfo = serverError || makeErrorInfo(
+          'Nenhuma dezena válida encontrada no comprovante.',
+          { code: 'NO_NUMBERS' }
         );
-
-        const errorInfo: UploadErrorInfo = {
-          message: formatUploadErrorMessage(combinedMessage),
-          status: chosenStatus,
-          code: chosenCode,
-          isTimeout,
-          isNetworkError,
-          retryable
-        };
 
         void logSystemError('API', new Error(errorInfo.message), `OCR do Bilhete (${item.name}, ${attemptLabel})`);
         return { outcome: 'error', error: errorInfo };
@@ -1181,7 +979,6 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
   }, [
     addToast,
     findDuplicateReceiptWithin48h,
-    getGeminiApiKey,
     loadBatchSignaturesAndHashes,
     registerProcessedReceipt,
     scheduleAutoRemove,

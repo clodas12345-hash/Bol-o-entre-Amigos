@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import sharp from 'sharp';
@@ -138,19 +139,74 @@ function parseCaixaDate(rawDate: any): string {
 }
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT || 3000);
+const PRIMARY_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const FALLBACK_GEMINI_MODELS = ['gemini-helium'];
+
+// CORS configurável para permitir requisições externas do APK (Capacitor/WebView) e web.
+// Defina ALLOWED_ORIGINS (lista separada por vírgula) no Render para restringir em produção se desejar.
+const configuredOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (configuredOrigins.length === 0 || configuredOrigins.includes('*')) {
+    res.header('Access-Control-Allow-Origin', '*');
+  } else if (origin && configuredOrigins.includes(origin)) {
+    res.header('Access-Control-Allow-Origin', origin);
+    res.header('Vary', 'Origin');
+  }
+  res.header('Access-Control-Allow-Methods', 'GET,PUT,POST,DELETE,OPTIONS');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Accept, Authorization, Content-Length, X-Requested-With');
+
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  next();
+});
 
 app.use(express.json({ limit: '200mb' }));
 app.use(express.urlencoded({ limit: '200mb', extended: true }));
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY!,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    }
-  }
+// Health check para o Render e monitoramento externo (nunca expõe segredos)
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    status: 'up',
+    environment: process.env.NODE_ENV || 'development',
+    geminiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+    primaryModel: PRIMARY_GEMINI_MODEL,
+    fallbackModels: FALLBACK_GEMINI_MODELS,
+    timestamp: new Date().toISOString()
+  });
 });
+
+let cachedAiClient: GoogleGenAI | null = null;
+let cachedAiKey: string = '';
+
+function getAiClient(): GoogleGenAI {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    const err: any = new Error('GEMINI_API_KEY não configurada nas variáveis de ambiente do servidor.');
+    err.status = 503;
+    err.code = 'MISSING_API_KEY';
+    throw err;
+  }
+  if (!cachedAiClient || cachedAiKey !== apiKey) {
+    cachedAiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'bolao-amigos-backend',
+        }
+      }
+    });
+    cachedAiKey = apiKey;
+  }
+  return cachedAiClient;
+}
 
 function withServerTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -177,16 +233,19 @@ async function generateWithFallback(params: {
   const {
     contents,
     config,
-    primaryModel = 'gemini-helium',
-    fallbackModels = ['gemini-3.5-flash-lite'],
+    primaryModel = PRIMARY_GEMINI_MODEL,
+    fallbackModels = FALLBACK_GEMINI_MODELS,
     timeoutMs = 25000
   } = params;
 
+  const ai = getAiClient();
   const modelsToTry = Array.from(new Set([primaryModel, ...fallbackModels]));
   let lastError: any = null;
   let lastStatus = 500;
   let lastModel = primaryModel;
   let sawQuotaError = false;
+  let sawUnavailableError = false;
+  let sawAuthError = false;
   const attemptSummaries: string[] = [];
 
   for (const model of modelsToTry) {
@@ -215,9 +274,8 @@ async function generateWithFallback(params: {
         return response;
       } catch (err: any) {
         lastError = err;
-        const status = Number(err?.status || err?.error?.code || 500) || 500;
-        lastStatus = status;
-        const errMsg = String(err?.message || err || 'Erro desconhecido').slice(0, 300);
+        const rawErrMsg = String(err?.message || err || 'Erro desconhecido');
+        const errMsg = rawErrMsg.slice(0, 300);
         const errJson = (() => {
           try {
             return JSON.stringify(err);
@@ -226,34 +284,60 @@ async function generateWithFallback(params: {
           }
         })();
 
+        const lowerMsg = errMsg.toLowerCase();
+        let status = Number(err?.status || err?.error?.code || 0);
+        if (!status) {
+          if (errJson.includes('UNAVAILABLE') || lowerMsg.includes('high demand')) status = 503;
+          else if (errJson.includes('RESOURCE_EXHAUSTED') || lowerMsg.includes('quota')) status = 429;
+          else status = 500;
+        }
+        lastStatus = status;
+
+        const isUnavailable =
+          status === 503 ||
+          errJson.includes('UNAVAILABLE') ||
+          lowerMsg.includes('high demand') ||
+          lowerMsg.includes('overloaded');
         const isDailyQuota =
           errJson.includes('PerDay') ||
           errMsg.includes('PerDay') ||
           errJson.includes('GenerateRequestsPerDay');
         const isQuota =
-          status === 429 ||
-          errJson.includes('RESOURCE_EXHAUSTED') ||
-          errMsg.toLowerCase().includes('quota') ||
-          errMsg.toLowerCase().includes('rate limit');
+          !isUnavailable && (
+            status === 429 ||
+            errJson.includes('RESOURCE_EXHAUSTED') ||
+            lowerMsg.includes('quota') ||
+            lowerMsg.includes('rate limit')
+          );
         const isAuthOrInvalidKey =
-          status === 400 ||
-          status === 401 ||
-          status === 403 ||
-          errJson.includes('PERMISSION_DENIED') ||
-          errJson.includes('API_KEY_INVALID');
-        const isNotFound = status === 404 || errJson.includes('NOT_FOUND');
+          !isUnavailable && (
+            status === 401 ||
+            status === 403 ||
+            errJson.includes('PERMISSION_DENIED') ||
+            errJson.includes('API_KEY_INVALID') ||
+            lowerMsg.includes('api key not valid')
+          );
+        const isBadRequest = !isUnavailable && status === 400;
+        const isNotFound = !isUnavailable && (status === 404 || errJson.includes('NOT_FOUND'));
         const isTimeout = err?.code === 'TIMEOUT' || status === 504;
 
         if (isQuota) sawQuotaError = true;
-        attemptSummaries.push(`${model}: HTTP ${status} - ${errMsg}`);
+        if (isUnavailable) sawUnavailableError = true;
+        if (isAuthOrInvalidKey) sawAuthError = true;
+
+        attemptSummaries.push(
+          isUnavailable
+            ? `${model}: HTTP 503 (indisponibilidade temporária do modelo) - ${errMsg}`
+            : `${model}: HTTP ${status} - ${errMsg}`
+        );
 
         console.warn(`[AI] Model ${model} failed (status: ${status}, attempt: ${attempt}/${maxRetries}): ${errMsg}`);
 
-        if (isDailyQuota || isNotFound || isAuthOrInvalidKey) {
+        if (isDailyQuota || isNotFound || isAuthOrInvalidKey || isBadRequest) {
           break;
         }
 
-        const isTransient = !isTimeout && (status === 429 || status === 503 || status === 500 || status === 502);
+        const isTransient = !isTimeout && (isUnavailable || status === 429 || status === 500 || status === 502);
         if (attempt < maxRetries && isTransient) {
           const delay = status === 429 ? 1500 : 800;
           await new Promise((resolve) => setTimeout(resolve, delay));
@@ -264,7 +348,22 @@ async function generateWithFallback(params: {
     }
   }
 
-  const finalStatus = sawQuotaError && lastStatus === 500 ? 429 : (lastStatus >= 400 ? lastStatus : 503);
+  let finalStatus = lastStatus >= 400 ? lastStatus : 503;
+  let finalCode = 'AI_UPSTREAM_ERROR';
+  if (sawAuthError) {
+    finalCode = 'AUTH_ERROR';
+  } else if (finalStatus === 504) {
+    finalCode = 'TIMEOUT';
+  } else if (sawQuotaError || finalStatus === 429) {
+    finalStatus = finalStatus === 500 ? 429 : finalStatus;
+    finalCode = 'QUOTA_EXCEEDED';
+  } else if (sawUnavailableError || finalStatus === 503) {
+    finalStatus = 503;
+    finalCode = 'MODEL_UNAVAILABLE';
+  } else if (finalStatus === 404) {
+    finalCode = 'MODEL_NOT_FOUND';
+  }
+
   const rawMessage = String(lastError?.message || 'Nenhum modelo Gemini respondeu.');
   const detailedMessage = attemptSummaries.length > 0
     ? `Falha na API Gemini (${attemptSummaries.join(' | ')})`
@@ -273,17 +372,9 @@ async function generateWithFallback(params: {
   const propagatedError: any = new Error(detailedMessage);
   propagatedError.status = finalStatus;
   propagatedError.model = lastModel;
-  propagatedError.isQuotaExceeded = sawQuotaError || finalStatus === 429;
-  propagatedError.code =
-    finalStatus === 504
-      ? 'TIMEOUT'
-      : (sawQuotaError || finalStatus === 429)
-      ? 'QUOTA_EXCEEDED'
-      : finalStatus === 401 || finalStatus === 403
-      ? 'AUTH_ERROR'
-      : finalStatus === 404
-      ? 'MODEL_NOT_FOUND'
-      : 'AI_UPSTREAM_ERROR';
+  propagatedError.isQuotaExceeded = finalCode === 'QUOTA_EXCEEDED';
+  propagatedError.isTemporaryUnavailable = finalCode === 'MODEL_UNAVAILABLE';
+  propagatedError.code = finalCode;
 
   console.error(`[AI] Propagating real error (${finalStatus}/${propagatedError.code}): ${detailedMessage}`);
   throw propagatedError;
@@ -713,18 +804,7 @@ const transporter = nodemailer.createTransport({
   },
 });
 
-app.use((req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Methods', 'GET,PUT,POST,DELETE,OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Content-Type, Accept, Authorization, Content-Length, X-Requested-With');
-  
-  if (req.method === 'OPTIONS') {
-    return res.sendStatus(200);
-  }
-  next();
-});
-
-app.use(express.json({ limit: '100mb' }));
+// CORS e express.json já configurados no topo do servidor.
 
 // Rota dedicada para pré-processamento de imagem com 'sharp' (1280px + grayscale + 20% contraste)
 app.post('/api/lotofacil/preprocess-image', async (req, res) => {
@@ -848,8 +928,8 @@ REGRAS CRÍTICAS:
 5. Retorne estritamente o JSON válido sem texto adicional.`;
 
     const response = await generateWithFallback({
-      primaryModel: 'gemini-helium',
-      fallbackModels: ['gemini-3.5-flash-lite'],
+      primaryModel: PRIMARY_GEMINI_MODEL,
+      fallbackModels: FALLBACK_GEMINI_MODELS,
       contents: {
         parts: [
           ...imageParts,
@@ -1127,8 +1207,8 @@ REGRAS IMPORTANTES:
     const analyzeSingleUnit = async (unit: PreparedUnit): Promise<any[]> => {
       try {
         const aiRes = await generateWithFallback({
-          primaryModel: 'gemini-helium',
-          fallbackModels: ['gemini-3.5-flash-lite'],
+          primaryModel: PRIMARY_GEMINI_MODEL,
+          fallbackModels: FALLBACK_GEMINI_MODELS,
           contents: {
             parts: [
               {
@@ -1589,12 +1669,23 @@ app.post('/api/public/upload-receipt', async (req, res) => {
   }
 });
 
-// Error handling middleware to prevent server process crashes on unhandled express/body-parser errors
-app.use((err: any, req: any, res: any, next: any) => {
-  console.error('Unhandled Server Error:', err);
-  res.status(err.status || 500).json({
+// Retorno JSON para rotas /api/* inexistentes (evita responder HTML em erros de API)
+app.use('/api', (req, res) => {
+  res.status(404).json({
     success: false,
-    message: err.message || 'Erro interno do servidor. Por favor, tente novamente.'
+    code: 'NOT_FOUND',
+    message: `Rota de API não encontrada: ${req.method} ${req.originalUrl}`
+  });
+});
+
+// Error handling middleware to prevent server process crashes on unhandled express/body-parser errors
+app.use((err: any, _req: any, res: any, _next: any) => {
+  console.error('Unhandled Server Error:', err);
+  const status = Number(err?.status || err?.statusCode || 500) || 500;
+  res.status(status).json({
+    success: false,
+    code: err?.code || 'INTERNAL_SERVER_ERROR',
+    message: err?.message || 'Erro interno do servidor. Por favor, tente novamente.'
   });
 });
 
@@ -1610,30 +1701,19 @@ async function startServer() {
   } else {
     app.use(express.static('dist'));
     app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        return res.status(404).json({ success: false, code: 'NOT_FOUND', message: 'Endpoint não encontrado.' });
+      }
       res.sendFile(path.resolve('dist', 'index.html'));
     });
   }
   
-  app.listen(PORT, () => {
-    console.log(`Server running on port ${PORT}`);
-    
-    // Sincroniza a chave do Gemini com o Firestore de forma segura para uso pelo APK
-    const saveApiKeyToFirestore = async () => {
-      try {
-        if (process.env.GEMINI_API_KEY) {
-          await setDoc(doc(db, 'system_config', 'gemini'), {
-            apiKey: process.env.GEMINI_API_KEY,
-            updatedAt: serverTimestamp()
-          }, { merge: true });
-          console.log('[Firebase] Chave do Gemini salva/sincronizada no Firestore com sucesso.');
-        } else {
-          console.warn('[Firebase] Aviso: GEMINI_API_KEY nao encontrada nas variaveis de ambiente.');
-        }
-      } catch (err) {
-        console.warn('[Firebase] Erro ao sincronizar chave do Gemini para o Firestore:', err);
-      }
-    };
-    saveApiKeyToFirestore();
+  app.listen(PORT, '0.0.0.0', () => {
+    const hasGeminiKey = Boolean((process.env.GEMINI_API_KEY || '').trim());
+    console.log(`[Server] Running on 0.0.0.0:${PORT} (NODE_ENV=${process.env.NODE_ENV || 'development'}, geminiConfigured=${hasGeminiKey})`);
+    if (!hasGeminiKey) {
+      console.warn('[Server] Aviso: GEMINI_API_KEY não configurada nas variáveis de ambiente do servidor.');
+    }
   });
 }
 

@@ -3,21 +3,26 @@ import { db } from './firebase';
 import { collection, doc, setDoc, getDocs, query, orderBy, limit, where } from 'firebase/firestore';
 import { logSystemError } from './systemErrorLogger';
 
-// URL base do backend no Cloud Run para quando o app roda nativamente no APK
-export const BACKEND_BASE_URL = 
-  import.meta.env.VITE_API_URL || 
-  'https://ais-dev-huai57g7b5d2yat2qnjukg-473118395752.us-west2.run.app';
+// URL base do backend permanente (ex.: Render), configurada via variável de ambiente VITE_API_URL no build.
+// Nunca utiliza URLs temporárias do Google AI Studio em produção.
+export const BACKEND_BASE_URL = String(import.meta.env.VITE_API_URL || '')
+  .trim()
+  .replace(/\/+$/, '');
+
+export function isExternalBackendConfigured(): boolean {
+  return BACKEND_BASE_URL.length > 0;
+}
 
 /**
  * Retorna a URL completa para chamadas de API, garantindo compatibilidade entre:
- * - APK Android / Capacitor (onde a origem é localhost e precisa apontar para o Cloud Run)
- * - Navegador Web em produção (onde /api pode ser relativo ou apontar para a mesma origem)
+ * - APK Android / Capacitor (usa VITE_API_URL apontando para o backend permanente)
+ * - Navegador Web / Preview (usa rotas relativas /api na mesma origem)
  */
 export function getApiUrl(endpoint: string): string {
   const cleanEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
   
   if (typeof window === 'undefined') {
-    return `${BACKEND_BASE_URL}${cleanEndpoint}`;
+    return BACKEND_BASE_URL ? `${BACKEND_BASE_URL}${cleanEndpoint}` : cleanEndpoint;
   }
 
   const isNative = Capacitor.isNativePlatform();
@@ -28,7 +33,7 @@ export function getApiUrl(endpoint: string): string {
     window.location.protocol === 'ionic:' ||
     window.location.protocol === 'file:';
 
-  if (isNative || isLocalOrigin) {
+  if ((isNative || isLocalOrigin) && BACKEND_BASE_URL) {
     return `${BACKEND_BASE_URL}${cleanEndpoint}`;
   }
 
