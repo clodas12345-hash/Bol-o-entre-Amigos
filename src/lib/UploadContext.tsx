@@ -354,11 +354,9 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
   const processedItemIdsRef = useRef<Set<string>>(new Set());
 
   const setQueueSynced = useCallback((updater: (prev: QueueItem[]) => QueueItem[]) => {
-    setQueue(prev => {
-      const next = updater(prev);
-      queueRef.current = next;
-      return next;
-    });
+    const next = updater(queueRef.current);
+    queueRef.current = next;
+    setQueue(next);
   }, []);
 
   const updateItem = useCallback((id: string, updates: Partial<QueueItem>) => {
