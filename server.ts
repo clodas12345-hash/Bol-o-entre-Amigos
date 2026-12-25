@@ -943,40 +943,73 @@ REGRAS CRÍTICAS:
 
     const text = response.text || '';
     
-    // Robust JSON extraction using regex to find the first '{' and last '}'
-    const jsonMatch = text.match(/\{[\s\S]*\}/);
-    let cleanJson = jsonMatch ? jsonMatch[0] : text;
-    
-    // Remove markdown code blocks if still present
-    cleanJson = cleanJson.replace(/```json|```/gi, '').trim();
-    // Strip comments
-    cleanJson = cleanJson.replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
+    const extractFirstJsonObject = (raw: string): string | null => {
+      const start = raw.indexOf('{');
+      if (start === -1) return null;
+      let depth = 0;
+      let inString = false;
+      let escape = false;
+      for (let i = start; i < raw.length; i++) {
+        const ch = raw[i];
+        if (escape) {
+          escape = false;
+          continue;
+        }
+        if (ch === '\\' && inString) {
+          escape = true;
+          continue;
+        }
+        if (ch === '"') {
+          inString = !inString;
+          continue;
+        }
+        if (!inString) {
+          if (ch === '{') depth++;
+          else if (ch === '}') {
+            depth--;
+            if (depth === 0) return raw.slice(start, i + 1);
+          }
+        }
+      }
+      return null;
+    };
+
+    const stripped = text.replace(/```json|```/gi, '').trim();
+    const balanced = extractFirstJsonObject(stripped);
+    let cleanJson = (balanced || (stripped.match(/\{[\s\S]*\}/)?.[0] ?? stripped))
+      .replace(/\/\/.*$/gm, '')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .trim();
 
     try {
       const parsed = JSON.parse(cleanJson);
       res.json(parsed);
     } catch (parseErr) {
       console.warn('Failed to parse cleanJson, trying fallback:', parseErr);
-      
+
       // Fallback: search for numbers arrays inside the raw string if parsing fails
-      const numberGroupMatches = text.match(/\[\s*(?:\d+\s*,\s*)*\d+\s*\]/g);
+      const numberGroupMatches = stripped.match(/\[\s*(?:\d+\s*,\s*)*\d+\s*\]/g);
       if (numberGroupMatches && numberGroupMatches.length > 0) {
         const games: number[][] = [];
         for (const match of numberGroupMatches) {
           try {
             const arr = JSON.parse(match);
-            if (Array.isArray(arr) && arr.length >= 15) {
+            if (Array.isArray(arr) && arr.length >= 6) {
               games.push(arr);
             }
           } catch (e) {}
         }
         if (games.length > 0) {
+          const contestMatch = stripped.match(/"contest"\s*:\s*"?(\d{3,5})"?/);
+          const dateMatch = stripped.match(/"date"\s*:\s*"(\d{4}-\d{2}-\d{2})"/);
+          const teimMatch = stripped.match(/"isTeimosinha"\s*:\s*(true|false)/i);
+          const teimCountMatch = stripped.match(/"teimosinhaCount"\s*:\s*(\d+)/i);
           return res.json({
             success: true,
-            date: new Date().toISOString().split('T')[0],
-            contest: "",
-            isTeimosinha: false,
-            teimosinhaCount: 1,
+            date: dateMatch ? dateMatch[1] : null,
+            contest: contestMatch ? contestMatch[1] : "",
+            isTeimosinha: teimMatch ? teimMatch[1].toLowerCase() === 'true' : false,
+            teimosinhaCount: teimCountMatch ? Number(teimCountMatch[1]) : 1,
             games
           });
         }

@@ -432,12 +432,22 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     : [];
 
   const handleDeleteGame = async (gameId: string) => {
+    const target = uniqueGames.find((g: any) => g.id === gameId);
+    const idsToDelete: string[] = Array.isArray(target?._duplicateIds) && target._duplicateIds.length > 0
+      ? target._duplicateIds.map(String)
+      : [String(gameId)];
+    const idSet = new Set(idsToDelete);
+
     // Atualização otimista imediata da interface (0ms de latência percebida)
-    setDeletedIds(prev => new Set(prev).add(gameId));
+    setDeletedIds(prev => {
+      const next = new Set(prev);
+      idSet.forEach(id => next.add(id));
+      return next;
+    });
     setDeletingId(null);
 
     if (isAIStudioPreview) {
-      deletePreviewSandboxGames([gameId]);
+      deletePreviewSandboxGames(idsToDelete);
       addToast('Aposta removida do Preview.', 'info');
       return;
     }
@@ -447,7 +457,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
       if (cached) {
         const parsed = JSON.parse(cached);
         if (Array.isArray(parsed)) {
-          localStorage.setItem('bolao_cache_games', JSON.stringify(parsed.filter((g: any) => g.id !== gameId)));
+          localStorage.setItem('bolao_cache_games', JSON.stringify(parsed.filter((g: any) => !idSet.has(String(g.id)))));
         }
       }
     } catch {}
@@ -456,7 +466,13 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
       const timeoutPromise = new Promise((_, reject) =>
         setTimeout(() => reject(new Error('Timeout')), 3500)
       );
-      await Promise.race([deleteDoc(doc(db, 'games', gameId)), timeoutPromise]);
+      if (idsToDelete.length === 1) {
+        await Promise.race([deleteDoc(doc(db, 'games', idsToDelete[0])), timeoutPromise]);
+      } else {
+        const batch = writeBatch(db);
+        idsToDelete.forEach(id => batch.delete(doc(db, 'games', id)));
+        await Promise.race([batch.commit(), timeoutPromise]);
+      }
       addToast('Aposta removida com sucesso.', 'info');
     } catch (err: any) {
       if (err?.message === 'Timeout') {
@@ -477,7 +493,14 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     }
 
     const currentGroup = groupToDelete;
-    const idsToRemove = new Set<string>(currentGroup.games.map((g: any) => String(g.id)));
+    const idsToRemove = new Set<string>();
+    currentGroup.games.forEach((g: any) => {
+      if (Array.isArray(g._duplicateIds) && g._duplicateIds.length > 0) {
+        g._duplicateIds.forEach((id: any) => idsToRemove.add(String(id)));
+      } else if (g.id) {
+        idsToRemove.add(String(g.id));
+      }
+    });
     const count = currentGroup.games.length;
     const title = currentGroup.contestTitle;
 
@@ -514,13 +537,13 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
 
     // 4. Executa no banco com timeout seguro de 3.5s para evitar travamento em modo offline/desconectado
     try {
-      const gamesList = currentGroup.games.filter((g: any) => g.id);
+      const allIdsList = Array.from(idsToRemove).filter(Boolean);
       const BATCH_SIZE = 450;
-      for (let i = 0; i < gamesList.length; i += BATCH_SIZE) {
-        const chunk = gamesList.slice(i, i + BATCH_SIZE);
+      for (let i = 0; i < allIdsList.length; i += BATCH_SIZE) {
+        const chunk = allIdsList.slice(i, i + BATCH_SIZE);
         const batch = writeBatch(db);
-        chunk.forEach((g: any) => {
-          batch.delete(doc(db, 'games', g.id));
+        chunk.forEach((id: string) => {
+          batch.delete(doc(db, 'games', id));
         });
         const timeoutPromise = new Promise((_, reject) =>
           setTimeout(() => reject(new Error('Timeout')), 3500)
@@ -654,21 +677,30 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     return getGameDateInfo(game).isActive;
   };
 
-  // Deduplicação visual apenas para exibição (não deleta do banco)
+  // Deduplicação visual por concurso/data + dezenas (evita somar apostas repetidas entre pools diferentes)
+  // Mantém _duplicateIds para que a exclusão também remova cópias duplicadas no banco.
   const uniqueGames = useMemo(() => {
-    const seen = new Set<string>();
-    return games.filter(g => {
+    const map = new Map<string, any>();
+    const result: any[] = [];
+    games.forEach(g => {
       const cNum = extractContestNumber(g.contestNumber || g.contest);
       const dateInfo = getGameDateInfo(g);
       const numbersKey = Array.isArray(g.numbers)
         ? g.numbers.map((n: any) => Number(n)).sort((a: number, b: number) => a - b).join('-')
         : '';
-      // A assinatura agora inclui o ID do documento para garantir que não escondemos jogos diferentes com mesmos números
-      const sig = `${g.poolId || ''}::${cNum || dateInfo.dateStr}::${numbersKey}::${g.id}`;
-      if (seen.has(sig)) return false;
-      seen.add(sig);
-      return true;
+      const sig = numbersKey ? `${cNum || dateInfo.dateStr}::${numbersKey}` : `id::${g.id}`;
+      const existing = map.get(sig);
+      if (existing) {
+        if (g.id && !existing._duplicateIds.includes(String(g.id))) {
+          existing._duplicateIds.push(String(g.id));
+        }
+        return;
+      }
+      const entry = { ...g, _duplicateIds: g.id ? [String(g.id)] : [] };
+      map.set(sig, entry);
+      result.push(entry);
     });
+    return result;
   }, [games]);
 
   const gamesWithPrizes = useMemo(() => {

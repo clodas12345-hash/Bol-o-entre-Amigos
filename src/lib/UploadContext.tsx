@@ -311,15 +311,13 @@ const extractSignaturesAndRecentHashes = (
   return { signatures, recentHashes: Array.from(recentHashesMap.values()) };
 };
 
-export const getExistingSignatures = async (poolId?: string): Promise<Set<string>> => {
+export const getExistingSignatures = async (_poolId?: string): Promise<Set<string>> => {
   if (isAIStudioPreview) {
-    const sandboxGames = getPreviewSandboxGames().filter((g) => !poolId || g.poolId === poolId);
+    const sandboxGames = getPreviewSandboxGames();
     return extractSignaturesAndRecentHashes(sandboxGames.map((g) => ({ data: () => g }))).signatures;
   }
   try {
-    const q = poolId
-      ? query(collection(db, 'games'), where('poolId', '==', poolId))
-      : query(collection(db, 'games'), limit(10000));
+    const q = query(collection(db, 'games'), limit(10000));
     const snap = await withTimeout(getDocs(q), FIRESTORE_READ_TIMEOUT_MS, 'leitura de assinaturas');
     return extractSignaturesAndRecentHashes(snap.docs).signatures;
   } catch (err) {
@@ -438,15 +436,15 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
     writeStoredProcessedReceipts(Array.from(uniqueRecords.values()));
   }, [syncProcessedStoreFromRecords]);
 
-  const loadBatchSignaturesAndHashes = useCallback(async (poolId?: string, forceRefresh = false): Promise<Set<string>> => {
-    const cacheKey = poolId || '__all__';
+  const loadBatchSignaturesAndHashes = useCallback(async (_poolId?: string, forceRefresh = false): Promise<Set<string>> => {
+    const cacheKey = '__all__';
     if (!forceRefresh && signaturesCacheRef.current.has(cacheKey)) {
       syncProcessedStoreFromRecords([]);
       return signaturesCacheRef.current.get(cacheKey)!;
     }
 
     if (isAIStudioPreview) {
-      const sandboxGames = getPreviewSandboxGames().filter((g) => !poolId || g.poolId === poolId);
+      const sandboxGames = getPreviewSandboxGames();
       const { signatures, recentHashes } = extractSignaturesAndRecentHashes(
         sandboxGames.map((g) => ({ data: () => g }))
       );
@@ -456,9 +454,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
     }
 
     try {
-      const q = poolId
-        ? query(collection(db, 'games'), where('poolId', '==', poolId))
-        : query(collection(db, 'games'), limit(10000));
+      const q = query(collection(db, 'games'), limit(10000));
       const snap = await withTimeout(getDocs(q), FIRESTORE_READ_TIMEOUT_MS, 'consulta de jogos existentes');
       const { signatures, recentHashes } = extractSignaturesAndRecentHashes(snap.docs);
       syncProcessedStoreFromRecords(recentHashes);
@@ -894,8 +890,8 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         await withTimeout(batch.commit(), FIRESTORE_WRITE_TIMEOUT_MS, 'gravação de apostas no Firestore');
       }
 
-      // Garante que as assinaturas salvas também reflitam no cache deste pool
-      const cacheKey = poolId || '__all__';
+      // Garante que as assinaturas salvas também reflitam no cache global de duplicatas
+      const cacheKey = '__all__';
       const cachedSet = signaturesCacheRef.current.get(cacheKey);
       if (cachedSet) {
         newSigsToAdd.forEach(s => cachedSet.add(s));
