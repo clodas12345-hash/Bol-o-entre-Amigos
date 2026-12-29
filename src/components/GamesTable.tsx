@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { collection, onSnapshot, query, where, orderBy, limit, deleteDoc, doc, getDocs, addDoc, writeBatch, serverTimestamp } from 'firebase/firestore';
+import { collection, onSnapshot, query, where, orderBy, limit, deleteDoc, doc, getDoc, getDocs, addDoc, setDoc, writeBatch, serverTimestamp } from 'firebase/firestore';
 import { db, isAIStudioPreview, isQuotaError } from '../lib/firebase';
 import { deletePreviewSandboxGames } from '../lib/previewSandbox';
 import { useToast } from './NotificationManager';
@@ -1012,49 +1012,79 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     .reduce((sum, m) => sum + (Number(m.quotas) > 0 ? Number(m.quotas) : 1), 0);
   const prizePerCota = totalPaidQuotasCount > 0 ? totalBolaoPrize / totalPaidQuotasCount : 0;
 
-  // Disparo automático de notificação nativa/web sempre que houver aposta premiada
+  // Disparo automático de notificação nativa/web exclusivamente para as apostas únicas do concurso apurado
   useEffect(() => {
-    if (!latestResult?.contest || winningGamesCount === 0 || totalBolaoPrize <= 0) return;
-    
-    const contestNum = Number(latestResult.contest);
-    if (!contestNum) return;
+    const contestNum = Number(latestResult?.contest);
+    if (!contestNum || !Array.isArray(latestResult?.numbers) || latestResult.numbers.length === 0) return;
 
-    const storageKey = `bolao_prize_notified_${activePool?.id || 'main'}_${contestNum}_${Math.round(totalBolaoPrize)}`;
+    const storageKey = `bolao_prize_notified_contest_${contestNum}`;
     if (localStorage.getItem(storageKey)) return;
 
-    // Identifica o maior número de acertos entre as apostas premiadas
-    let highestHits = 0;
-    filteredGames.forEach(g => {
-      if (g.prizeInfo?.isWinner && (g.prizeInfo.hits || 0) > highestHits) {
-        highestHits = g.prizeInfo.hits;
-      }
-    });
+    // Filtra SOMENTE os jogos já deduplicados que pertencem a este concurso específico
+    const contestWinningGames = uniqueGames
+      .map(g => {
+        const gContest = extractContestNumber(g.contestNumber || g.contest);
+        if (gContest !== contestNum) return null;
+        const nums: number[] = Array.isArray(g.numbers) ? g.numbers.map((n: any) => Number(n)) : [];
+        if (nums.length === 0) return null;
+        const prizeInfo = calculateGamePrize(nums, latestResult.numbers, g.customPrize, latestResult);
+        return prizeInfo.isWinner && prizeInfo.prizeAmount > 0 ? prizeInfo : null;
+      })
+      .filter(Boolean) as Array<{ hits: number; prizeAmount: number }>;
 
-    const formattedPrize = `R$ ${totalBolaoPrize.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`;
-    const hitsText = highestHits > 0 ? ` (Maior acerto: ${highestHits} pontos)` : '';
+    if (contestWinningGames.length === 0) return;
 
-    // 1. Notificação Nativa (Capacitor APK) e Web Push
-    notifyWinningPrize(contestNum, winningGamesCount, totalBolaoPrize, highestHits);
+    const contestWinCount = contestWinningGames.length;
+    const contestTotalPrize = contestWinningGames.reduce((sum, p) => sum + p.prizeAmount, 0);
+    const highestHits = contestWinningGames.reduce((max, p) => Math.max(max, p.hits || 0), 0);
 
-    // 2. Notificação Visual na Tela (Toast)
-    addToast(`🏆 PARABÉNS! ${winningGamesCount} aposta(s) premiada(s) no Concurso #${contestNum}! Prêmio Total: ${formattedPrize}!`, 'success');
-
-    // 3. Gravação no Sininho de Notificações para todos os participantes
-    try {
-      addDoc(collection(db, 'notifications'), {
-        userId: 'all',
-        title: `🏆 Bolão Premiado no Concurso #${contestNum}!`,
-        message: `🎉 Tivemos ${winningGamesCount} aposta(s) premiada(s) somando ${formattedPrize}${hitsText}. Abra o aplicativo para conferir a premiação e o rateio!`,
-        type: 'prize',
-        read: false,
-        createdAt: serverTimestamp()
-      });
-    } catch (notifErr) {
-      console.warn('Erro ao gravar notificação de prêmio no Firestore:', notifErr);
-    }
-
+    // Trava imediata antes de chamadas assíncronas para evitar disparo duplo
     localStorage.setItem(storageKey, new Date().toISOString());
-  }, [latestResult?.contest, winningGamesCount, totalBolaoPrize, filteredGames, activePool?.id]);
+
+    const formattedPrize = `R$ ${contestTotalPrize.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`;
+    const hitsText = highestHits > 0 ? ` (Maior acerto: ${highestHits} pontos)` : '';
+    const betLabel = contestWinCount === 1
+      ? `1 aposta premiada no valor de ${formattedPrize}`
+      : `${contestWinCount} apostas premiadas somando ${formattedPrize}`;
+
+    const prizeDocRef = doc(db, 'notifications', `prize_contest_${contestNum}`);
+    (async () => {
+      try {
+        const existingSnap = await getDoc(prizeDocRef);
+        if (existingSnap.exists()) return;
+      } catch {
+        // segue se offline
+      }
+
+      // 1. Gravação única no Sininho com ID determinístico por concurso
+      try {
+        await setDoc(
+          prizeDocRef,
+          {
+            userId: 'all',
+            title: `🏆 Bolão Premiado no Concurso #${contestNum}!`,
+            message: `🎉 Tivemos ${betLabel}${hitsText}. Abra o aplicativo para conferir a premiação e o rateio!`,
+            type: 'prize',
+            contestNumber: contestNum,
+            winningCount: contestWinCount,
+            totalPrize: contestTotalPrize,
+            highestHits,
+            read: false,
+            createdAt: serverTimestamp()
+          },
+          { merge: true }
+        );
+      } catch (notifErr) {
+        console.warn('Erro ao gravar notificação de prêmio no Firestore:', notifErr);
+      }
+
+      // 2. Notificação Nativa (Capacitor APK) e Web Push
+      notifyWinningPrize(contestNum, contestWinCount, contestTotalPrize, highestHits);
+
+      // 3. Notificação Visual na Tela (Toast)
+      addToast(`🏆 PARABÉNS! ${betLabel} no Concurso #${contestNum}!`, 'success');
+    })();
+  }, [latestResult?.contest, uniqueGames]);
 
   // Informações sobre a última aposta cadastrada (para alertar 1 dia antes de correr a última aposta)
   const lastBetInfo = useMemo(() => {

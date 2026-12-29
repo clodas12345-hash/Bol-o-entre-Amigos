@@ -428,8 +428,10 @@ export function personalizeNotificationText(text?: string | null, customUserName
   const name = formatShortPersonName((customUserName && customUserName.trim()) || getActiveUserDisplayName());
   const display = name || 'Amigo(a)';
 
-  // Remove qualquer marcação remanescente do tipo (Admin), (Preview), (Participante) do texto
-  const cleanText = String(text).replace(/\s*\([^)]*\)/gi, '').trim();
+  // Remove apenas marcações de papel/ambiente como (Admin), (Preview), (Participante) sem apagar dados úteis como (#3863)
+  const cleanText = String(text)
+    .replace(/\s*\((?:admin|preview|participante|conselheiro|membro)\)/gi, '')
+    .trim();
 
   return cleanText
     .replace(/\{name\}/gi, display)

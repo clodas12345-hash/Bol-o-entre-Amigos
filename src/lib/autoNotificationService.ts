@@ -92,11 +92,25 @@ export async function triggerResultNotification(contestNum: number, winningCount
       notifiedList = notifiedSnap.data().list || [];
     }
     
-    // Allow re-notifying specifically if a prize was discovered after a generic result notification
-    const prizeNotifiedKey = `bolao_prize_notified_global_${contestNum}_${Math.round(totalPrize)}`;
-    const alreadyNotifiedPrize = totalPrize > 0 && localStorage.getItem(prizeNotifiedKey);
+    // Trava única por concurso (independente do valor) para impedir notificações repetidas
+    const prizeDocRef = doc(db, 'notifications', `prize_contest_${contestNum}`);
+    const prizeNotifiedKey = `bolao_prize_notified_contest_${contestNum}`;
+    const alreadyNotifiedPrizeLocal = Boolean(localStorage.getItem(prizeNotifiedKey));
 
-    if (notifiedList.includes(contestNum) && (totalPrize <= 0 || alreadyNotifiedPrize)) {
+    if (winningCount > 0 && totalPrize > 0) {
+      if (alreadyNotifiedPrizeLocal) {
+        return;
+      }
+      try {
+        const existingPrizeDoc = await getDoc(prizeDocRef);
+        if (existingPrizeDoc.exists()) {
+          localStorage.setItem(prizeNotifiedKey, new Date().toISOString());
+          return;
+        }
+      } catch {
+        // se offline, prossegue apenas com a trava local
+      }
+    } else if (notifiedList.includes(contestNum)) {
       return; // Already notified
     }
 
@@ -112,23 +126,29 @@ export async function triggerResultNotification(contestNum: number, winningCount
         winningCount > 1
           ? `🎉 Parabéns, {name}! Tivemos ${winningCount} apostas premiadas no Concurso #${contestNum} somando ${formattedPrize}${hitsText}!`
           : `🎉 Parabéns, {name}! Tivemos 1 aposta premiada no Concurso #${contestNum} no valor de ${formattedPrize}${hitsText}!`;
-      
-      // Native / Local Notification specifically for winning bets with prize details
-      await notifyWinningPrize(contestNum, winningCount, totalPrize, highestHits);
+
+      // Marca antes de disparar para evitar corrida com outros componentes
       localStorage.setItem(prizeNotifiedKey, new Date().toISOString());
 
       await setDoc(
-        doc(db, 'notifications', `prize_contest_${contestNum}`),
+        prizeDocRef,
         {
           userId: 'all',
           title,
           message: formattedMsg,
           type: 'prize',
+          contestNumber: contestNum,
+          winningCount,
+          totalPrize,
+          highestHits,
           read: false,
           createdAt: serverTimestamp()
         },
         { merge: true }
       );
+
+      // Native / Local Notification specifically for winning bets with prize details
+      await notifyWinningPrize(contestNum, winningCount, totalPrize, highestHits);
     } else if (!notifiedList.includes(contestNum)) {
       await sendAppNotification(title, {
         body: formattedMsg,
@@ -199,14 +219,24 @@ export async function checkAndNotifyWinningGamesForResult(
       }
     }
 
-    // Filtra os jogos que pertencem ao concurso apurado ou à data do sorteio do dia
+    // Filtra os jogos que pertencem exclusivamente a este concurso e deduplica por dezenas
+    const seenKeys = new Set<string>();
     const matchingGames = candidateGames.filter((g) => {
       const gContestNum = Number(g.contestNumber);
-      if (gContestNum === contestNum) return true;
       const contestStr = String(g.contest || '');
-      const match = contestStr.match(/#?(\d{4})/);
-      if (match && Number(match[1]) === contestNum) return true;
-      return false;
+      const match = contestStr.match(/#?(\d{4,5})/);
+      const belongs = gContestNum === contestNum || (match && Number(match[1]) === contestNum);
+      if (!belongs) return false;
+
+      const nums = Array.isArray(g.numbers)
+        ? g.numbers.map((n: any) => Number(n)).filter((n: number) => !isNaN(n)).sort((a: number, b: number) => a - b)
+        : [];
+      if (nums.length === 0) return false;
+
+      const sig = `${contestNum}::${nums.join('-')}`;
+      if (seenKeys.has(sig)) return false;
+      seenKeys.add(sig);
+      return true;
     });
 
     if (matchingGames.length === 0) return;
@@ -230,10 +260,9 @@ export async function checkAndNotifyWinningGamesForResult(
     }
 
     if (winningCount > 0 && totalPrize > 0) {
-      // Verifica se já notificou este prêmio neste dispositivo
-      const localKey = `bolao_prize_notified_main_${contestNum}_${Math.round(totalPrize)}`;
+      // Trava única por concurso compartilhada com GamesTable
+      const localKey = `bolao_prize_notified_contest_${contestNum}`;
       if (!localStorage.getItem(localKey)) {
-        localStorage.setItem(localKey, new Date().toISOString());
         await triggerResultNotification(contestNum, winningCount, totalPrize, highestHits);
       }
     }
