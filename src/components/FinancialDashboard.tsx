@@ -199,18 +199,31 @@ export default function FinancialDashboard() {
   const isMegaSena = activePool?.lotteryType === 'megasena';
   const savedResultsList = isMegaSena ? megasenaResults : lotofacilResults;
 
-  // Filtra jogos por tipo de loteria mantendo o acervo histórico completo do bolão
+  // Filtra jogos por tipo de loteria e bolão mantendo o acervo histórico completo
   const games = useMemo(() => {
+    const isDefaultOrPrincipal = Boolean(
+      !activePool?.id ||
+      activePool.id === 'default_lotofacil_pool' ||
+      activePool.id === 'default_megasena_pool' ||
+      activePool.name?.toLowerCase().includes('principal')
+    );
     return allGames.filter((g: any) => {
-      const gIsMega = g.lotteryType === 'megasena' || g.type === 'megasena';
-      if (isMegaSena) return gIsMega;
+      const gIsMega = g.lotteryType === 'megasena' || g.type === 'megasena' || g.poolId === 'default_megasena_pool';
+      if (isMegaSena) {
+        if (!gIsMega) return false;
+        if (activePool?.id && !isDefaultOrPrincipal) {
+          return g.poolId === activePool.id;
+        }
+        if (activePool?.id === 'default_megasena_pool') {
+          return !g.poolId || g.poolId === 'default_megasena_pool';
+        }
+        return true;
+      }
       if (gIsMega) return false;
-      // Para bolão de Lotofácil com poolId customizado secundário (caso haja múltiplos):
+      // Para bolão de Lotofácil com poolId customizado secundário:
       if (
-        activePool &&
-        activePool.id &&
-        activePool.id !== 'default_lotofacil_pool' &&
-        !activePool.name?.toLowerCase().includes('principal') &&
+        activePool?.id &&
+        !isDefaultOrPrincipal &&
         !activePool.name?.toLowerCase().includes('lotofácil')
       ) {
         return g.poolId === activePool.id;

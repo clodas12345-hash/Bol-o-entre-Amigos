@@ -14,13 +14,17 @@ interface EditGameModalProps {
 
 export default function EditGameModal({ game, onClose, onGameUpdated }: EditGameModalProps) {
   const { addToast } = useToast();
-  const isMegaSena = game.lotteryType === 'megasena' || game.type === 'megasena';
-
-  const initialContest = extractContestNumber(game.contestNumber || game.contest) || '';
-  const initialMonth = game.month || '';
   const initialNumbers: number[] = Array.isArray(game.numbers)
     ? game.numbers.map((n: any) => Number(n)).filter((n: number) => !isNaN(n))
     : [];
+  const isMegaSena =
+    game.lotteryType === 'megasena' ||
+    game.type === 'megasena' ||
+    game.poolId === 'default_megasena_pool' ||
+    (initialNumbers.length > 0 && (initialNumbers.length < 15 || initialNumbers.some(n => n > 25)));
+
+  const initialContest = extractContestNumber(game.contestNumber || game.contest) || '';
+  const initialMonth = game.month || '';
   const initialCustomPrize = game.customPrize !== undefined && game.customPrize !== null ? String(game.customPrize) : '';
 
   const [contestNumber, setContestNumber] = useState<string>(String(initialContest));
@@ -46,7 +50,7 @@ export default function EditGameModal({ game, onClose, onGameUpdated }: EditGame
   };
 
   const calculatedCost = isMegaSena
-    ? (MEGASENA_PRICES[selectedNumbers.length] || 5.00)
+    ? (MEGASENA_PRICES[selectedNumbers.length] || 6.00)
     : (LOTOFACIL_PRICES[selectedNumbers.length] || 3.50);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -72,6 +76,7 @@ export default function EditGameModal({ game, onClose, onGameUpdated }: EditGame
       const numericCustomPrize = customPrize.trim() !== '' ? parseFloat(customPrize.replace(',', '.')) : null;
 
       const updateData: any = {
+        lotteryType: isMegaSena ? 'megasena' : 'lotofacil',
         contest: contestNumParsed,
         contestNumber: contestNumParsed,
         numbers: selectedNumbers.sort((a, b) => a - b),

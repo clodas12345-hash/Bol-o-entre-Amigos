@@ -63,9 +63,37 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
   const [deletedIds, setDeletedIds] = useState<Set<string>>(new Set());
   const isMegaSena = activePool?.lotteryType === 'megasena';
   
+  const currentLotteryType: 'lotofacil' | 'megasena' = isMegaSena ? 'megasena' : 'lotofacil';
+  const isDefaultOrPrincipalPool = Boolean(
+    !activePool?.id ||
+    activePool.id === 'default_lotofacil_pool' ||
+    activePool.id === 'default_megasena_pool' ||
+    activePool.name?.toLowerCase().includes('principal')
+  );
+
   const games = useMemo(() => {
-    return cloudGames.filter(g => !deletedIds.has(g.id));
-  }, [cloudGames, deletedIds]);
+    return cloudGames.filter(g => {
+      if (deletedIds.has(g.id)) return false;
+      const gIsMega = g.lotteryType === 'megasena' || g.type === 'megasena' || g.poolId === 'default_megasena_pool';
+      if (isMegaSena) {
+        if (!gIsMega) return false;
+        if (activePool?.id && !isDefaultOrPrincipalPool) {
+          return g.poolId === activePool.id;
+        }
+        if (activePool?.id === 'default_megasena_pool') {
+          return !g.poolId || g.poolId === 'default_megasena_pool';
+        }
+        return true;
+      } else {
+        if (gIsMega) return false;
+        // Preserva jogos legados da Lotofácil sem poolId/lotteryType no bolão principal
+        if (activePool?.id && !isDefaultOrPrincipalPool && !activePool.name?.toLowerCase().includes('lotofácil')) {
+          return g.poolId === activePool.id;
+        }
+        return true;
+      }
+    });
+  }, [cloudGames, deletedIds, isMegaSena, activePool?.id, activePool?.name, isDefaultOrPrincipalPool]);
 
   const members = cloudMembers;
   const savedResultsList = isMegaSena ? megasenaResults : lotofacilResults;
@@ -688,7 +716,8 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
       const numbersKey = Array.isArray(g.numbers)
         ? g.numbers.map((n: any) => Number(n)).sort((a: number, b: number) => a - b).join('-')
         : '';
-      const sig = numbersKey ? `${cNum || dateInfo.dateStr}::${numbersKey}` : `id::${g.id}`;
+      const gType = (g.lotteryType === 'megasena' || g.type === 'megasena' || g.poolId === 'default_megasena_pool') ? 'megasena' : 'lotofacil';
+      const sig = numbersKey ? `${gType}::${cNum || dateInfo.dateStr}::${numbersKey}` : `id::${g.id}`;
       const existing = map.get(sig);
       if (existing) {
         if (g.id && !existing._duplicateIds.includes(String(g.id))) {
@@ -743,11 +772,11 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
         : resDrawn.length === 0
         ? (savedPrize > 0
             ? {
-                hits: savedHits || 11,
+                hits: savedHits || (isMegaSena ? 4 : 11),
                 prizeAmount: savedPrize,
                 isWinner: true,
-                hitsText: `${savedHits || 11} Acertos`,
-                statusText: `🎉 ${savedHits || 11} Acertos (R$ ${savedPrize.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`,
+                hitsText: `${savedHits || (isMegaSena ? 4 : 11)} Acertos`,
+                statusText: `🎉 ${savedHits || (isMegaSena ? 4 : 11)} Acertos (R$ ${savedPrize.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`,
                 badgeColor: 'bg-emerald-600 text-white font-black shadow-xs'
               }
             : dateInfo.isToday
@@ -986,13 +1015,19 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
   // Estatísticas de faixas de acertos do bolão no concurso atual
   const bolaoTierStats = useMemo(() => {
     if (gamesTab === 'future' || !drawnNumbers || drawnNumbers.length === 0) return null;
-    const tiers: Record<number, { count: number; prizeUnit: number; total: number }> = {
-      15: { count: 0, prizeUnit: latestResult?.prize15Amount || 1500000, total: 0 },
-      14: { count: 0, prizeUnit: latestResult?.prize14Amount || 1500, total: 0 },
-      13: { count: 0, prizeUnit: latestResult?.prize13Amount || 35.00, total: 0 },
-      12: { count: 0, prizeUnit: latestResult?.prize12Amount || 14.00, total: 0 },
-      11: { count: 0, prizeUnit: latestResult?.prize11Amount || 7.00, total: 0 },
-    };
+    const tiers: Record<number, { count: number; prizeUnit: number; total: number }> = isMegaSena
+      ? {
+          6: { count: 0, prizeUnit: Number(latestResult?.prize6Amount) || 0, total: 0 },
+          5: { count: 0, prizeUnit: Number(latestResult?.prize5Amount) || 0, total: 0 },
+          4: { count: 0, prizeUnit: Number(latestResult?.prize4Amount) || 0, total: 0 },
+        }
+      : {
+          15: { count: 0, prizeUnit: Number(latestResult?.prize15Amount) || 0, total: 0 },
+          14: { count: 0, prizeUnit: Number(latestResult?.prize14Amount) || 0, total: 0 },
+          13: { count: 0, prizeUnit: Number(latestResult?.prize13Amount) || 35.00, total: 0 },
+          12: { count: 0, prizeUnit: Number(latestResult?.prize12Amount) || 14.00, total: 0 },
+          11: { count: 0, prizeUnit: Number(latestResult?.prize11Amount) || 7.00, total: 0 },
+        };
 
     filteredGames.forEach(g => {
       if (!g.isPendingFuture && g.prizeInfo && !g.isFuture) {
@@ -1005,7 +1040,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     });
 
     return tiers;
-  }, [filteredGames, drawnNumbers, latestResult, gamesTab]);
+  }, [filteredGames, drawnNumbers, latestResult, gamesTab, isMegaSena]);
 
   const totalPaidQuotasCount = members
     .filter(m => m.paymentStatus === 'Pago')
@@ -1017,7 +1052,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     const contestNum = Number(latestResult?.contest);
     if (!contestNum || !Array.isArray(latestResult?.numbers) || latestResult.numbers.length === 0) return;
 
-    const storageKey = `bolao_prize_notified_contest_${contestNum}`;
+    const storageKey = `bolao_prize_notified_contest_${currentLotteryType}_${contestNum}`;
     if (localStorage.getItem(storageKey)) return;
 
     // Filtra SOMENTE os jogos já deduplicados que pertencem a este concurso específico
@@ -1046,8 +1081,9 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     const betLabel = contestWinCount === 1
       ? `1 aposta premiada no valor de ${formattedPrize}`
       : `${contestWinCount} apostas premiadas somando ${formattedPrize}`;
+    const modalityLabel = isMegaSena ? 'Mega-Sena' : 'Lotofácil';
 
-    const prizeDocRef = doc(db, 'notifications', `prize_contest_${contestNum}`);
+    const prizeDocRef = doc(db, 'notifications', `prize_contest_${currentLotteryType}_${contestNum}`);
     (async () => {
       try {
         const existingSnap = await getDoc(prizeDocRef);
@@ -1056,13 +1092,14 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
         // segue se offline
       }
 
-      // 1. Gravação única no Sininho com ID determinístico por concurso
+      // 1. Gravação única no Sininho com ID determinístico por modalidade e concurso
       try {
         await setDoc(
           prizeDocRef,
           {
             userId: 'all',
-            title: `🏆 Bolão Premiado no Concurso #${contestNum}!`,
+            lotteryType: currentLotteryType,
+            title: `🏆 Bolão Premiado na ${modalityLabel} (#${contestNum})!`,
             message: `🎉 Tivemos ${betLabel}${hitsText}. Abra o aplicativo para conferir a premiação e o rateio!`,
             type: 'prize',
             contestNumber: contestNum,
@@ -1082,9 +1119,9 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
       notifyWinningPrize(contestNum, contestWinCount, contestTotalPrize, highestHits);
 
       // 3. Notificação Visual na Tela (Toast)
-      addToast(`🏆 PARABÉNS! ${betLabel} no Concurso #${contestNum}!`, 'success');
+      addToast(`🏆 PARABÉNS! ${betLabel} no Concurso #${contestNum} (${modalityLabel})!`, 'success');
     })();
-  }, [latestResult?.contest, uniqueGames]);
+  }, [latestResult?.contest, uniqueGames, currentLotteryType, isMegaSena]);
 
   // Informações sobre a última aposta cadastrada (para alertar 1 dia antes de correr a última aposta)
   const lastBetInfo = useMemo(() => {
@@ -1492,6 +1529,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
         <VolantesHistoryComparator
           games={games}
           members={members}
+          isMegaSena={isMegaSena}
           onClose={() => setShowVolantesComparator(false)}
           onOpenPrizeSplit={(totalPrize, contestName) => {
             setShowVolantesComparator(false);
@@ -1857,14 +1895,21 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
           </div>
 
           {/* Grid de Faixas de Premiação */}
-          <div className="grid grid-cols-1 sm:grid-cols-5 gap-3">
-            {[
-              { hits: 15, label: '15 Acertos', desc: 'Prêmio Principal', badge: 'bg-purple-600 text-white', prize: latestResult?.prize15Amount || 1500000 },
-              { hits: 14, label: '14 Acertos', desc: 'Faixa 2', badge: 'bg-blue-600 text-white', prize: latestResult?.prize14Amount || 1500 },
-              { hits: 13, label: '13 Acertos', desc: 'Fixo Caixa', badge: 'bg-emerald-600 text-white', prize: 35.00 },
-              { hits: 12, label: '12 Acertos', desc: 'Fixo Caixa', badge: 'bg-emerald-500 text-white', prize: 14.00 },
-              { hits: 11, label: '11 Acertos', desc: 'Fixo Caixa', badge: 'bg-teal-600 text-white', prize: 7.00 },
-            ].map(tier => {
+          <div className={`grid grid-cols-1 ${isMegaSena ? 'sm:grid-cols-3' : 'sm:grid-cols-5'} gap-3`}>
+            {(isMegaSena
+              ? [
+                  { hits: 6, label: 'Sena (6 Acertos)', desc: 'Prêmio Principal', badge: 'bg-blue-700 text-white', prize: Number(latestResult?.prize6Amount) || 0 },
+                  { hits: 5, label: 'Quina (5 Acertos)', desc: 'Faixa 2', badge: 'bg-emerald-600 text-white', prize: Number(latestResult?.prize5Amount) || 0 },
+                  { hits: 4, label: 'Quadra (4 Acertos)', desc: 'Faixa 3', badge: 'bg-teal-600 text-white', prize: Number(latestResult?.prize4Amount) || 0 },
+                ]
+              : [
+                  { hits: 15, label: '15 Acertos', desc: 'Prêmio Principal', badge: 'bg-purple-600 text-white', prize: Number(latestResult?.prize15Amount) || 0 },
+                  { hits: 14, label: '14 Acertos', desc: 'Faixa 2', badge: 'bg-blue-600 text-white', prize: Number(latestResult?.prize14Amount) || 0 },
+                  { hits: 13, label: '13 Acertos', desc: 'Fixo Caixa', badge: 'bg-emerald-600 text-white', prize: 35.00 },
+                  { hits: 12, label: '12 Acertos', desc: 'Fixo Caixa', badge: 'bg-emerald-500 text-white', prize: 14.00 },
+                  { hits: 11, label: '11 Acertos', desc: 'Fixo Caixa', badge: 'bg-teal-600 text-white', prize: 7.00 },
+                ]
+            ).map(tier => {
               const bolaoCount = bolaoTierStats ? bolaoTierStats[tier.hits]?.count || 0 : 0;
               const bolaoTotal = bolaoTierStats ? bolaoTierStats[tier.hits]?.total || 0 : 0;
 
@@ -1888,7 +1933,9 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
                     </div>
 
                     <div className="text-sm font-black text-gray-900 mt-1">
-                      R$ {tier.prize.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                      {tier.prize > 0
+                        ? `R$ ${tier.prize.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
+                        : 'Aguardando rateio oficial'}
                     </div>
                   </div>
 
@@ -1977,6 +2024,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
             games={games}
             savedResultsList={savedResultsList}
             members={members}
+            isMegaSena={isMegaSena}
             onOpenNewGame={onOpenNewGame}
             onDeleteGame={handleDeleteGame}
             onDeleteAllArchived={handleDeleteAllArchived}

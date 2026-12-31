@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { calculateGamePrize, LOTOFACIL_PRICES } from '../lib/prizes';
+import { calculateGamePrize, LOTOFACIL_PRICES, MEGASENA_PRICES } from '../lib/prizes';
 import { useToast } from './NotificationManager';
 import { fetchLotteryResultDirectly } from '../lib/apiHelper';
 import { usePermissions } from '../lib/PermissionsContext';
@@ -8,6 +8,7 @@ import { formatAnyDateBR } from '../lib/formatters';
 interface VolantesHistoryComparatorProps {
   games: any[];
   members?: any[];
+  isMegaSena?: boolean;
   onClose: () => void;
   onOpenPrizeSplit?: (totalPrize: number, contestName?: string) => void;
 }
@@ -45,9 +46,13 @@ function extractContestNumber(contestStr: any): number | null {
 export default function VolantesHistoryComparator({
   games,
   members = [],
+  isMegaSena = false,
   onClose,
   onOpenPrizeSplit
 }: VolantesHistoryComparatorProps) {
+  const effectiveIsMega = isMegaSena || games.some(g => g.lotteryType === 'megasena' || g.type === 'megasena' || g.poolId === 'default_megasena_pool');
+  const modalityKey: 'megasena' | 'lotofacil' = effectiveIsMega ? 'megasena' : 'lotofacil';
+  const expectedDrawnCount = effectiveIsMega ? 6 : 15;
   const { addToast } = useToast();
   const { isAdmin, isCounselor } = usePermissions();
   const isAdminOrCounselor = isAdmin || isCounselor;
@@ -74,8 +79,8 @@ export default function VolantesHistoryComparator({
   // Função para buscar um concurso específico na API da Caixa
   const fetchContestData = async (contestNum: number): Promise<ContestInfo | null> => {
     try {
-      const data = await fetchLotteryResultDirectly('lotofacil', contestNum);
-      if (data && Array.isArray(data.numbers) && data.numbers.length === 15) {
+      const data = await fetchLotteryResultDirectly(modalityKey, contestNum);
+      if (data && Array.isArray(data.numbers) && data.numbers.length === expectedDrawnCount) {
         return {
           contest: data.contest,
           date: data.date,
@@ -87,8 +92,16 @@ export default function VolantesHistoryComparator({
           prize14Amount: data.prize14Amount,
           prize13Winners: data.prize13Winners,
           prize12Winners: data.prize12Winners,
-          prize11Winners: data.prize11Winners
-        };
+          prize11Winners: data.prize11Winners,
+          ...(effectiveIsMega ? {
+            prize6Winners: (data as any).prize6Winners,
+            prize6Amount: (data as any).prize6Amount,
+            prize5Winners: (data as any).prize5Winners,
+            prize5Amount: (data as any).prize5Amount,
+            prize4Winners: (data as any).prize4Winners,
+            prize4Amount: (data as any).prize4Amount,
+          } : {})
+        } as ContestInfo;
       }
     } catch (e) {
       console.warn(`Erro ao buscar dados do concurso ${contestNum}:`, e);
@@ -99,8 +112,8 @@ export default function VolantesHistoryComparator({
   // Busca também o concurso mais recente oficial da Caixa para jogos sem concurso definido
   const fetchLatestCaixa = async () => {
     try {
-      const data = await fetchLotteryResultDirectly('lotofacil', 'latest');
-      if (data && Array.isArray(data.numbers) && data.numbers.length === 15) {
+      const data = await fetchLotteryResultDirectly(modalityKey, 'latest');
+      if (data && Array.isArray(data.numbers) && data.numbers.length === expectedDrawnCount) {
         const info: ContestInfo = {
           contest: data.contest,
           date: data.date,
@@ -112,8 +125,16 @@ export default function VolantesHistoryComparator({
           prize14Amount: data.prize14Amount,
           prize13Winners: data.prize13Winners,
           prize12Winners: data.prize12Winners,
-          prize11Winners: data.prize11Winners
-        };
+          prize11Winners: data.prize11Winners,
+          ...(effectiveIsMega ? {
+            prize6Winners: (data as any).prize6Winners,
+            prize6Amount: (data as any).prize6Amount,
+            prize5Winners: (data as any).prize5Winners,
+            prize5Amount: (data as any).prize5Amount,
+            prize4Winners: (data as any).prize4Winners,
+            prize4Amount: (data as any).prize4Amount,
+          } : {})
+        } as ContestInfo;
         setLatestCaixaContest(info);
         setContestsCache(prev => ({ ...prev, [info.contest]: info }));
         return info;
@@ -182,11 +203,12 @@ export default function VolantesHistoryComparator({
         ? game.numbers.map((n: any) => Number(n)).sort((a: number, b: number) => a - b)
         : [];
 
-      const prizeInfo = !isFuture && drawnNumbers.length === 15
+      const gameIsMega = game.lotteryType === 'megasena' || game.type === 'megasena' || game.poolId === 'default_megasena_pool' || effectiveIsMega;
+      const prizeInfo = !isFuture && drawnNumbers.length === expectedDrawnCount
         ? calculateGamePrize(gameNumbers, drawnNumbers, game.customPrize, contestData)
         : { hits: 0, prizeAmount: 0, isWinner: false, badgeColor: 'bg-gray-100 text-gray-500' };
 
-      const cost = game.totalCost || LOTOFACIL_PRICES[gameNumbers.length] || 3.50;
+      const cost = game.totalCost || (gameIsMega ? (MEGASENA_PRICES[gameNumbers.length] || 6.00) : (LOTOFACIL_PRICES[gameNumbers.length] || 3.50));
 
       return {
         ...game,

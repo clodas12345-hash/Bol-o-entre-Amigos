@@ -534,6 +534,7 @@ async function fetchMegaSenaFromCaixaApi(contestNumber?: number | string): Promi
 
       let prize6Winners = 0, prize6Amount = 0;
       let prize5Winners = 0, prize5Amount = 0;
+      let prize4Winners = 0, prize4Amount = 0;
 
       const rateioList = data.listaRateioPremio || data.premiacoes || data.rateio;
       if (Array.isArray(rateioList)) {
@@ -545,6 +546,9 @@ async function fetchMegaSenaFromCaixaApi(contestNumber?: number | string): Promi
           } else if (faixa.includes('5') || faixa.includes('quina') || faixa.includes('2º')) {
             prize5Winners = Number(p.numeroDeGanhadores || p.ganhadores) || 0;
             prize5Amount = Number(p.valorPremio || p.valor) || 0;
+          } else if (faixa.includes('4') || faixa.includes('quadra') || faixa.includes('3º')) {
+            prize4Winners = Number(p.numeroDeGanhadores || p.ganhadores) || 0;
+            prize4Amount = Number(p.valorPremio || p.valor) || 0;
           }
         }
       }
@@ -560,6 +564,8 @@ async function fetchMegaSenaFromCaixaApi(contestNumber?: number | string): Promi
         prize6Amount,
         prize5Winners,
         prize5Amount,
+        prize4Winners,
+        prize4Amount,
         createdAt: new Date()
       };
     } catch (e) {
@@ -643,15 +649,26 @@ async function checkAndBroadcastWinningGamesServer(
     const prize11 = 7.0;
     const prize12 = 14.0;
     const prize13 = 35.0;
-    const prize14 = Number(rAny.prize14Amount) || 1500.0;
-    const prize15 = Number(rAny.prize15Amount) || 1500000.0;
+    const prize14 = Number(rAny.prize14Amount) || 0;
+    const prize15 = Number(rAny.prize15Amount) || 0;
 
-    const prize4 = Number(rAny.prize4Amount) || 1000.0;
-    const prize5 = Number(rAny.prize5Amount) || 45000.0;
-    const prize6 = Number(rAny.prize6Amount) || 50000000.0;
+    const prize4 = Number(rAny.prize4Amount) || 0;
+    const prize5 = Number(rAny.prize5Amount) || 0;
+    const prize6 = Number(rAny.prize6Amount) || 0;
+
+    const comb = (n: number, k: number): number => {
+      if (k < 0 || k > n) return 0;
+      if (k === 0 || k === n) return 1;
+      let res = 1;
+      for (let i = 1; i <= k; i++) res = (res * (n - i + 1)) / i;
+      return Math.round(res);
+    };
 
     snap.docs.forEach((docSnap) => {
       const game = docSnap.data();
+      const gType = (game.lotteryType === 'megasena' || game.type === 'megasena') ? 'megasena' : 'lotofacil';
+      if (gType !== lotteryType) return;
+
       const nums: number[] = Array.isArray(game.numbers) ? game.numbers : [];
       if (nums.length === 0) return;
 
@@ -675,9 +692,17 @@ async function checkAndBroadcastWinningGamesServer(
       } else if (isMega && hits >= 4) {
         winningCount++;
         if (hits > highestHits) highestHits = hits;
-        if (hits === 4) totalPrize += prize4;
-        else if (hits === 5) totalPrize += prize5;
-        else if (hits >= 6) totalPrize += prize6;
+        const n = nums.length;
+        if (hits >= 6) {
+          totalPrize += comb(6, 6) * comb(n - 6, 0) * prize6;
+          totalPrize += comb(6, 5) * comb(n - 6, 1) * prize5;
+          totalPrize += comb(6, 4) * comb(n - 6, 2) * prize4;
+        } else if (hits === 5) {
+          totalPrize += comb(5, 5) * comb(n - 5, 1) * prize5;
+          totalPrize += comb(5, 4) * comb(n - 5, 2) * prize4;
+        } else if (hits === 4) {
+          totalPrize += comb(4, 4) * comb(n - 4, 2) * prize4;
+        }
       }
     });
 
@@ -691,9 +716,11 @@ async function checkAndBroadcastWinningGamesServer(
           : `🎉 Parabéns, {name}! Tivemos 1 aposta premiada no Concurso #${contestNum} (${lotLabel}) no valor de ${formattedPrize} (${highestHits} pontos)!`;
 
       await setDoc(
-        doc(db, 'notifications', `prize_contest_${contestNum}`),
+        doc(db, 'notifications', `prize_contest_${lotteryType}_${contestNum}`),
         {
           userId: 'all',
+          lotteryType,
+          contestNumber: contestNum,
           title,
           message,
           type: 'prize',
@@ -1029,6 +1056,252 @@ REGRAS CRÍTICAS:
       games: [],
       message: error?.message || 'Não foi possível ler as dezenas automaticamente desta imagem.'
     });
+  }
+});
+
+// API route to use Gemini for Mega-Sena ticket OCR
+app.post('/api/megasena/ocr-receipt', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({
+        success: false,
+        code: 'MISSING_API_KEY',
+        status: 503,
+        games: [],
+        message: 'Chave da API Gemini não configurada no servidor (GEMINI_API_KEY).'
+      });
+    }
+    const { images, imageBase64, mimeType } = req.body || {};
+    const imageParts: any[] = [];
+
+    if (Array.isArray(images) && images.length > 0) {
+      images.forEach(img => {
+        if (img && img.base64) {
+          const cleanBase64 = String(img.base64).replace(/^data:[^;]+;base64,/, '').trim();
+          if (cleanBase64) {
+            imageParts.push({
+              inlineData: {
+                mimeType: img.mimeType || 'image/jpeg',
+                data: cleanBase64
+              }
+            });
+          }
+        }
+      });
+    } else if (imageBase64) {
+      const cleanBase64 = String(imageBase64).replace(/^data:[^;]+;base64,/, '').trim();
+      if (cleanBase64) {
+        imageParts.push({
+          inlineData: {
+            mimeType: mimeType || 'image/jpeg',
+            data: cleanBase64
+          }
+        });
+      }
+    }
+
+    if (imageParts.length === 0) {
+      return res.status(400).json({ success: false, message: 'Nenhuma imagem fornecida para análise da Mega-Sena.' });
+    }
+
+    const prompt = `Extraia com 100% de exatidão todas as dezenas e informações deste comprovante da MEGA-SENA em JSON estrito:
+{
+  "success": true,
+  "date": "YYYY-MM-DD",
+  "contest": "número do concurso",
+  "isTeimosinha": boolean,
+  "teimosinhaCount": number,
+  "games": [
+    [dezenas_jogo_1],
+    [dezenas_jogo_2]
+  ]
+}
+REGRAS CRÍTICAS:
+1. Cada jogo da Mega-Sena possui entre 6 e 20 dezenas entre 01 e 60, ordenadas crescentemente.
+2. Concurso: capture o número após "Conc." ou "Concurso" (ex: "Conc. 2800" -> "2800").
+3. Data: capture a data informada (ex: "08/10/2026" -> "2026-10-08").
+4. Teimosinha: se contiver teimosinhas, retorne isTeimosinha: true e teimosinhaCount.
+5. Retorne estritamente o JSON válido sem texto adicional.`;
+
+    const response = await generateWithFallback({
+      primaryModel: PRIMARY_GEMINI_MODEL,
+      fallbackModels: FALLBACK_GEMINI_MODELS,
+      contents: {
+        parts: [
+          ...imageParts,
+          { text: prompt }
+        ]
+      },
+      config: {
+        responseMimeType: "application/json"
+      }
+    });
+
+    const text = response.text || '';
+    const extractFirstJsonObject = (raw: string): string | null => {
+      const start = raw.indexOf('{');
+      if (start === -1) return null;
+      let depth = 0;
+      let inString = false;
+      let escape = false;
+      for (let i = start; i < raw.length; i++) {
+        const ch = raw[i];
+        if (escape) {
+          escape = false;
+          continue;
+        }
+        if (ch === '\\' && inString) {
+          escape = true;
+          continue;
+        }
+        if (ch === '"') {
+          inString = !inString;
+          continue;
+        }
+        if (!inString) {
+          if (ch === '{') depth++;
+          else if (ch === '}') {
+            depth--;
+            if (depth === 0) return raw.slice(start, i + 1);
+          }
+        }
+      }
+      return null;
+    };
+
+    const stripped = text.replace(/```json|```/gi, '').trim();
+    const balanced = extractFirstJsonObject(stripped);
+    let cleanJson = (balanced || (stripped.match(/\{[\s\S]*\}/)?.[0] ?? stripped))
+      .replace(/\/\/.*$/gm, '')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .trim();
+
+    try {
+      const parsed = JSON.parse(cleanJson);
+      res.json(parsed);
+    } catch (parseErr) {
+      console.warn('Failed to parse Mega-Sena cleanJson, trying fallback:', parseErr);
+      const numberGroupMatches = stripped.match(/\[\s*(?:\d+\s*,\s*)*\d+\s*\]/g);
+      if (numberGroupMatches && numberGroupMatches.length > 0) {
+        const games: number[][] = [];
+        for (const match of numberGroupMatches) {
+          try {
+            const arr = JSON.parse(match);
+            if (Array.isArray(arr) && arr.length >= 6) {
+              games.push(arr);
+            }
+          } catch (e) {}
+        }
+        if (games.length > 0) {
+          const contestMatch = stripped.match(/"contest"\s*:\s*"?(\d{3,5})"?/);
+          const dateMatch = stripped.match(/"date"\s*:\s*"(\d{4}-\d{2}-\d{2})"/);
+          const teimMatch = stripped.match(/"isTeimosinha"\s*:\s*(true|false)/i);
+          const teimCountMatch = stripped.match(/"teimosinhaCount"\s*:\s*(\d+)/i);
+          return res.json({
+            success: true,
+            date: dateMatch ? dateMatch[1] : null,
+            contest: contestMatch ? contestMatch[1] : "",
+            isTeimosinha: teimMatch ? teimMatch[1].toLowerCase() === 'true' : false,
+            teimosinhaCount: teimCountMatch ? Number(teimCountMatch[1]) : 1,
+            games
+          });
+        }
+      }
+      throw parseErr;
+    }
+  } catch (error: any) {
+    const errStatus = Number(error?.status) || 500;
+    const isQuota = Boolean(error?.isQuotaExceeded) || errStatus === 429;
+    const errCode = error?.code || (isQuota ? 'QUOTA_EXCEEDED' : 'OCR_FAILED');
+    res.status(errStatus >= 400 ? errStatus : 500).json({
+      success: false,
+      code: errCode,
+      status: errStatus >= 400 ? errStatus : 500,
+      model: error?.model,
+      games: [],
+      message: error?.message || 'Não foi possível ler as dezenas da Mega-Sena automaticamente.'
+    });
+  }
+});
+
+// Rota para identificar automaticamente a modalidade do bilhete (Lotofácil ou Mega-Sena)
+app.post('/api/ocr/detect-modality', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      return res.json({ success: false, modality: 'unknown', reason: 'MISSING_API_KEY' });
+    }
+    const { images, imageBase64, mimeType } = req.body || {};
+    const imageParts: any[] = [];
+
+    if (Array.isArray(images) && images.length > 0) {
+      const first = images[0];
+      if (first && first.base64) {
+        const cleanBase64 = String(first.base64).replace(/^data:[^;]+;base64,/, '').trim();
+        if (cleanBase64) {
+          imageParts.push({
+            inlineData: {
+              mimeType: first.mimeType || 'image/jpeg',
+              data: cleanBase64
+            }
+          });
+        }
+      }
+    } else if (imageBase64) {
+      const cleanBase64 = String(imageBase64).replace(/^data:[^;]+;base64,/, '').trim();
+      if (cleanBase64) {
+        imageParts.push({
+          inlineData: {
+            mimeType: mimeType || 'image/jpeg',
+            data: cleanBase64
+          }
+        });
+      }
+    }
+
+    if (imageParts.length === 0) {
+      return res.status(400).json({ success: false, modality: 'unknown', message: 'Nenhuma imagem fornecida.' });
+    }
+
+    const prompt = `Analise este comprovante/bilhete de loteria da Caixa e identifique a modalidade.
+Responda APENAS JSON válido:
+{"modality":"lotofacil" | "megasena" | "unknown","confidence":"high" | "medium" | "low","reason":"breve motivo"}
+Critérios:
+- Se contiver texto "MEGA-SENA", "MEGA SENA", "MEGASENA" ou apostas com 6 a 20 números indo acima de 25 (até 60), retorne "megasena".
+- Se contiver texto "LOTOFÁCIL", "LOTOFACIL" ou apostas com 15 a 20 números todos entre 01 e 25, retorne "lotofacil".
+- Caso não seja possível confirmar, retorne "unknown".`;
+
+    const response = await generateWithFallback({
+      primaryModel: PRIMARY_GEMINI_MODEL,
+      fallbackModels: FALLBACK_GEMINI_MODELS,
+      contents: {
+        parts: [
+          ...imageParts,
+          { text: prompt }
+        ]
+      },
+      config: {
+        responseMimeType: "application/json"
+      }
+    });
+
+    const raw = (response.text || '').replace(/```json|```/gi, '').trim();
+    const jsonMatch = raw.match(/\{[\s\S]*\}/);
+    const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : raw);
+    const modality = parsed?.modality === 'megasena'
+      ? 'megasena'
+      : parsed?.modality === 'lotofacil'
+      ? 'lotofacil'
+      : 'unknown';
+
+    return res.json({
+      success: true,
+      modality,
+      confidence: parsed?.confidence || 'low',
+      reason: parsed?.reason || ''
+    });
+  } catch (error: any) {
+    console.warn('[OCR Detect Modality] Falha ao detectar modalidade:', error?.message || error);
+    return res.json({ success: false, modality: 'unknown' });
   }
 });
 

@@ -8,21 +8,21 @@ export const LOTOFACIL_PRICES: Record<number, number> = {
 };
 
 export const MEGASENA_PRICES: Record<number, number> = {
-  6: 5.00,
-  7: 35.00,
-  8: 140.00,
-  9: 420.00,
-  10: 1050.00,
-  11: 2310.00,
-  12: 4620.00,
-  13: 8580.00,
-  14: 15015.00,
-  15: 25025.00,
-  16: 40040.00,
-  17: 61880.00,
-  18: 92820.00,
-  19: 135660.00,
-  20: 193800.00,
+  6: 6.00,
+  7: 42.00,
+  8: 168.00,
+  9: 504.00,
+  10: 1260.00,
+  11: 2772.00,
+  12: 5544.00,
+  13: 10296.00,
+  14: 18018.00,
+  15: 30030.00,
+  16: 48048.00,
+  17: 74256.00,
+  18: 111384.00,
+  19: 162792.00,
+  20: 232560.00,
 };
 
 export const LOTOFACIL_STATS = {
@@ -121,17 +121,42 @@ export const MEGASENA_MULTI_PRIZES: Record<number, Record<number, Record<number,
   13: {
     6: { 6: 1, 5: 42, 4: 315 },
     5: { 5: 8, 4: 140 },
-    4: { 4: 35 },
+    4: { 4: 36 },
   },
   14: {
     6: { 6: 1, 5: 48, 4: 420 },
     5: { 5: 9, 4: 180 },
-    4: { 4: 42 },
+    4: { 4: 45 },
   },
   15: {
     6: { 6: 1, 5: 54, 4: 540 },
     5: { 5: 10, 4: 225 },
-    4: { 4: 50 },
+    4: { 4: 55 },
+  },
+  16: {
+    6: { 6: 1, 5: 60, 4: 675 },
+    5: { 5: 11, 4: 275 },
+    4: { 4: 66 },
+  },
+  17: {
+    6: { 6: 1, 5: 66, 4: 825 },
+    5: { 5: 12, 4: 330 },
+    4: { 4: 78 },
+  },
+  18: {
+    6: { 6: 1, 5: 72, 4: 990 },
+    5: { 5: 13, 4: 390 },
+    4: { 4: 91 },
+  },
+  19: {
+    6: { 6: 1, 5: 78, 4: 1170 },
+    5: { 5: 14, 4: 455 },
+    4: { 4: 105 },
+  },
+  20: {
+    6: { 6: 1, 5: 84, 4: 1365 },
+    5: { 5: 15, 4: 525 },
+    4: { 4: 120 },
   }
 };
 
@@ -241,11 +266,11 @@ export function calculateGamePrize(
     };
   }
 
-  // Lógica para Mega-Sena (6 drawn)
+  // Lógica para Mega-Sena (6 drawn) — sem valores fictícios quando o rateio oficial ainda não foi divulgado
   if (drawnNumbers.length === 6) {
-    const prize4 = contestData?.prize4Amount ? Number(contestData.prize4Amount) : 1000.00;
-    const prize5 = contestData?.prize5Amount ? Number(contestData.prize5Amount) : 45000.00;
-    const prize6 = contestData?.prize6Amount ? Number(contestData.prize6Amount) : 50000000.00;
+    const prize4 = Number(contestData?.prize4Amount) > 0 ? Number(contestData.prize4Amount) : 0;
+    const prize5 = Number(contestData?.prize5Amount) > 0 ? Number(contestData.prize5Amount) : 0;
+    const prize6 = Number(contestData?.prize6Amount) > 0 ? Number(contestData.prize6Amount) : 0;
 
     const basePrizes: Record<number, number> = {
       4: prize4,
@@ -260,36 +285,48 @@ export function calculateGamePrize(
     let totalPrizeAmount = 0;
     let explanationParts: string[] = [];
 
-    Object.entries(prizeDistribution).forEach(([tierKey, qty]) => {
-      const tier = Number(tierKey);
-      const value = basePrizes[tier] || 0;
-      const subtotal = value * qty;
-      totalPrizeAmount += subtotal;
-      explanationParts.push(`${qty}x prêmio de ${tier} acertos (R$ ${subtotal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`);
-    });
+    const tierLabelMap: Record<number, string> = { 4: 'Quadra', 5: 'Quina', 6: 'Sena' };
+    Object.entries(prizeDistribution)
+      .sort((a, b) => Number(b[0]) - Number(a[0]))
+      .forEach(([tierKey, qty]) => {
+        const tier = Number(tierKey);
+        const value = basePrizes[tier] || 0;
+        const subtotal = value * qty;
+        totalPrizeAmount += subtotal;
+        if (value > 0) {
+          explanationParts.push(`${qty}x ${tierLabelMap[tier] || `${tier} acertos`} (R$ ${subtotal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`);
+        } else {
+          explanationParts.push(`${qty}x ${tierLabelMap[tier] || `${tier} acertos`} (rateio pendente)`);
+        }
+      });
 
     let badgeColor = 'bg-gray-100 text-gray-600 border border-gray-200';
     let statusText = `${hits} Acertos`;
+    const isWinner = hits >= 4;
 
-    if (totalPrizeAmount > 0) {
+    if (isWinner) {
+      const valueText = totalPrizeAmount > 0
+        ? `Total: R$ ${totalPrizeAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
+        : 'Aguardando rateio oficial';
       if (hits === 6) {
         badgeColor = 'bg-purple-600 text-white shadow-xs ring-2 ring-purple-300 font-black';
-        statusText = `🏆 SENA (6 Acertos)! (Total: R$ ${totalPrizeAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`;
+        statusText = `🏆 SENA (6 Acertos)! (${valueText})`;
       } else if (hits === 5) {
         badgeColor = 'bg-blue-600 text-white shadow-xs ring-2 ring-blue-300 font-black';
-        statusText = `⭐ QUINA (5 Acertos)! (Total: R$ ${totalPrizeAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`;
+        statusText = `⭐ QUINA (5 Acertos)! (${valueText})`;
       } else if (hits === 4) {
         badgeColor = 'bg-emerald-600 text-white font-black shadow-xs';
-        statusText = `🎉 QUADRA (4 Acertos)! (Total: R$ ${totalPrizeAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`;
+        statusText = `🎉 QUADRA (4 Acertos)! (${valueText})`;
       }
     } else {
-      statusText = `${hits} Acertos`;
+      const remaining = 4 - hits;
+      statusText = `${hits} Acertos (Faltaram ${remaining} p/ Quadra)`;
     }
 
     return {
       hits,
       prizeAmount: totalPrizeAmount,
-      isWinner: hits >= 4,
+      isWinner,
       badgeColor,
       hitsText: `${hits} Acertos`,
       statusText,
@@ -328,9 +365,9 @@ export function getCorrectGameCost(game: any, isMega: boolean = false): number {
     if (officialPrices[len]) return officialPrices[len];
     return 3.50;
   } else {
-    if (len === 6) return 5.00;
+    if (len === 6) return 6.00;
     if (officialPrices[len]) return officialPrices[len];
-    return 5.00;
+    return 6.00;
   }
 }
 

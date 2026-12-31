@@ -2,16 +2,26 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // Bloqueio global por padrão (qualquer coleção não declarada fica negada)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
     // Helpers
     function isSignedIn() { return request.auth != null; }
     function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
     function isValidId(id) {
       return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
+    function isVerifiedAdminEmail() {
+      return isSignedIn()
+        && request.auth.token.email == 'clodas12345@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
 
     function isAdmin() {
       return isSignedIn() && (
-        request.auth.token.email == 'clodas12345@gmail.com' ||
+        isVerifiedAdminEmail() ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin') ||
         (exists(/databases/$(database)/documents/members/$(request.auth.uid)) &&
@@ -21,7 +31,7 @@ service cloud.firestore {
 
     function isApprovedUser() {
       return isSignedIn() && (
-        request.auth.token.email == 'clodas12345@gmail.com' ||
+        isVerifiedAdminEmail() ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.approved == true) ||
         (exists(/databases/$(database)/documents/members/$(request.auth.uid)) &&
@@ -30,74 +40,141 @@ service cloud.firestore {
       );
     }
 
-    // Users & Members (supports both Google Auth and Phone Login sessions)
+    // Etapa A: Validações básicas compatíveis com login por Google e login por celular
+    function isValidLotteryType(data) {
+      return !('lotteryType' in data) || data.lotteryType == null || data.lotteryType in ['lotofacil', 'megasena'];
+    }
+    function isNonNegativeNumberOrNull(data, field) {
+      return !(field in data) || data[field] == null || (data[field] is number && data[field] >= 0);
+    }
+    function isValidMemberWrite(data) {
+      return isNonNegativeNumberOrNull(data, 'quotas');
+    }
+    function isValidPool(data) {
+      return isValidLotteryType(data)
+        && (!('name' in data) || data.name == null || (data.name is string && data.name.size() <= 160));
+    }
+    function isValidGame(data) {
+      return isValidLotteryType(data)
+        && (!('numbers' in data) || (data.numbers is list && data.numbers.size() >= 6 && data.numbers.size() <= 20))
+        && isNonNegativeNumberOrNull(data, 'amount')
+        && isNonNegativeNumberOrNull(data, 'cost')
+        && isNonNegativeNumberOrNull(data, 'customPrize');
+    }
+    function isValidPayment(data) {
+      return isValidLotteryType(data)
+        && isNonNegativeNumberOrNull(data, 'amount')
+        && isNonNegativeNumberOrNull(data, 'quotas');
+    }
+    function isValidReceipt(data) {
+      return isValidLotteryType(data)
+        && isNonNegativeNumberOrNull(data, 'amount')
+        && isNonNegativeNumberOrNull(data, 'quotas');
+    }
+    function isValidResult(data) {
+      return (!('numbers' in data) || (data.numbers is list && data.numbers.size() <= 20))
+        && (!('contest' in data) || data.contest == null || data.contest is number || data.contest is string);
+    }
+    function isValidNotification(data) {
+      return isValidLotteryType(data)
+        && (!('title' in data) || data.title == null || (data.title is string && data.title.size() <= 300))
+        && (!('message' in data) || data.message == null || (data.message is string && data.message.size() <= 2000));
+    }
+
+    // Users & Members (preserva login por celular; exclusão restrita a administrador autenticado)
     match /users/{uid} {
       allow read: if true;
-      allow create, update: if true;
-      allow delete: if isAdmin() || request.auth == null;
+      allow create, update: if isValidId(uid) && isValidMemberWrite(request.resource.data);
+      allow delete: if isValidId(uid) && isAdmin();
     }
 
     match /members/{memberId} {
       allow read: if true;
-      allow create, update: if true;
-      allow delete: if isAdmin() || request.auth == null;
+      allow create, update: if isValidId(memberId) && isValidMemberWrite(request.resource.data);
+      allow delete: if isValidId(memberId) && isAdmin();
     }
 
     // Pools & Games
     match /pools/{poolId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(poolId) && isValidPool(request.resource.data);
+      allow delete: if isValidId(poolId);
     }
 
     match /games/{gameId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(gameId) && isValidGame(request.resource.data);
+      allow delete: if isValidId(gameId);
     }
 
     // Payments & Receipts & Monthly Snapshots
     match /payments/{paymentId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(paymentId) && isValidPayment(request.resource.data);
+      allow delete: if isValidId(paymentId);
     }
 
     match /pending_receipts/{receiptId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(receiptId) && isValidReceipt(request.resource.data);
+      allow delete: if isValidId(receiptId);
     }
 
     match /approved_receipts/{receiptId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(receiptId) && isValidReceipt(request.resource.data);
+      allow delete: if isValidId(receiptId) && isAdmin();
     }
 
     match /monthly_snapshots/{monthId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(monthId) && isValidLotteryType(request.resource.data);
+      allow delete: if isValidId(monthId) && isAdmin();
     }
 
     // Communication & Polls & Events & Notifications
     match /messages/{msgId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(msgId);
+      allow delete: if isValidId(msgId);
     }
 
     match /polls/{pollId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(pollId);
+      allow delete: if isValidId(pollId);
     }
 
     match /events/{eventId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(eventId);
+      allow delete: if isValidId(eventId);
     }
 
     match /notifications/{notifId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(notifId) && isValidNotification(request.resource.data);
+      allow delete: if isValidId(notifId);
     }
 
-    // Official Lottery Results (synced by server.ts and client)
+    // Official Lottery Results (synced by server.ts; exclusão restrita a admin)
     match /lotofacil_results/{resId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(resId) && isValidResult(request.resource.data);
+      allow delete: if isValidId(resId) && isAdmin();
     }
 
     match /megasena_results/{resId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(resId) && isValidResult(request.resource.data);
+      allow delete: if isValidId(resId) && isAdmin();
     }
 
     // System Config, Settings, Backups, AI Learnings & Error Logs
     match /settings/{settingId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(settingId);
+      allow delete: if isValidId(settingId) && isAdmin();
     }
 
     // Bloqueio total de documentos sensíveis / chaves de API (exclusivos do backend via variáveis de ambiente)
@@ -139,27 +216,39 @@ service cloud.firestore {
     }
 
     match /bet_releases/{releaseId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(releaseId);
+      allow delete: if isValidId(releaseId);
     }
 
     match /bet_submissions/{submissionId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(submissionId);
+      allow delete: if isValidId(submissionId);
     }
 
     match /ai_learnings/{learningId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(learningId);
+      allow delete: if isValidId(learningId) && isAdmin();
     }
 
     match /system_errors/{errorId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(errorId);
+      allow delete: if isValidId(errorId) && isAdmin();
     }
 
     match /backups_history/{backupId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(backupId);
+      allow delete: if isValidId(backupId) && isAdmin();
     }
 
     match /scheduled_pix/{pixId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(pixId) && isValidPayment(request.resource.data);
+      allow delete: if isValidId(pixId);
     }
   }
 }

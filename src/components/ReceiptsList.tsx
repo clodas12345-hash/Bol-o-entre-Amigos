@@ -6,6 +6,7 @@ import { normalizeBrazilianPhoneDigits, formatFirstAndLastName } from '../lib/fo
 import ReceiptBatchManager from './ReceiptBatchManager';
 import PaymentThankYouWhatsAppModal, { PaymentThankYouPayload } from './PaymentThankYouWhatsAppModal';
 import { useData } from '../lib/DataContext';
+import { usePool } from '../lib/PoolContext';
 
 interface ReceiptsListProps {
   onMemberUpdated?: () => void;
@@ -25,7 +26,81 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
   const [thankYouModalData, setThankYouModalData] = useState<PaymentThankYouPayload | null>(null);
 
   const { payments } = useData();
+  const { activePool, selectedModality } = usePool();
   const { addToast } = useToast();
+
+  const activeLotteryType: 'lotofacil' | 'megasena' =
+    activePool?.lotteryType || (selectedModality === 'megasena' ? 'megasena' : 'lotofacil');
+  const activePoolId =
+    activePool?.id || (activeLotteryType === 'megasena' ? 'default_megasena_pool' : 'default_lotofacil_pool');
+  const isPrincipalLotofacilPool =
+    activeLotteryType === 'lotofacil' &&
+    (activePoolId === 'default_lotofacil_pool' || Boolean(activePool?.name?.toLowerCase().includes('principal')));
+  const modalityLabel = activeLotteryType === 'megasena' ? 'Mega-Sena' : 'Lotofácil';
+  const activePoolLabel = activePool?.name || `Bolão ${modalityLabel}`;
+
+  const visibleReceipts = useMemo(() => {
+    return receipts.filter((r: any) => {
+      if (r.poolId) return r.poolId === activePoolId;
+      return isPrincipalLotofacilPool && (!r.lotteryType || r.lotteryType === 'lotofacil');
+    });
+  }, [receipts, activePoolId, isPrincipalLotofacilPool]);
+
+  const poolPayments = useMemo(() => {
+    return payments.filter((p: any) => {
+      if (p.poolId) return p.poolId === activePoolId;
+      return isPrincipalLotofacilPool && (!p.lotteryType || p.lotteryType === 'lotofacil');
+    });
+  }, [payments, activePoolId, isPrincipalLotofacilPool]);
+
+  const resolveReceiptPoolMeta = (receipt: any) => {
+    const receiptLotteryType: 'lotofacil' | 'megasena' =
+      receipt?.lotteryType === 'megasena'
+        ? 'megasena'
+        : receipt?.lotteryType === 'lotofacil'
+          ? 'lotofacil'
+          : activeLotteryType;
+    const receiptPoolId =
+      receipt?.poolId ||
+      (receiptLotteryType === activeLotteryType
+        ? activePoolId
+        : receiptLotteryType === 'megasena'
+          ? 'default_megasena_pool'
+          : 'default_lotofacil_pool');
+    const isReceiptPrincipalLotofacil =
+      receiptLotteryType === 'lotofacil' &&
+      (receiptPoolId === 'default_lotofacil_pool' ||
+        (receiptPoolId === activePoolId && Boolean(activePool?.name?.toLowerCase().includes('principal'))));
+    return { receiptLotteryType, receiptPoolId, isReceiptPrincipalLotofacil };
+  };
+
+  const getMemberStatusForReceipt = (member: any | null, receipt: any): string => {
+    if (!member) return 'Pendente';
+    const { receiptPoolId, isReceiptPrincipalLotofacil } = resolveReceiptPoolMeta(receipt);
+    const poolPayState = member.poolPaymentStatus?.[receiptPoolId];
+    if (poolPayState && typeof poolPayState.paymentStatus === 'string') {
+      return poolPayState.paymentStatus;
+    }
+    if (isReceiptPrincipalLotofacil) {
+      return member.paymentStatus || 'Pendente';
+    }
+    return 'Pendente';
+  };
+
+  const getMemberQuotasForReceipt = (member: any | null, receipt: any): number => {
+    const { receiptPoolId, isReceiptPrincipalLotofacil } = resolveReceiptPoolMeta(receipt);
+    if (member?.poolQuotas && Object.prototype.hasOwnProperty.call(member.poolQuotas, receiptPoolId)) {
+      const pqVal = Number(member.poolQuotas[receiptPoolId]);
+      if (Number.isFinite(pqVal) && pqVal > 0) return pqVal;
+    }
+    if (isReceiptPrincipalLotofacil && Number(member?.quotas) > 0) {
+      return Number(member.quotas);
+    }
+    if (Number(receipt?.quotas) > 0) {
+      return Number(receipt.quotas);
+    }
+    return 1;
+  };
 
   const fetchAllMembers = async () => {
     try {
@@ -171,8 +246,9 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
     const { currentMonthStr, prevMonthStr, prevMonthKey } = getMonthsInfo();
     const effectiveCurrentMonthStr = receipt.referenceMonth || currentMonthStr;
 
-    // Se o participante estava com status Pendente (ou não estava "Pago"), abre o pop-up perguntando sobre pagamento atrasado / mês anterior
-    const isPending = !matched || matched.paymentStatus !== 'Pago';
+    // Se o participante estava com status Pendente neste bolão, abre o pop-up perguntando sobre pagamento atrasado / mês anterior
+    const memberStatusInPool = getMemberStatusForReceipt(matched, receipt);
+    const isPending = !matched || memberStatusInPool !== 'Pago';
     if (isPending) {
       setLatePaymentModal({
         receipt,
@@ -195,11 +271,13 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
   ) => {
     setIsProcessing(true);
     try {
+      const { receiptLotteryType, receiptPoolId, isReceiptPrincipalLotofacil } = resolveReceiptPoolMeta(receipt);
       const approvalTimestamp = new Date();
-      const quotas = Number(member?.quotas) > 0 ? Number(member.quotas) : 1;
+      const quotas = getMemberQuotasForReceipt(member, receipt);
       const amountPaid = quotas * 20.0;
       const isLatePreviousMonth = targetPeriod === 'previous';
       const currentUserEmail = auth.currentUser?.email || 'Administrador';
+      const receiptModalityLabel = receiptLotteryType === 'megasena' ? 'Mega-Sena' : 'Lotofácil';
 
       const auditLog = [{
         timestamp: approvalTimestamp.toISOString(),
@@ -222,18 +300,24 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
         approvedBy: currentUserEmail,
         matchedMemberName: member ? (member.displayName || member.name) : receipt.name,
         matchedMemberId: member ? member.id : null,
+        poolId: receiptPoolId,
+        lotteryType: receiptLotteryType,
+        quotas,
         referenceMonth: monthRefStr,
         isLatePreviousMonth,
         status: 'homologated',
         history: auditLog
       });
 
-      // 2. Registra também na coleção 'payments' com o mês de referência escolhido (mês atual ou mês anterior em atraso)
+      // 2. Registra também na coleção 'payments' com o mês de referência escolhido e escopo do bolão/modalidade
       await addDoc(collection(db, 'payments'), {
         userId: member ? (member.uid || member.id) : receipt.phone,
         memberName: member ? (member.displayName || member.name) : receipt.name,
         phone: member?.phone || receipt.phone || '',
         amount: amountPaid,
+        quotas,
+        poolId: receiptPoolId,
+        lotteryType: receiptLotteryType,
         month: monthRefStr,
         status: 'Pago',
         isLatePayment: isLatePreviousMonth,
@@ -243,16 +327,19 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
         history: auditLog
       });
 
-      // 3. Se o administrador escolheu salvar no mês anterior (pagamento atrasado), atualiza também o snapshot do mês anterior
+      // 3. Se o administrador escolheu salvar no mês anterior (pagamento atrasado), atualiza o snapshot isolado do bolão
       if (isLatePreviousMonth) {
         try {
-          const snapRef = doc(db, 'monthly_snapshots', prevMonthKey);
+          const snapshotDocId = isReceiptPrincipalLotofacil ? prevMonthKey : `${prevMonthKey}_${receiptPoolId}`;
+          const snapRef = doc(db, 'monthly_snapshots', snapshotDocId);
           const snapDoc = await getDoc(snapRef);
           const memberEntry = {
             id: member?.id || `receipt_${Date.now()}`,
             displayName: member?.displayName || member?.name || receipt.name,
             phone: member?.phone || receipt.phone,
             quotas,
+            poolId: receiptPoolId,
+            lotteryType: receiptLotteryType,
             paymentStatus: 'Pago',
             paidInArrearsAt: approvalTimestamp.toISOString(),
             monthRef: monthRefStr
@@ -292,7 +379,7 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
         }
       }
 
-      // 4. Assim que homologar, atualiza o status do participante para "Pago" imediatamente (tanto em members quanto em users se existir)
+      // 4. Assim que homologar, atualiza o status do participante neste bolão sem contaminar a outra modalidade
       if (member) {
         const receiptRecord = {
           imageUrl: receipt.imageBase64,
@@ -300,18 +387,33 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
           approvedAt: approvalTimestamp.toISOString(),
           approvedBy: auth.currentUser?.email || 'Admin',
           referenceMonth: monthRefStr,
+          poolId: receiptPoolId,
+          lotteryType: receiptLotteryType,
           isLatePreviousMonth,
           note: isLatePreviousMonth
-            ? `Homologado como Pagamento Atrasado (Ref: ${monthRefStr})`
-            : `Homologado e Aprovado (Ref: ${monthRefStr})`
+            ? `Homologado como Pagamento Atrasado - ${receiptModalityLabel} (Ref: ${monthRefStr})`
+            : `Homologado e Aprovado - ${receiptModalityLabel} (Ref: ${monthRefStr})`
+        };
+
+        const poolPayEntry = {
+          paymentStatus: 'Pago',
+          lastPaidMonth: monthRefStr,
+          lastHomologatedAt: approvalTimestamp.toISOString(),
+          lotteryType: receiptLotteryType
         };
 
         const updatePayload: any = {
           receipts: arrayUnion(receiptRecord),
-          paymentStatus: 'Pago',
+          [`poolPaymentStatus.${receiptPoolId}`]: poolPayEntry,
           lastHomologatedAt: serverTimestamp(),
-          lastPaidMonth: monthRefStr
+          ...(isReceiptPrincipalLotofacil
+            ? { paymentStatus: 'Pago', lastPaidMonth: monthRefStr }
+            : {})
         };
+
+        if (!isReceiptPrincipalLotofacil && (!member.poolQuotas || member.poolQuotas[receiptPoolId] === undefined)) {
+          updatePayload[`poolQuotas.${receiptPoolId}`] = quotas;
+        }
 
         const primaryCol = member.collectionName || 'members';
         await updateDoc(doc(db, primaryCol, member.id), updatePayload).catch(() => {});
@@ -329,7 +431,14 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
           if (localStr) {
             const localArr = JSON.parse(localStr).map((m: any) =>
               (m.id === member.id || normalizeBrazilianPhoneDigits(m.phone || '') === normalizeBrazilianPhoneDigits(member.phone || ''))
-                ? { ...m, paymentStatus: 'Pago', lastPaidMonth: monthRefStr }
+                ? {
+                    ...m,
+                    poolPaymentStatus: {
+                      ...(m.poolPaymentStatus || {}),
+                      [receiptPoolId]: poolPayEntry
+                    },
+                    ...(isReceiptPrincipalLotofacil ? { paymentStatus: 'Pago', lastPaidMonth: monthRefStr } : {})
+                  }
                 : m
             );
             localStorage.setItem('bolao_local_members', JSON.stringify(localArr));
@@ -338,8 +447,8 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
 
         addToast(
           isLatePreviousMonth
-            ? `Comprovante de "${formatFirstAndLastName(member.displayName || member.name)}" homologado no mês anterior (${monthRefStr}) e status alterado para PAGO!`
-            : `Comprovante de "${formatFirstAndLastName(member.displayName || member.name)}" homologado e status alterado para PAGO!`,
+            ? `Comprovante (${receiptModalityLabel}) de "${formatFirstAndLastName(member.displayName || member.name)}" homologado no mês anterior (${monthRefStr}) e status alterado para PAGO!`
+            : `Comprovante (${receiptModalityLabel}) de "${formatFirstAndLastName(member.displayName || member.name)}" homologado e status alterado para PAGO!`,
           'success'
         );
       } else {
@@ -348,15 +457,24 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
           ? (receipt.phone ? `Participante (${receipt.phone})` : 'Novo Participante')
           : cleanReceiptName;
 
-        // Caso o membro ainda não estivesse cadastrado, cria já aprovado e com status Pago
+        // Caso o membro ainda não estivesse cadastrado, cria aprovado e pago apenas no bolão/modalidade do comprovante
         await addDoc(collection(db, 'members'), {
           displayName: finalMemberName,
           phone: normalizeBrazilianPhoneDigits(receipt.phone || ''),
-          quotas: 1,
+          quotas: isReceiptPrincipalLotofacil ? quotas : 0,
+          poolQuotas: { [receiptPoolId]: quotas },
+          poolPaymentStatus: {
+            [receiptPoolId]: {
+              paymentStatus: 'Pago',
+              lastPaidMonth: monthRefStr,
+              lastHomologatedAt: approvalTimestamp.toISOString(),
+              lotteryType: receiptLotteryType
+            }
+          },
           role: 'participant',
-          paymentStatus: 'Pago',
+          paymentStatus: isReceiptPrincipalLotofacil ? 'Pago' : 'Pendente',
           approved: true,
-          lastPaidMonth: monthRefStr,
+          ...(isReceiptPrincipalLotofacil ? { lastPaidMonth: monthRefStr } : {}),
           createdAt: serverTimestamp(),
           receipts: [{
             imageUrl: receipt.imageBase64,
@@ -364,13 +482,15 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
             approvedAt: approvalTimestamp.toISOString(),
             approvedBy: auth.currentUser?.email || 'Admin',
             referenceMonth: monthRefStr,
+            poolId: receiptPoolId,
+            lotteryType: receiptLotteryType,
             isLatePreviousMonth,
             note: isLatePreviousMonth
-              ? `Homologado como Pagamento Atrasado (Ref: ${monthRefStr})`
-              : `Homologado e Aprovado (Ref: ${monthRefStr})`
+              ? `Homologado como Pagamento Atrasado - ${receiptModalityLabel} (Ref: ${monthRefStr})`
+              : `Homologado e Aprovado - ${receiptModalityLabel} (Ref: ${monthRefStr})`
           }]
         });
-        addToast(`Comprovante homologado (${monthRefStr}) e participante "${finalMemberName}" registrado como PAGO!`, 'success');
+        addToast(`Comprovante (${receiptModalityLabel} • ${monthRefStr}) homologado e participante "${finalMemberName}" registrado como PAGO!`, 'success');
       }
 
       await deleteDoc(doc(db, 'pending_receipts', receipt.id));
@@ -411,7 +531,7 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
     <div className="p-4 space-y-4 max-w-2xl mx-auto">
       <PaymentThankYouWhatsAppModal
         data={thankYouModalData}
-        payments={payments}
+        payments={poolPayments}
         onClose={() => setThankYouModalData(null)}
       />
 
@@ -513,22 +633,28 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
       {/* GERENCIADOR E LIMPEZA DE COMPROVANTES EM LOTE POR MÊS */}
       <ReceiptBatchManager />
 
-      <div className="bg-gradient-to-r from-indigo-950 via-blue-900 to-indigo-900 text-white p-4 rounded-2xl shadow-md">
-        <h3 className="text-sm font-black uppercase tracking-wider flex items-center gap-2">
-          <span>🧾</span> Comprovantes Pendentes de Homologação
-        </h3>
-        <p className="text-[11px] text-blue-200 mt-1">
-          Ao homologar, o status do participante muda imediatamente para PAGO (com opção de registrar no mês anterior em caso de atraso).
+      <div className={`bg-gradient-to-r ${activeLotteryType === 'megasena' ? 'from-emerald-950 via-emerald-900 to-teal-900' : 'from-indigo-950 via-blue-900 to-indigo-900'} text-white p-4 rounded-2xl shadow-md`}>
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <h3 className="text-sm font-black uppercase tracking-wider flex items-center gap-2">
+            <span>🧾</span> Comprovantes Pendentes de Homologação
+          </h3>
+          <span className="text-[10px] font-black uppercase bg-white/15 border border-white/25 px-2.5 py-0.5 rounded-full">
+            {modalityLabel} • {activePoolLabel}
+          </span>
+        </div>
+        <p className="text-[11px] text-blue-100 mt-1">
+          Exibindo apenas comprovantes de <strong>{modalityLabel} ({activePoolLabel})</strong>. Ao homologar, o status muda para PAGO apenas neste bolão.
         </p>
       </div>
 
-      {receipts.length === 0 ? (
+      {visibleReceipts.length === 0 ? (
         <div className="bg-white rounded-2xl p-8 text-center text-gray-400 text-xs font-bold shadow-xs border">
-          Nenhum comprovante pendente no momento.
+          Nenhum comprovante pendente em {modalityLabel} ({activePoolLabel}) no momento.
         </div>
       ) : (
-        receipts.map((r, idx) => {
+        visibleReceipts.map((r, idx) => {
           const matched = findMatchingMember(r);
+          const matchedPoolStatus = getMemberStatusForReceipt(matched, r);
           return (
             <div key={r.id} className={`${idx % 2 === 1 ? 'bg-slate-100 border-slate-300' : 'bg-white border-gray-200'} p-4 rounded-2xl shadow-sm border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4`}>
               <div className="flex items-center gap-3 min-w-0">
@@ -540,11 +666,11 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
                     <p className="font-black text-sm text-gray-900 truncate">{r.name}</p>
                     {matched && (
                       <span className={`text-[10px] font-black px-2 py-0.5 rounded-full border ${
-                        matched.paymentStatus === 'Pago'
+                        matchedPoolStatus === 'Pago'
                           ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                           : 'bg-amber-50 text-amber-800 border-amber-300'
                       }`}>
-                        Status Atual: {matched.paymentStatus || 'Pendente'}
+                        Status ({modalityLabel}): {matchedPoolStatus}
                       </span>
                     )}
                   </div>

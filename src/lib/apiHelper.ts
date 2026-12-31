@@ -249,12 +249,41 @@ export async function fetchLotteryResultDirectly(
         }
 
         if (contestNum > 0) {
+          const prizeFields: Record<string, number> = {};
+          const rateioList = data.listaRateioPremio || data.premiacoes || data.rateio;
+          if (Array.isArray(rateioList)) {
+            for (const p of rateioList) {
+              const faixa = String(p.descricaoFaixa || p.descricao || p.faixa || '').toLowerCase();
+              const winners = Number(p.numeroDeGanhadores || p.ganhadores) || 0;
+              const amount = Number(p.valorPremio || p.valor) || 0;
+              if (isMega) {
+                if (faixa.includes('6') || faixa.includes('sena') || faixa.includes('1º')) {
+                  prizeFields.prize6Winners = winners;
+                  prizeFields.prize6Amount = amount;
+                } else if (faixa.includes('5') || faixa.includes('quina') || faixa.includes('2º')) {
+                  prizeFields.prize5Winners = winners;
+                  prizeFields.prize5Amount = amount;
+                } else if (faixa.includes('4') || faixa.includes('quadra') || faixa.includes('3º')) {
+                  prizeFields.prize4Winners = winners;
+                  prizeFields.prize4Amount = amount;
+                }
+              } else {
+                if (faixa.includes('15')) { prizeFields.prize15Winners = winners; prizeFields.prize15Amount = amount; }
+                else if (faixa.includes('14')) { prizeFields.prize14Winners = winners; prizeFields.prize14Amount = amount; }
+                else if (faixa.includes('13')) { prizeFields.prize13Winners = winners; prizeFields.prize13Amount = amount; }
+                else if (faixa.includes('12')) { prizeFields.prize12Winners = winners; prizeFields.prize12Amount = amount; }
+                else if (faixa.includes('11')) { prizeFields.prize11Winners = winners; prizeFields.prize11Amount = amount; }
+              }
+            }
+          }
+
           const formatted: LotteryResultData = {
             contest: contestNum,
             date: drawDate,
             numbers,
             accumulated: !!(data.acumulado || data.acumulou),
             nextEstimatedPrize: Number(data.valorEstimadoProximoConcurso || data.valorEstimado || data.valorAcumuladoProximoConcurso) || 0,
+            ...prizeFields,
             createdAt: new Date(),
             isManual: false
           };

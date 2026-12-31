@@ -1,19 +1,27 @@
 import { useState, useEffect } from 'react';
 import { collection, addDoc, serverTimestamp, updateDoc, doc, deleteDoc, getDoc, setDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
-import { usePool } from '../lib/PoolContext';
+import { usePool, Pool } from '../lib/PoolContext';
+import { useData } from '../lib/DataContext';
 import { useToast } from './NotificationManager';
 
 export default function PoolManager() {
-  const { pools } = usePool();
+  const { filteredPools, selectedModality, activePool, setActivePoolId, createPool, updatePool, deletePool } = usePool();
+  const { games, payments, members } = useData();
   const [showAddModal, setShowAddModal] = useState(false);
+  const [editingPool, setEditingPool] = useState<Pool | null>(null);
+  const [poolToDelete, setPoolToDelete] = useState<{ pool: Pool; linkedGames: number; linkedPayments: number; linkedMembers: number } | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const { addToast } = useToast();
 
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [type, setType] = useState<'monthly' | 'special' | 'daily'>('monthly');
-  const [lotteryType, setLotteryType] = useState<'lotofacil' | 'megasena'>('lotofacil');
+  const [lotteryType, setLotteryType] = useState<'lotofacil' | 'megasena'>(selectedModality);
+
+  useEffect(() => {
+    setLotteryType(selectedModality);
+  }, [selectedModality]);
 
   // Broadcast Notification State
   const [notifTitle, setNotifTitle] = useState('');
@@ -97,13 +105,11 @@ export default function PoolManager() {
 
     setIsSubmitting(true);
     try {
-      await addDoc(collection(db, 'pools'), {
+      await createPool({
         name,
         description,
         type,
-        lotteryType,
-        active: true,
-        createdAt: serverTimestamp()
+        lotteryType
       });
       addToast('Novo Bolão criado com sucesso!', 'success');
       setShowAddModal(false);
@@ -117,74 +123,179 @@ export default function PoolManager() {
     }
   };
 
-  const togglePoolActive = async (pool: any) => {
+  const openEditModal = (pool: Pool) => {
+    setEditingPool(pool);
+    setName(pool.name || '');
+    setDescription(pool.description || '');
+    setType(pool.type || 'monthly');
+    setLotteryType(pool.lotteryType === 'megasena' ? 'megasena' : 'lotofacil');
+  };
+
+  const handleUpdatePool = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPool || !name.trim()) return;
+    setIsSubmitting(true);
     try {
-      await updateDoc(doc(db, 'pools', pool.id), {
-        active: !pool.active
+      await updatePool(editingPool.id, {
+        name: name.trim(),
+        description: description.trim(),
+        type
       });
-      addToast(`Bolão ${!pool.active ? 'ativado' : 'desativado'}!`, 'success');
+      addToast('Bolão atualizado com sucesso!', 'success');
+      setEditingPool(null);
+      setName('');
+      setDescription('');
+    } catch (err) {
+      console.error(err);
+      addToast('Erro ao atualizar bolão.', 'error');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const togglePoolActive = async (pool: Pool) => {
+    try {
+      await updatePool(pool.id, { active: !pool.active });
+      addToast(`Bolão ${!pool.active ? 'ativado' : 'encerrado'}!`, 'success');
     } catch (err) {
       addToast('Erro ao atualizar status.', 'error');
     }
   };
 
+  const requestDeletePool = (pool: Pool) => {
+    const linkedGames = games.filter((g: any) => g.poolId === pool.id).length;
+    const linkedPayments = payments.filter((p: any) => p.poolId === pool.id).length;
+    const linkedMembers = members.filter((m: any) => {
+      const poolQuotas = m.poolQuotas;
+      return poolQuotas && typeof poolQuotas === 'object' && poolQuotas[pool.id] !== undefined;
+    }).length;
+    setPoolToDelete({ pool, linkedGames, linkedPayments, linkedMembers });
+  };
+
+  const handleConfirmDeletePool = async () => {
+    if (!poolToDelete) return;
+    const { pool, linkedGames, linkedPayments, linkedMembers } = poolToDelete;
+    if (linkedGames > 0 || linkedPayments > 0 || linkedMembers > 0) {
+      addToast('Este bolão possui registros vinculados. Encerre-o em vez de excluir.', 'warning');
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      await deletePool(pool.id);
+      addToast(`Bolão "${pool.name}" excluído com sucesso.`, 'success');
+      setPoolToDelete(null);
+    } catch (err) {
+      console.error(err);
+      addToast('Erro ao excluir bolão.', 'error');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const modalityLabel = selectedModality === 'megasena' ? 'Mega-Sena' : 'Lotofácil';
+
   return (
     <div className="space-y-4">
-      <div className="flex justify-between items-center">
+      <div className="flex justify-between items-center gap-2 flex-wrap">
         <h3 className="font-black text-gray-800 text-lg flex items-center gap-2">
-          <span>🏷️</span> Gerenciar Bolões Temáticos
+          <span>🏷️</span> Bolões · {modalityLabel}
         </h3>
         <button
-          onClick={() => setShowAddModal(true)}
+          onClick={() => {
+            setName('');
+            setDescription('');
+            setType('monthly');
+            setLotteryType(selectedModality);
+            setShowAddModal(true);
+          }}
           className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-4 py-2 rounded-xl transition shadow-md cursor-pointer"
         >
-          + Novo Bolão
+          + Novo Bolão ({modalityLabel})
         </button>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        {pools.map(pool => (
-          <div key={pool.id} className="bg-white border border-gray-200 p-4 rounded-2xl flex flex-col gap-3 shadow-sm">
-            <div className="flex justify-between items-start">
-              <div>
-                <h4 className="font-bold text-gray-800">{pool.name}</h4>
-                <p className="text-xs text-gray-500 line-clamp-2 mt-0.5">{pool.description || 'Sem descrição'}</p>
-                <div className="flex gap-1.5 mt-1.5">
-                   <span className={`text-[9px] px-2 py-0.5 rounded-full font-black uppercase ${
-                    pool.lotteryType === 'megasena' ? 'bg-emerald-100 text-emerald-700' : 'bg-purple-100 text-purple-700'
+      {filteredPools.length === 0 ? (
+        <div className="bg-gray-50 border border-dashed border-gray-300 p-6 rounded-2xl text-center text-xs text-gray-500">
+          Nenhum bolão cadastrado para {modalityLabel}.
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {filteredPools.map(pool => {
+            const isActiveSelection = activePool?.id === pool.id;
+            const isDefaultPool = pool.id === 'default_lotofacil_pool' || pool.id === 'default_megasena_pool';
+            return (
+              <div key={pool.id} className={`bg-white border p-4 rounded-2xl flex flex-col gap-3 shadow-sm ${isActiveSelection ? 'border-indigo-400 ring-1 ring-indigo-200' : 'border-gray-200'}`}>
+                <div className="flex justify-between items-start gap-2">
+                  <div>
+                    <h4 className="font-bold text-gray-800">{pool.name}</h4>
+                    <p className="text-xs text-gray-500 line-clamp-2 mt-0.5">{pool.description || 'Sem descrição'}</p>
+                    <div className="flex gap-1.5 mt-1.5 flex-wrap">
+                      <span className={`text-[9px] px-2 py-0.5 rounded-full font-black uppercase ${
+                        pool.lotteryType === 'megasena' ? 'bg-emerald-100 text-emerald-700' : 'bg-purple-100 text-purple-700'
+                      }`}>
+                        {pool.lotteryType === 'megasena' ? 'Mega-Sena' : 'Lotofácil'}
+                      </span>
+                      {isActiveSelection && (
+                        <span className="text-[9px] px-2 py-0.5 rounded-full font-black uppercase bg-indigo-100 text-indigo-700">
+                          Selecionado
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <span className={`text-[9px] px-2 py-0.5 rounded-full font-black uppercase ${
+                    pool.type === 'special' ? 'bg-amber-100 text-amber-700' : 'bg-blue-100 text-blue-700'
                   }`}>
-                    {pool.lotteryType === 'megasena' ? 'Mega-Sena' : 'Lotofácil'}
+                    {pool.type}
                   </span>
                 </div>
-              </div>
-              <span className={`text-[9px] px-2 py-0.5 rounded-full font-black uppercase ${
-                pool.type === 'special' ? 'bg-amber-100 text-amber-700' : 'bg-blue-100 text-blue-700'
-              }`}>
-                {pool.type}
-              </span>
-            </div>
 
-            <div className="flex items-center justify-between mt-auto pt-3 border-t border-gray-50">
-              <div className="flex items-center gap-2">
-                <span className={`w-2 h-2 rounded-full ${pool.active ? 'bg-emerald-500 animate-pulse' : 'bg-gray-300'}`}></span>
-                <span className="text-[10px] font-bold text-gray-600 uppercase">
-                  {pool.active ? 'Ativo e Aberto' : 'Encerrado'}
-                </span>
+                <div className="flex items-center justify-between gap-2 mt-auto pt-3 border-t border-gray-50 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <span className={`w-2 h-2 rounded-full ${pool.active ? 'bg-emerald-500 animate-pulse' : 'bg-gray-300'}`}></span>
+                    <span className="text-[10px] font-bold text-gray-600 uppercase">
+                      {pool.active ? 'Ativo' : 'Encerrado'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {!isActiveSelection && (
+                      <button
+                        onClick={() => setActivePoolId(pool.id)}
+                        className="text-[10px] font-black px-2.5 py-1 rounded-lg transition border border-indigo-200 text-indigo-700 hover:bg-indigo-50 cursor-pointer"
+                      >
+                        ATIVAR
+                      </button>
+                    )}
+                    <button
+                      onClick={() => openEditModal(pool)}
+                      className="text-[10px] font-black px-2.5 py-1 rounded-lg transition border border-gray-200 text-gray-700 hover:bg-gray-50 cursor-pointer"
+                    >
+                      EDITAR
+                    </button>
+                    <button
+                      onClick={() => togglePoolActive(pool)}
+                      className={`text-[10px] font-black px-2.5 py-1 rounded-lg transition border cursor-pointer ${
+                        pool.active
+                          ? 'text-amber-700 border-amber-200 hover:bg-amber-50'
+                          : 'text-emerald-600 border-emerald-200 hover:bg-emerald-50'
+                      }`}
+                    >
+                      {pool.active ? 'ENCERRAR' : 'REATIVAR'}
+                    </button>
+                    {!isDefaultPool && (
+                      <button
+                        onClick={() => requestDeletePool(pool)}
+                        className="text-[10px] font-black px-2.5 py-1 rounded-lg transition border border-red-200 text-red-600 hover:bg-red-50 cursor-pointer"
+                      >
+                        EXCLUIR
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
-              <button
-                onClick={() => togglePoolActive(pool)}
-                className={`text-[10px] font-black px-3 py-1 rounded-lg transition border cursor-pointer ${
-                  pool.active 
-                    ? 'text-red-600 border-red-100 hover:bg-red-50' 
-                    : 'text-emerald-600 border-emerald-100 hover:bg-emerald-50'
-                }`}
-              >
-                {pool.active ? 'ENCERRAR' : 'REATIVAR'}
-              </button>
-            </div>
-          </div>
-        ))}
-      </div>
+            );
+          })}
+        </div>
+      )}
 
       {showAddModal && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 z-[100]">
@@ -245,6 +356,109 @@ export default function PoolManager() {
                 {isSubmitting ? 'Criando...' : 'Confirmar Criação'}
               </button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {editingPool && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 z-[100]">
+          <div className="bg-white rounded-3xl w-full max-w-md overflow-hidden shadow-2xl animate-in zoom-in-95 duration-200">
+            <div className="bg-gray-900 p-5 text-white flex justify-between items-center">
+              <h3 className="font-black text-lg">Editar Bolão</h3>
+              <button onClick={() => setEditingPool(null)} className="text-white/70 hover:text-white transition cursor-pointer text-2xl">✕</button>
+            </div>
+            <form onSubmit={handleUpdatePool} className="p-6 space-y-4">
+              <div className="space-y-1">
+                <label className="text-xs font-black text-gray-400 uppercase">Nome do Bolão</label>
+                <input
+                  type="text"
+                  required
+                  className="w-full bg-gray-50 border-2 border-gray-100 rounded-xl px-4 py-2.5 font-bold text-gray-800 focus:border-indigo-500 focus:outline-none"
+                  value={name}
+                  onChange={e => setName(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-black text-gray-400 uppercase">Descrição</label>
+                <textarea
+                  className="w-full bg-gray-50 border-2 border-gray-100 rounded-xl px-4 py-2.5 font-medium text-gray-800 focus:border-indigo-500 focus:outline-none"
+                  value={description}
+                  onChange={e => setDescription(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-black text-gray-400 uppercase">Modalidade (bloqueada para preservar integridade)</label>
+                <div className="w-full bg-gray-100 border-2 border-gray-200 rounded-xl px-4 py-2.5 font-bold text-gray-600 text-sm">
+                  {editingPool.lotteryType === 'megasena' ? 'Mega-Sena (1-60)' : 'Lotofácil (1-25)'}
+                </div>
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-black text-gray-400 uppercase">Tipo de Bolão</label>
+                <select
+                  className="w-full bg-gray-50 border-2 border-gray-100 rounded-xl px-4 py-2.5 font-bold text-gray-800 focus:border-indigo-500 focus:outline-none"
+                  value={type}
+                  onChange={e => setType(e.target.value as any)}
+                >
+                  <option value="monthly">Mensal (Padrão)</option>
+                  <option value="special">Especial (Grandes Prêmios)</option>
+                  <option value="daily">Diário (Extra)</option>
+                </select>
+              </div>
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-black py-4 rounded-2xl shadow-lg transition active:scale-95 disabled:opacity-50 cursor-pointer"
+              >
+                {isSubmitting ? 'Salvando...' : 'Salvar Alterações'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {poolToDelete && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 z-[100]">
+          <div className="bg-white rounded-3xl w-full max-w-md overflow-hidden shadow-2xl animate-in zoom-in-95 duration-200">
+            <div className="bg-red-600 p-5 text-white flex justify-between items-center">
+              <h3 className="font-black text-lg">Confirmar Exclusão</h3>
+              <button onClick={() => setPoolToDelete(null)} className="text-white/80 hover:text-white transition cursor-pointer text-2xl">✕</button>
+            </div>
+            <div className="p-6 space-y-4">
+              <p className="text-sm text-gray-700">
+                Bolão: <strong>{poolToDelete.pool.name}</strong> ({poolToDelete.pool.lotteryType === 'megasena' ? 'Mega-Sena' : 'Lotofácil'})
+              </p>
+              <div className="bg-gray-50 border border-gray-200 rounded-xl p-3 text-xs space-y-1 text-gray-700">
+                <div>Apostas vinculadas: <strong>{poolToDelete.linkedGames}</strong></div>
+                <div>Pagamentos vinculados: <strong>{poolToDelete.linkedPayments}</strong></div>
+                <div>Participantes com cotas neste bolão: <strong>{poolToDelete.linkedMembers}</strong></div>
+              </div>
+              {(poolToDelete.linkedGames > 0 || poolToDelete.linkedPayments > 0 || poolToDelete.linkedMembers > 0) ? (
+                <div className="bg-amber-50 border border-amber-200 text-amber-900 text-xs p-3 rounded-xl font-semibold">
+                  Exclusão bloqueada para proteger o histórico. Encerre este bolão em vez de excluí-lo.
+                </div>
+              ) : (
+                <p className="text-xs text-red-700 font-semibold">
+                  Não há apostas, pagamentos nem cotas vinculados. Esta ação não pode ser desfeita.
+                </p>
+              )}
+              <div className="flex gap-2">
+                <button
+                  onClick={() => setPoolToDelete(null)}
+                  className="flex-1 bg-gray-100 hover:bg-gray-200 text-gray-800 font-bold py-3 rounded-xl text-xs cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                {(poolToDelete.linkedGames === 0 && poolToDelete.linkedPayments === 0 && poolToDelete.linkedMembers === 0) && (
+                  <button
+                    onClick={handleConfirmDeletePool}
+                    disabled={isSubmitting}
+                    className="flex-1 bg-red-600 hover:bg-red-700 text-white font-black py-3 rounded-xl text-xs disabled:opacity-50 cursor-pointer"
+                  >
+                    {isSubmitting ? 'Excluindo...' : 'Confirmar Exclusão'}
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}

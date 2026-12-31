@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { collection, query, where, onSnapshot, getDocs, orderBy, limit, doc, updateDoc } from 'firebase/firestore';
 import { Link } from 'react-router-dom';
 import { auth, db, isQuotaError } from '../lib/firebase';
@@ -14,15 +14,31 @@ import { usePool } from '../lib/PoolContext';
 import { useToast } from './NotificationManager';
 
 export default function UserProfile() {
-  const { isQuotaExceeded, setIsQuotaExceeded } = usePool();
-  const [payments, setPayments] = useState<any[]>([]);
+  const { activePool, selectedModality, isQuotaExceeded, setIsQuotaExceeded } = usePool();
+  const [allPayments, setAllPayments] = useState<any[]>([]);
   const [selectedReceipt, setSelectedReceipt] = useState<string | null>(null);
   const [userProfile, setUserProfile] = useState<any | null>(null);
-  const [games, setGames] = useState<any[]>([]);
-  const [latestResult, setLatestResult] = useState<any | null>(null);
-  const [savedResultsList, setSavedResultsList] = useState<any[]>([]);
-  const [totalPaidQuotas, setTotalPaidQuotas] = useState<number>(1);
+  const [allGames, setAllGames] = useState<any[]>([]);
+  const [lotofacilResults, setLotofacilResults] = useState<any[]>([]);
+  const [megasenaResults, setMegasenaResults] = useState<any[]>([]);
+  const [allMembersList, setAllMembersList] = useState<any[]>([]);
   const [showPixSection, setShowPixSection] = useState(false);
+
+  const activeLotteryType: 'lotofacil' | 'megasena' =
+    activePool?.lotteryType || (selectedModality === 'megasena' ? 'megasena' : 'lotofacil');
+  const activePoolId =
+    activePool?.id || (activeLotteryType === 'megasena' ? 'default_megasena_pool' : 'default_lotofacil_pool');
+  const isPrincipalLotofacilPool =
+    activeLotteryType === 'lotofacil' &&
+    (activePoolId === 'default_lotofacil_pool' || Boolean(activePool?.name?.toLowerCase().includes('principal')));
+  const modalityLabel = activeLotteryType === 'megasena' ? 'Mega-Sena' : 'Lotofácil';
+  const activePoolLabel = activePool?.name || `Bolão ${modalityLabel}`;
+
+  const isDocInActivePool = (item: any) => {
+    if (!item) return false;
+    if (item.poolId) return item.poolId === activePoolId;
+    return isPrincipalLotofacilPool && (!item.lotteryType || item.lotteryType === 'lotofacil');
+  };
   const [showThermometer, setShowThermometer] = useState(false);
   const [showReport, setShowReport] = useState(false);
 
@@ -109,7 +125,7 @@ export default function UserProfile() {
     // Escuta pagamentos do usuário
     const q = query(collection(db, 'payments'), where('userId', '==', activeUser.uid));
     const unsubPayments = onSnapshot(q, (snapshot) => {
-      setPayments(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+      setAllPayments(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
     }, err => {
       console.warn('Payments user snapshot error:', err);
       checkQuotaError(err);
@@ -121,7 +137,6 @@ export default function UserProfile() {
       if (docSnap.exists()) {
         const profileData: any = { id: docSnap.id, collectionName: 'users', ...docSnap.data() };
         setUserProfile(profileData);
-        setRequestQuotasVal(Number(profileData.quotas) || 1);
       } else {
         const memberRef = doc(db, 'members', activeUser.uid);
         getDocSnap(memberRef);
@@ -137,18 +152,17 @@ export default function UserProfile() {
         if (!snap.empty) {
           const profileData: any = { id: snap.docs[0].id, collectionName: 'members', ...snap.docs[0].data() };
           setUserProfile(profileData);
-          setRequestQuotasVal(Number(profileData.quotas) || 1);
         }
       } catch (err) {
         checkQuotaError(err);
       }
     };
 
-    // Escuta jogos para apurar prêmios
+    // Escuta jogos para apurar prêmios (filtrados posteriormente por bolão e modalidade)
     const loadGames = async () => {
       try {
         const snap = await getDocs(collection(db, 'games'));
-        setGames(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+        setAllGames(snap.docs.map(d => ({ id: d.id, ...d.data() })));
       } catch (err) {
         console.warn('Games load error:', err);
         checkQuotaError(err);
@@ -156,7 +170,7 @@ export default function UserProfile() {
     };
     loadGames();
 
-    // Carrega resultados uma vez
+    // Carrega resultados de Lotofácil e Mega-Sena separadamente (evita colisão de números de concurso)
     const loadResults = async () => {
       try {
         const [snapL, snapM] = await Promise.all([
@@ -164,18 +178,21 @@ export default function UserProfile() {
           getDocs(query(collection(db, 'megasena_results'), orderBy('createdAt', 'desc'), limit(150)))
         ]);
 
-        const listL = snapL.docs.map(d => {
-          const data = d.data();
-          return { id: d.id, contest: data.contest, ...data, lotteryType: 'lotofacil' };
-        });
-        const listM = snapM.docs.map(d => {
-          const data = d.data();
-          return { id: d.id, contest: data.contest, ...data, lotteryType: 'megasena' };
-        });
-        
-        const combined = [...listL, ...listM].sort((a, b) => Number(b.contest) - Number(a.contest));
-        savedResultsList && setSavedResultsList(combined);
-        if (listL.length > 0) setLatestResult(listL[0]);
+        const listL = snapL.docs
+          .map(d => {
+            const data = d.data();
+            return { id: d.id, contest: data.contest, ...data, lotteryType: 'lotofacil' };
+          })
+          .sort((a, b) => Number(b.contest) - Number(a.contest));
+        const listM = snapM.docs
+          .map(d => {
+            const data = d.data();
+            return { id: d.id, contest: data.contest, ...data, lotteryType: 'megasena' };
+          })
+          .sort((a, b) => Number(b.contest) - Number(a.contest));
+
+        setLotofacilResults(listL);
+        setMegasenaResults(listM);
       } catch (err) {
         console.warn('Results load error:', err);
         checkQuotaError(err);
@@ -183,7 +200,7 @@ export default function UserProfile() {
     };
     loadResults();
 
-    // Conta total de cotas ativas (Pagas)
+    // Carrega membros para calcular cotas pagas do bolão ativo
     const loadTotalQuotas = async () => {
       try {
         const [usersSnap, membersSnap] = await Promise.all([
@@ -197,21 +214,14 @@ export default function UserProfile() {
             list.push({ id: d.id, quotas: 1, ...data });
           }
         });
-        const paidCotas = list
-          .filter(m => m.paymentStatus === 'Pago' && m.approved !== false)
-          .reduce((sum, m) => sum + (Number(m.quotas) > 0 ? Number(m.quotas) : 1), 0);
-        setTotalPaidQuotas(paidCotas > 0 ? paidCotas : 1);
+        setAllMembersList(list);
       } catch (e: any) {
         console.warn('Failed to load total quotas, trying cached members:', e);
         checkQuotaError(e);
         try {
           const cached = localStorage.getItem('bolao_cache_members');
           if (cached) {
-            const list = JSON.parse(cached);
-            const paidCotas = list
-              .filter((m: any) => m.paymentStatus === 'Pago' && m.approved !== false)
-              .reduce((sum: number, m: any) => sum + (Number(m.quotas) > 0 ? Number(m.quotas) : 1), 0);
-            setTotalPaidQuotas(paidCotas > 0 ? paidCotas : 1);
+            setAllMembersList(JSON.parse(cached));
           }
         } catch (cacheErr) {
           console.error('Failed to parse cached members in loadTotalQuotas:', cacheErr);
@@ -226,16 +236,56 @@ export default function UserProfile() {
     };
   }, [activeUser?.uid]);
 
+  const payments = useMemo(() => {
+    return allPayments.filter(isDocInActivePool);
+  }, [allPayments, activePoolId, isPrincipalLotofacilPool]);
+
+  const games = useMemo(() => {
+    return allGames.filter((g: any) => {
+      const gameLotteryType = g.lotteryType === 'megasena' ? 'megasena' : 'lotofacil';
+      if (gameLotteryType !== activeLotteryType) return false;
+      if (g.poolId) return g.poolId === activePoolId;
+      return isPrincipalLotofacilPool;
+    });
+  }, [allGames, activeLotteryType, activePoolId, isPrincipalLotofacilPool]);
+
+  const activeResultsList = activeLotteryType === 'megasena' ? megasenaResults : lotofacilResults;
+  const latestResult = activeResultsList[0] || null;
+
+  const totalPaidQuotas = useMemo(() => {
+    const paidCotas = allMembersList
+      .filter(m => {
+        if (m.approved === false) return false;
+        const poolPayState = m.poolPaymentStatus?.[activePoolId];
+        const isPaidInPool = poolPayState && typeof poolPayState.paymentStatus === 'string'
+          ? poolPayState.paymentStatus === 'Pago'
+          : (isPrincipalLotofacilPool && m.paymentStatus === 'Pago');
+        return isPaidInPool;
+      })
+      .reduce((sum, m) => {
+        const pq = m.poolQuotas;
+        if (pq && Object.prototype.hasOwnProperty.call(pq, activePoolId)) {
+          const val = Number(pq[activePoolId]);
+          return sum + (Number.isFinite(val) && val > 0 ? val : 0);
+        }
+        if (isPrincipalLotofacilPool) {
+          return sum + (Number(m.quotas) > 0 ? Number(m.quotas) : 1);
+        }
+        return sum;
+      }, 0);
+    return paidCotas > 0 ? paidCotas : 1;
+  }, [allMembersList, activePoolId, isPrincipalLotofacilPool]);
+
   const totalPaid = payments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
-  // Calcula prêmios acumulados do bolão combinando resultados específicos de cada concurso
+  // Calcula prêmios acumulados do bolão ativo combinando apenas resultados da mesma modalidade
   const totalPrize = games.reduce((sum, g) => {
     const gNums = Array.isArray(g.numbers) ? g.numbers.map((n: any) => Number(n)) : [];
     const contestNumber = extractContestNumber(g.contest);
 
     let targetResult = latestResult;
     if (contestNumber) {
-      const found = savedResultsList.find(r => Number(r.contest) === contestNumber);
+      const found = activeResultsList.find(r => Number(r.contest) === contestNumber);
       if (found) targetResult = found;
     }
 
@@ -255,31 +305,69 @@ export default function UserProfile() {
 
     const pInfo = isPendingFuture
       ? { prizeAmount: 0 }
-      : calculateGamePrize(gNums, resDrawn, g.customPrize, targetResult);
+      : calculateGamePrize(
+          gNums,
+          resDrawn,
+          g.customPrize,
+          targetResult ? { ...targetResult, lotteryType: activeLotteryType } : { lotteryType: activeLotteryType }
+        );
 
     return sum + (pInfo?.prizeAmount || 0);
   }, 0);
 
-  const isUserPaid = userProfile?.paymentStatus === 'Pago';
-  const myQuotas = Number(userProfile?.quotas) > 0 ? Number(userProfile?.quotas) : 1;
+  const poolPayState = userProfile?.poolPaymentStatus?.[activePoolId];
+  const isUserPaid = poolPayState && typeof poolPayState.paymentStatus === 'string'
+    ? poolPayState.paymentStatus === 'Pago'
+    : (isPrincipalLotofacilPool && userProfile?.paymentStatus === 'Pago');
+
+  const myQuotas = useMemo(() => {
+    const pq = userProfile?.poolQuotas;
+    if (pq && Object.prototype.hasOwnProperty.call(pq, activePoolId)) {
+      const val = Number(pq[activePoolId]);
+      return Number.isFinite(val) && val >= 0 ? val : 0;
+    }
+    if (isPrincipalLotofacilPool) {
+      return Number(userProfile?.quotas) > 0 ? Number(userProfile.quotas) : 1;
+    }
+    return 0;
+  }, [userProfile, activePoolId, isPrincipalLotofacilPool]);
+
+  useEffect(() => {
+    setRequestQuotasVal(myQuotas > 0 ? myQuotas : 1);
+  }, [activePoolId, myQuotas]);
+
   const myMonthlyAmount = myQuotas * 20.00;
 
-  // Rateio proporcional: (Prêmio Total / Total de Cotas Pagas) * Minhas Cotas
-  const myPrizeShare = isUserPaid ? (myQuotas * (totalPrize / totalPaidQuotas)) : 0;
+  // Rateio proporcional do bolão ativo: (Prêmio Total do Bolão / Total de Cotas Pagas do Bolão) * Minhas Cotas no Bolão
+  const myPrizeShare = isUserPaid && myQuotas > 0 ? (myQuotas * (totalPrize / totalPaidQuotas)) : 0;
+
+  const activeQuotaRequest = useMemo(() => {
+    const scoped = userProfile?.poolQuotaRequests?.[activePoolId];
+    if (scoped) return scoped;
+    const legacy = userProfile?.quotaRequest;
+    if (!legacy) return null;
+    if (legacy.poolId) return legacy.poolId === activePoolId ? legacy : null;
+    return isPrincipalLotofacilPool ? legacy : null;
+  }, [userProfile, activePoolId, isPrincipalLotofacilPool]);
 
   const handleSendQuotaRequest = async () => {
     if (!activeUser?.uid || !userProfile?.id) return;
     setIsSubmittingQuotaRequest(true);
     try {
       const colName = userProfile.collectionName || 'users';
+      const requestObj = {
+        status: 'Pendente',
+        requestedQuotas: requestQuotasVal,
+        poolId: activePoolId,
+        lotteryType: activeLotteryType,
+        poolName: activePoolLabel,
+        createdAt: new Date().toISOString()
+      };
       await updateDoc(doc(db, colName, userProfile.id), {
-        quotaRequest: {
-          status: 'Pendente',
-          requestedQuotas: requestQuotasVal,
-          createdAt: new Date().toISOString()
-        }
+        [`poolQuotaRequests.${activePoolId}`]: requestObj,
+        ...(isPrincipalLotofacilPool ? { quotaRequest: requestObj } : {})
       });
-      addToast('Solicitação de alteração de cotas enviada ao administrador!', 'success');
+      addToast(`Solicitação de alteração de cotas (${modalityLabel}) enviada ao administrador!`, 'success');
     } catch (err) {
       console.error(err);
       addToast('Erro ao enviar solicitação de alteração de cotas.', 'error');
@@ -336,6 +424,9 @@ export default function UserProfile() {
               </span>
               <span className="bg-purple-100 text-purple-900 font-black text-[10px] px-2.5 py-0.5 rounded-full border border-purple-300 uppercase">
                 {userProfile?.role === 'counselor' ? '🛡️ Conselheiro' : '👥 Membro'}
+              </span>
+              <span className={`font-black text-[10px] px-2.5 py-0.5 rounded-full border uppercase ${activeLotteryType === 'megasena' ? 'bg-emerald-100 text-emerald-900 border-emerald-300' : 'bg-indigo-100 text-indigo-900 border-indigo-300'}`}>
+                {modalityLabel} • {activePoolLabel}
               </span>
             </div>
           </div>
@@ -408,10 +499,10 @@ export default function UserProfile() {
           </div>
         </div>
 
-        {userProfile?.quotaRequest && (
+        {activeQuotaRequest && (
           <div className="p-3 bg-amber-50 rounded-xl border border-amber-200 flex items-center justify-between text-xs animate-pulse-slow">
             <p className="text-amber-900 font-medium">
-              ⏳ <strong>Pedido em análise:</strong> Alterar para <strong>{userProfile.quotaRequest.requestedQuotas}</strong> cota(s) (Aguardando o Administrador aprovar)
+              ⏳ <strong>Pedido em análise ({modalityLabel}):</strong> Alterar para <strong>{activeQuotaRequest.requestedQuotas}</strong> cota(s) (Aguardando o Administrador aprovar)
             </p>
             <span className="bg-amber-100 text-amber-800 font-black text-[9px] px-2 py-0.5 rounded-full border border-amber-300 uppercase">
               Pendente
@@ -593,8 +684,11 @@ Bolão Lotofácil Gestor — Setembro de 2026`}
 
       {/* Histórico Individual de Pagamentos */}
       <div className="bg-white rounded-xl border border-gray-200 overflow-hidden shadow-xs">
-        <div className="p-3 bg-gray-50 border-b">
+        <div className="p-3 bg-gray-50 border-b flex items-center justify-between gap-2 flex-wrap">
           <h2 className="font-bold text-sm text-gray-800">Meus Pagamentos e Aportes</h2>
+          <span className={`text-[10px] font-black px-2 py-0.5 rounded-full border uppercase ${activeLotteryType === 'megasena' ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-purple-50 text-purple-800 border-purple-200'}`}>
+            {modalityLabel} • {activePoolLabel}
+          </span>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-xs sm:text-sm">

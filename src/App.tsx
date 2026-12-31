@@ -406,7 +406,7 @@ function WaitingForApprovalScreen({ user, userData, onSignOut }: { user: any, us
 }
 
 function Layout({ children, user, userData, isAdmin, onSignOut, onUpdateUserData }: { children: React.ReactNode, user: any, userData: any, isAdmin: boolean, onSignOut: () => void, onUpdateUserData?: (data: any) => void }) {
-  const { isQuotaExceeded, setIsQuotaExceeded, activePool } = usePool();
+  const { isQuotaExceeded, setIsQuotaExceeded, activePool, selectedModality, setSelectedModality } = usePool();
   const { can, isAdmin: permissionsIsAdmin, isSimulating, simulatedRole, setSimulatedRole } = usePermissions();
   const { pendingJoinRequests, pendingQuotaRequests, totalPendingCount } = usePendingRequests();
   const location = useLocation();
@@ -455,33 +455,28 @@ function Layout({ children, user, userData, isAdmin, onSignOut, onUpdateUserData
     };
   }, [navigate]);
   
-  const isMegaSena = activePool?.lotteryType === 'megasena';
+  const isMegaSena = selectedModality === 'megasena' || activePool?.lotteryType === 'megasena';
   const resultsCollection = isMegaSena ? 'megasena_results' : 'lotofacil_results';
-  const [currentContest, setCurrentContest] = useState<number | null>(() => {
+  const latestResultCacheKey = isMegaSena ? 'bolao_cache_megasena_latest_result' : 'bolao_cache_latest_result';
+
+  const readCachedHeaderContest = (mega: boolean): { contest: number | null; prize: number | null } => {
     try {
-      const cached = localStorage.getItem('bolao_cache_latest_result');
+      const key = mega ? 'bolao_cache_megasena_latest_result' : 'bolao_cache_latest_result';
+      const cached = localStorage.getItem(key);
       if (cached) {
         const parsed = JSON.parse(cached);
         const cNum = Number(parsed?.contest);
-        if (cNum > 0 && !parsed?.isSimulated) {
-          return cNum + 1;
-        }
+        return {
+          contest: (cNum > 0 && !parsed?.isSimulated) ? cNum + 1 : null,
+          prize: parsed?.nextEstimatedPrize ? Number(parsed.nextEstimatedPrize) : null
+        };
       }
     } catch {}
-    return null;
-  });
-  const [currentPrize, setCurrentPrize] = useState<number | null>(() => {
-    try {
-      const cached = localStorage.getItem('bolao_cache_latest_result');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (parsed?.nextEstimatedPrize) {
-          return Number(parsed.nextEstimatedPrize);
-        }
-      }
-    } catch {}
-    return null;
-  });
+    return { contest: null, prize: null };
+  };
+
+  const [currentContest, setCurrentContest] = useState<number | null>(() => readCachedHeaderContest(isMegaSena).contest);
+  const [currentPrize, setCurrentPrize] = useState<number | null>(() => readCachedHeaderContest(isMegaSena).prize);
   
   const [isEditingContest, setIsEditingContest] = useState(false);
   const [customContestInput, setCustomContestInput] = useState('');
@@ -716,24 +711,41 @@ function Layout({ children, user, userData, isAdmin, onSignOut, onUpdateUserData
     return () => window.removeEventListener('bolao_navigate_to', handleNavigateEvent);
   }, [navigate, user?.uid]);
 
+  // Ao alternar modalidade, redefine concurso e prêmio a partir do cache da modalidade selecionada
   useEffect(() => {
+    const cached = readCachedHeaderContest(isMegaSena);
+    setCurrentContest(cached.contest);
+    setCurrentPrize(cached.prize);
+  }, [isMegaSena]);
+
+  useEffect(() => {
+    let cancelled = false;
     const q = query(collection(db, resultsCollection), orderBy('createdAt', 'desc'), limit(1));
     const unsub = onSnapshot(q, (snapshot) => {
+      if (cancelled) return;
       if (!snapshot.empty) {
         const data = snapshot.docs[0].data();
         const cNum = Number(data.contest);
         if (cNum > 0) {
-          setCurrentContest(prev => Math.max(prev || 0, cNum + 1));
+          setCurrentContest(cNum + 1);
           if (data.nextEstimatedPrize) {
-            setCurrentPrize(data.nextEstimatedPrize);
+            setCurrentPrize(Number(data.nextEstimatedPrize));
+          } else {
+            setCurrentPrize(null);
           }
+          try {
+            localStorage.setItem(latestResultCacheKey, JSON.stringify({ ...data, contest: cNum }));
+          } catch {}
         }
       }
     }, err => {
       console.warn('Current contest header fetch error:', err);
     });
-    return unsub;
-  }, [resultsCollection]);
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [resultsCollection, latestResultCacheKey]);
 
   useEffect(() => {
     scheduleUpcomingDrawAlerts(isMegaSena ? 'megasena' : 'lotofacil');
@@ -742,19 +754,25 @@ function Layout({ children, user, userData, isAdmin, onSignOut, onUpdateUserData
   useEffect(() => {
     const handleResultSynced = (e: any) => {
       const res = e.detail;
-      if (res && res.contest > 0 && !isMegaSena) {
-        setCurrentContest(prev => Math.max(prev || 0, Number(res.contest) + 1));
-        if (res.nextEstimatedPrize) {
-          setCurrentPrize(Number(res.nextEstimatedPrize));
+      if (res && Number(res.contest) > 0) {
+        try {
+          localStorage.setItem('bolao_cache_latest_result', JSON.stringify(res));
+        } catch {}
+        if (!isMegaSena) {
+          setCurrentContest(Number(res.contest) + 1);
+          setCurrentPrize(res.nextEstimatedPrize ? Number(res.nextEstimatedPrize) : null);
         }
       }
     };
     const handleMegaResultSynced = (e: any) => {
       const res = e.detail;
-      if (res && res.contest > 0 && isMegaSena) {
-        setCurrentContest(prev => Math.max(prev || 0, Number(res.contest) + 1));
-        if (res.nextEstimatedPrize) {
-          setCurrentPrize(Number(res.nextEstimatedPrize));
+      if (res && Number(res.contest) > 0) {
+        try {
+          localStorage.setItem('bolao_cache_megasena_latest_result', JSON.stringify(res));
+        } catch {}
+        if (isMegaSena) {
+          setCurrentContest(Number(res.contest) + 1);
+          setCurrentPrize(res.nextEstimatedPrize ? Number(res.nextEstimatedPrize) : null);
         }
       }
     };
@@ -770,25 +788,13 @@ function Layout({ children, user, userData, isAdmin, onSignOut, onUpdateUserData
   const isHome = location.pathname === '/';
   const isChatPage = location.pathname === '/chat';
   
-  const latestCachedOfficialContest = (() => {
-    try {
-      const cached = localStorage.getItem('bolao_cache_latest_result');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        const cNum = Number(parsed?.contest);
-        if (cNum > 0 && !parsed?.isSimulated) {
-          return cNum + 1;
-        }
-      }
-    } catch {}
-    return 0;
-  })();
+  const latestCachedOfficialContest = readCachedHeaderContest(isMegaSena).contest || 0;
 
   const baseContest = Math.max(currentContest || 0, latestCachedOfficialContest || 0);
-  const displayContestNum = Math.max(
-    baseContest,
-    (activePool?.currentContest && activePool.currentContest >= baseContest) ? activePool.currentContest : baseContest
-  );
+  const activePoolMatchesModality = activePool?.lotteryType === (isMegaSena ? 'megasena' : 'lotofacil');
+  const displayContestNum = activePoolMatchesModality && activePool?.currentContest && activePool.currentContest >= baseContest
+    ? activePool.currentContest
+    : baseContest;
   const canManageMembers = can('members_edit');
 
   const handleSaveCustomContest = async () => {
@@ -1051,10 +1057,67 @@ function Layout({ children, user, userData, isAdmin, onSignOut, onUpdateUserData
         </div>
       )}
 
+      {/* Barra compacta de seleção de modalidade no Chat (acesso em qualquer tela) */}
+      {!hideHeader && isChatPage && (
+        <div className="bg-slate-900 border-b border-slate-800 py-1 px-2.5 shrink-0 z-40">
+          <div className="max-w-4xl mx-auto flex items-center justify-between gap-2">
+            <span className="text-[10px] font-bold text-slate-300 uppercase tracking-wider">Modalidade:</span>
+            <div className="flex items-center gap-1 bg-slate-800 p-0.5 rounded-lg border border-slate-700">
+              <button
+                onClick={() => setSelectedModality('lotofacil')}
+                className={`px-2.5 py-0.5 rounded-md text-[11px] font-black transition cursor-pointer flex items-center gap-1 ${
+                  selectedModality === 'lotofacil'
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'text-slate-300 hover:text-white hover:bg-slate-700'
+                }`}
+              >
+                <span>☘️</span> Lotofácil
+              </button>
+              <button
+                onClick={() => setSelectedModality('megasena')}
+                className={`px-2.5 py-0.5 rounded-md text-[11px] font-black transition cursor-pointer flex items-center gap-1 ${
+                  selectedModality === 'megasena'
+                    ? 'bg-blue-600 text-white shadow-sm'
+                    : 'text-slate-300 hover:text-white hover:bg-slate-700'
+                }`}
+              >
+                <span>🌟</span> Mega-Sena
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Sub-header com Concurso Vigente Sincronizado (oculto no Chat) */}
       {!hideHeader && !isChatPage && (
-        <div className="bg-emerald-50 border-b border-emerald-100 py-1.5 px-2.5 sm:px-4 text-xs font-semibold text-emerald-900 shadow-2xs w-full shrink-0 z-40">
-          <div className="max-w-4xl mx-auto flex items-center justify-between gap-1.5 sm:gap-2 flex-wrap">
+        <div className={`${isMegaSena ? 'bg-blue-50 border-blue-100 text-blue-900' : 'bg-emerald-50 border-emerald-100 text-emerald-900'} border-b py-1.5 px-2.5 sm:px-4 text-xs font-semibold shadow-2xs w-full shrink-0 z-40 transition-colors`}>
+          <div className="max-w-4xl mx-auto flex items-center justify-between gap-2 flex-wrap">
+            {/* Seletor de Modalidade */}
+            <div className={`flex items-center gap-1.5 bg-white p-1 rounded-xl border ${isMegaSena ? 'border-blue-200/80' : 'border-emerald-200/80'} shadow-2xs`}>
+              <button
+                onClick={() => setSelectedModality('lotofacil')}
+                className={`px-3 py-1 rounded-lg text-xs font-black transition cursor-pointer flex items-center gap-1.5 ${
+                  selectedModality === 'lotofacil'
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'text-gray-600 hover:text-gray-900 hover:bg-gray-100'
+                }`}
+                title="Alternar para Lotofácil"
+              >
+                <span>☘️</span> Lotofácil
+              </button>
+              <button
+                onClick={() => setSelectedModality('megasena')}
+                className={`px-3 py-1 rounded-lg text-xs font-black transition cursor-pointer flex items-center gap-1.5 ${
+                  selectedModality === 'megasena'
+                    ? 'bg-blue-600 text-white shadow-sm'
+                    : 'text-gray-600 hover:text-gray-900 hover:bg-gray-100'
+                }`}
+                title="Alternar para Mega-Sena"
+              >
+                <span>🌟</span> Mega-Sena
+              </button>
+            </div>
+
             <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap min-w-0">
               <span className="flex h-2 w-2 relative shrink-0">
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>

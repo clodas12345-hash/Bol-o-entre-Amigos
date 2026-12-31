@@ -67,7 +67,13 @@ export async function triggerNewContestNotification(contestNum: number) {
 /**
  * Handles automatic notifications for a published contest result.
  */
-export async function triggerResultNotification(contestNum: number, winningCount: number = 0, totalPrize: number = 0, highestHits: number = 0) {
+export async function triggerResultNotification(
+  contestNum: number,
+  winningCount: number = 0,
+  totalPrize: number = 0,
+  highestHits: number = 0,
+  lotteryType: 'lotofacil' | 'megasena' = 'lotofacil'
+) {
   if (!contestNum || contestNum <= 0) return;
 
   try {
@@ -83,8 +89,8 @@ export async function triggerResultNotification(contestNum: number, winningCount
       if (data.resultPublishedTemplate) resultPublishedTemplate = data.resultPublishedTemplate;
     }
 
-    // 2. Check if already notified for this result to prevent double alerts
-    const notifiedRef = doc(db, 'settings', 'notified_results');
+    // 2. Check if already notified for this result to prevent double alerts (scoped by lotteryType)
+    const notifiedRef = doc(db, 'settings', lotteryType === 'megasena' ? 'notified_results_megasena' : 'notified_results');
     const notifiedSnap = await getDoc(notifiedRef);
     let notifiedList: number[] = [];
     
@@ -92,9 +98,9 @@ export async function triggerResultNotification(contestNum: number, winningCount
       notifiedList = notifiedSnap.data().list || [];
     }
     
-    // Trava única por concurso (independente do valor) para impedir notificações repetidas
-    const prizeDocRef = doc(db, 'notifications', `prize_contest_${contestNum}`);
-    const prizeNotifiedKey = `bolao_prize_notified_contest_${contestNum}`;
+    // Trava única por modalidade + concurso (impede colisão Lotofácil vs Mega-Sena)
+    const prizeDocRef = doc(db, 'notifications', `prize_contest_${lotteryType}_${contestNum}`);
+    const prizeNotifiedKey = `bolao_prize_notified_contest_${lotteryType}_${contestNum}`;
     const alreadyNotifiedPrizeLocal = Boolean(localStorage.getItem(prizeNotifiedKey));
 
     if (winningCount > 0 && totalPrize > 0) {
@@ -134,6 +140,7 @@ export async function triggerResultNotification(contestNum: number, winningCount
         prizeDocRef,
         {
           userId: 'all',
+          lotteryType,
           title,
           message: formattedMsg,
           type: 'prize',
@@ -219,9 +226,12 @@ export async function checkAndNotifyWinningGamesForResult(
       }
     }
 
-    // Filtra os jogos que pertencem exclusivamente a este concurso e deduplica por dezenas
+    // Filtra os jogos que pertencem exclusivamente a esta modalidade + concurso e deduplica por dezenas
     const seenKeys = new Set<string>();
     const matchingGames = candidateGames.filter((g) => {
+      const gType: 'lotofacil' | 'megasena' = (g.lotteryType === 'megasena' || g.type === 'megasena' || g.poolId === 'default_megasena_pool') ? 'megasena' : 'lotofacil';
+      if (gType !== lotteryType) return false;
+
       const gContestNum = Number(g.contestNumber);
       const contestStr = String(g.contest || '');
       const match = contestStr.match(/#?(\d{4,5})/);
@@ -260,10 +270,10 @@ export async function checkAndNotifyWinningGamesForResult(
     }
 
     if (winningCount > 0 && totalPrize > 0) {
-      // Trava única por concurso compartilhada com GamesTable
-      const localKey = `bolao_prize_notified_contest_${contestNum}`;
+      // Trava única por modalidade e concurso compartilhada com GamesTable
+      const localKey = `bolao_prize_notified_contest_${lotteryType}_${contestNum}`;
       if (!localStorage.getItem(localKey)) {
-        await triggerResultNotification(contestNum, winningCount, totalPrize, highestHits);
+        await triggerResultNotification(contestNum, winningCount, totalPrize, highestHits, lotteryType);
       }
     }
   } catch (err) {

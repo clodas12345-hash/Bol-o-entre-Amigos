@@ -15,6 +15,7 @@ interface GameHistoryProps {
   games: any[];
   savedResultsList?: any[];
   members?: any[];
+  isMegaSena?: boolean;
   onClose?: () => void;
   onOpenNewGame?: () => void;
   onDeleteGame?: (id: string) => void;
@@ -86,6 +87,7 @@ export default function GameHistory({
   games,
   savedResultsList = [],
   members = [],
+  isMegaSena = false,
   onClose,
   onOpenNewGame,
   onDeleteGame,
@@ -243,16 +245,17 @@ export default function GameHistory({
       const savedPrize = Number(game.prizeAmount || game.customPrize || game.prize || game.resultPdfPrizeAmount || 0);
       const savedHits = Number(game.hits || game.resultPdfHitsCount || 0);
 
+      const gameIsMega = game.lotteryType === 'megasena' || game.type === 'megasena' || game.poolId === 'default_megasena_pool' || isMegaSena;
       const prizeInfo = targetResult && targetResult.numbers?.length > 0
         ? calculateGamePrize(gameNumbers, resDrawn, game.customPrize ?? (savedPrize > 0 ? savedPrize : undefined), targetResult)
         : (savedPrize > 0
             ? {
-                hits: savedHits || 11,
+                hits: savedHits || (gameIsMega ? 4 : 11),
                 prizeAmount: savedPrize,
                 isWinner: true,
                 badgeColor: 'bg-emerald-600 text-white font-black shadow-xs',
-                hitsText: `${savedHits || 11} Acertos`,
-                statusText: `🎉 ${savedHits || 11} Acertos (R$ ${savedPrize.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`,
+                hitsText: `${savedHits || (gameIsMega ? 4 : 11)} Acertos`,
+                statusText: `🎉 ${savedHits || (gameIsMega ? 4 : 11)} Acertos (R$ ${savedPrize.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`,
                 matchedNumbers: [],
                 missedGameNumbers: gameNumbers,
                 missingDrawnNumbers: []
@@ -452,7 +455,8 @@ export default function GameHistory({
 
       const grp = map.get(key)!;
       grp.games.push(game);
-      grp.totalCost += getCorrectGameCost(game, false);
+      const gameIsMega = game.lotteryType === 'megasena' || game.type === 'megasena' || game.poolId === 'default_megasena_pool' || isMegaSena;
+      grp.totalCost += getCorrectGameCost(game, gameIsMega);
       grp.totalPrize += Number(game.prizeInfo.prizeAmount) || 0;
       if (game.prizeInfo.isWinner) grp.winningGamesCount++;
     });

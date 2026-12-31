@@ -98,9 +98,10 @@ export default function NewGameModal({
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const { addToast } = useToast();
-  const { pools, activePool, setIsQuotaExceeded } = usePool();
+  const { pools, activePool, selectedModality, setIsQuotaExceeded } = usePool();
   const { games } = useData();
 
+  const modalityPools = pools.filter(p => (p.lotteryType || 'lotofacil') === selectedModality);
   const [selectedPoolId, setSelectedPoolId] = useState<string>(activePool?.id || '');
 
   useEffect(() => {
@@ -108,13 +109,17 @@ export default function NewGameModal({
   }, [initialMode]);
 
   useEffect(() => {
-    if (activePool?.id && !selectedPoolId) {
-      setSelectedPoolId(activePool.id);
+    if (activePool?.id) {
+      const stillMatches = modalityPools.some(p => p.id === selectedPoolId);
+      if (!selectedPoolId || !stillMatches) {
+        setSelectedPoolId(activePool.id);
+      }
     }
-  }, [activePool?.id, selectedPoolId]);
+  }, [activePool?.id, selectedModality]);
 
-  const currentPool = pools.find(p => p.id === selectedPoolId) || activePool;
-  const isMegaSena = currentPool?.lotteryType === 'megasena';
+  const currentPool = modalityPools.find(p => p.id === selectedPoolId) || activePool;
+  const isMegaSena = (currentPool?.lotteryType || selectedModality) === 'megasena';
+  const currentLotteryType: 'lotofacil' | 'megasena' = isMegaSena ? 'megasena' : 'lotofacil';
   const stats = isMegaSena ? MEGASENA_STATS : LOTOFACIL_STATS;
   const prices = isMegaSena ? MEGASENA_PRICES : LOTOFACIL_PRICES;
 
@@ -124,7 +129,7 @@ export default function NewGameModal({
   const frameCount = selectedNumbers.filter(n => FRAME_NUMBERS.includes(n)).length;
   const sumTotal = selectedNumbers.reduce((acc, curr) => acc + curr, 0);
 
-  const unitPrice = prices[selectedNumbers.length] || (isMegaSena ? 5.00 : 3.50);
+  const unitPrice = prices[selectedNumbers.length] || (isMegaSena ? 6.00 : 3.50);
   const totalCalculatedCost = isTeimosinha ? unitPrice * teimosinhaCount : unitPrice;
 
   const toggleNumber = (num: number) => {
@@ -160,6 +165,33 @@ export default function NewGameModal({
   };
 
   const handleGenerateBalancedGame = () => {
+    if (isMegaSena) {
+      const odds = Array.from({ length: 60 }, (_, i) => i + 1).filter(n => n % 2 !== 0);
+      const evens = Array.from({ length: 60 }, (_, i) => i + 1).filter(n => n % 2 === 0);
+      let bestGame: number[] = [];
+      let attempts = 0;
+
+      while (attempts < 200) {
+        attempts++;
+        const candidate = [
+          ...[...odds].sort(() => 0.5 - Math.random()).slice(0, 3),
+          ...[...evens].sort(() => 0.5 - Math.random()).slice(0, 3)
+        ].sort((a, b) => a - b);
+        const lowCount = candidate.filter(n => n <= 30).length;
+        const sum = candidate.reduce((acc, curr) => acc + curr, 0);
+        if (lowCount >= 2 && lowCount <= 4 && sum >= 140 && sum <= 225) {
+          bestGame = candidate;
+          break;
+        }
+        if (bestGame.length === 0) bestGame = candidate;
+      }
+
+      setSelectedNumbers(bestGame);
+      setIsNumbersExpanded(true);
+      addToast('Jogo balanceado da Mega-Sena gerado (3 Ímpares / 3 Pares, 01 a 60).', 'info');
+      return;
+    }
+
     const odds = [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25];
     const evens = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24];
 
@@ -206,7 +238,7 @@ export default function NewGameModal({
       return;
     }
 
-    const validation = validateGameSchema({ numbers: selectedNumbers });
+    const validation = validateGameSchema({ numbers: selectedNumbers, lotteryType: currentLotteryType }, currentLotteryType);
     if (!validation.isValid) {
       addToast(validation.error || 'Jogo inválido.', 'error');
       return;
@@ -215,8 +247,8 @@ export default function NewGameModal({
     setIsSubmitting(true);
     setSubmitError(null);
     try {
-      const targetPoolId = selectedPoolId || activePool?.id || 'default_lotofacil_pool';
-      const existingSigs = await getExistingSignatures(targetPoolId);
+      const targetPoolId = selectedPoolId || activePool?.id || (isMegaSena ? 'default_megasena_pool' : 'default_lotofacil_pool');
+      const existingSigs = await getExistingSignatures(targetPoolId, currentLotteryType);
 
       const receiptURL = null;
       let parsedDate = parseDateSafely(gameDate);
@@ -237,7 +269,7 @@ export default function NewGameModal({
         ? formatDateToMonthRef(parsedDate)
         : (monthRef.trim() || formatDateToMonthRef(parsedDate));
 
-      const unitTotal = prices[selectedNumbers.length] || (isMegaSena ? 5.00 : 3.50);
+      const unitTotal = prices[selectedNumbers.length] || (isMegaSena ? 6.00 : 3.50);
       const numbersKey = [...selectedNumbers].sort((a, b) => a - b).join('-');
 
       const gamesToSave: any[] = [];
@@ -271,6 +303,7 @@ export default function NewGameModal({
             savedCount++;
             gamesToSave.push({
               poolId: targetPoolId,
+              lotteryType: currentLotteryType,
               numbers: selectedNumbers,
               numbersKey,
               contest: `Concurso #${currentContestNum} (Teimosinha ${i + 1}/${teimosinhaCount})`,
@@ -306,6 +339,7 @@ export default function NewGameModal({
           savedCount++;
           gamesToSave.push({
             poolId: targetPoolId,
+            lotteryType: currentLotteryType,
             numbers: selectedNumbers,
             numbersKey,
             contest: contestLabel,
@@ -477,7 +511,7 @@ export default function NewGameModal({
                   onChange={(e) => setSelectedPoolId(e.target.value)}
                   className="w-full border border-slate-300 bg-white rounded-xl p-2.5 text-xs font-semibold text-slate-900 focus:outline-purple-600"
                 >
-                  {pools.map((p) => (
+                  {modalityPools.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name} ({p.lotteryType === 'megasena' ? 'Mega-Sena' : 'Lotofácil'})
                     </option>

@@ -311,15 +311,26 @@ const extractSignaturesAndRecentHashes = (
   return { signatures, recentHashes: Array.from(recentHashesMap.values()) };
 };
 
-export const getExistingSignatures = async (_poolId?: string): Promise<Set<string>> => {
+export const getExistingSignatures = async (
+  poolId?: string,
+  lotteryType?: 'lotofacil' | 'megasena'
+): Promise<Set<string>> => {
+  const filterDoc = (data: any) => {
+    const docType: 'lotofacil' | 'megasena' = (data.lotteryType === 'megasena' || data.type === 'megasena') ? 'megasena' : 'lotofacil';
+    if (lotteryType && docType !== lotteryType) return false;
+    if (poolId && data.poolId && data.poolId !== poolId) return false;
+    if (poolId && !data.poolId && lotteryType === 'megasena') return false;
+    return true;
+  };
   if (isAIStudioPreview) {
-    const sandboxGames = getPreviewSandboxGames();
+    const sandboxGames = getPreviewSandboxGames().filter(filterDoc);
     return extractSignaturesAndRecentHashes(sandboxGames.map((g) => ({ data: () => g }))).signatures;
   }
   try {
     const q = query(collection(db, 'games'), limit(10000));
     const snap = await withTimeout(getDocs(q), FIRESTORE_READ_TIMEOUT_MS, 'leitura de assinaturas');
-    return extractSignaturesAndRecentHashes(snap.docs).signatures;
+    const filteredDocs = snap.docs.filter(d => filterDoc(d.data()));
+    return extractSignaturesAndRecentHashes(filteredDocs).signatures;
   } catch (err) {
     console.warn('Aviso: Não foi possível obter histórico de duplicatas prévio:', err);
     return new Set<string>();
@@ -436,19 +447,34 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
     writeStoredProcessedReceipts(Array.from(uniqueRecords.values()));
   }, [syncProcessedStoreFromRecords]);
 
-  const loadBatchSignaturesAndHashes = useCallback(async (_poolId?: string, forceRefresh = false): Promise<Set<string>> => {
-    const cacheKey = '__all__';
+  const loadBatchSignaturesAndHashes = useCallback(async (
+    poolId?: string,
+    lotteryType: 'lotofacil' | 'megasena' = 'lotofacil',
+    forceRefresh = false
+  ): Promise<Set<string>> => {
+    const cacheKey = `${lotteryType}::${poolId || 'default'}`;
     if (!forceRefresh && signaturesCacheRef.current.has(cacheKey)) {
       syncProcessedStoreFromRecords([]);
       return signaturesCacheRef.current.get(cacheKey)!;
     }
 
+    const filterDoc = (data: any) => {
+      const docType: 'lotofacil' | 'megasena' = (data.lotteryType === 'megasena' || data.type === 'megasena') ? 'megasena' : 'lotofacil';
+      if (docType !== lotteryType) return false;
+      if (poolId && data.poolId && data.poolId !== poolId) return false;
+      if (poolId && !data.poolId && lotteryType === 'megasena') return false;
+      return true;
+    };
+
     if (isAIStudioPreview) {
       const sandboxGames = getPreviewSandboxGames();
       const { signatures, recentHashes } = extractSignaturesAndRecentHashes(
+        sandboxGames.filter(filterDoc).map((g) => ({ data: () => g }))
+      );
+      const { recentHashes: allHashes } = extractSignaturesAndRecentHashes(
         sandboxGames.map((g) => ({ data: () => g }))
       );
-      syncProcessedStoreFromRecords(recentHashes);
+      syncProcessedStoreFromRecords([...recentHashes, ...allHashes]);
       signaturesCacheRef.current.set(cacheKey, signatures);
       return signatures;
     }
@@ -456,8 +482,10 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
     try {
       const q = query(collection(db, 'games'), limit(10000));
       const snap = await withTimeout(getDocs(q), FIRESTORE_READ_TIMEOUT_MS, 'consulta de jogos existentes');
-      const { signatures, recentHashes } = extractSignaturesAndRecentHashes(snap.docs);
-      syncProcessedStoreFromRecords(recentHashes);
+      const filteredDocs = snap.docs.filter(d => filterDoc(d.data()));
+      const { signatures } = extractSignaturesAndRecentHashes(filteredDocs);
+      const { recentHashes: allHashes } = extractSignaturesAndRecentHashes(snap.docs);
+      syncProcessedStoreFromRecords(allHashes);
       signaturesCacheRef.current.set(cacheKey, signatures);
       return signatures;
     } catch (err) {
@@ -486,13 +514,15 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
     const { poolId, contest, gameDate, monthRef, isTeimosinha, teimosinhaCount } = options;
     const startTime = Date.now();
     const currentPool = poolsRef.current.find(p => p.id === poolId);
-    const isMegaSena = currentPool?.lotteryType === 'megasena';
-    const prices = isMegaSena ? MEGASENA_PRICES : LOTOFACIL_PRICES;
+    let effectivePoolId = poolId;
+    let isMegaSena = currentPool?.lotteryType === 'megasena' || poolId === 'default_megasena_pool';
+    let currentLotteryType: 'lotofacil' | 'megasena' = isMegaSena ? 'megasena' : 'lotofacil';
+    let prices = isMegaSena ? MEGASENA_PRICES : LOTOFACIL_PRICES;
     const reservedHashes: string[] = [];
     const attemptLabel = `tentativa ${attempt}/${maxAttempts}`;
 
     try {
-      const existingSigs = await loadBatchSignaturesAndHashes(poolId);
+      let existingSigs = await loadBatchSignaturesAndHashes(effectivePoolId, currentLotteryType);
 
       // Reutiliza imagem já comprimida em retentativas para economizar CPU/memória no APK
       let prepared = preparedImagesRef.current.get(itemId);
@@ -665,12 +695,48 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         return { outcome: 'error', error: { ...configErr, retryable: false } };
       }
 
+      // Auto-detecção da modalidade do bilhete (Lotofácil vs Mega-Sena) antes de chamar o OCR específico
+      updateItem(itemId, {
+        status: 'ocr',
+        progress: 50,
+        message: `Identificando modalidade do bilhete (${attemptLabel})...`
+      });
+      try {
+        const detectRes = await safeFetchJson<any>(
+          getApiUrl('/api/ocr/detect-modality'),
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ images: [compressed] })
+          },
+          10000
+        );
+        const detected = detectRes?.success && detectRes?.data?.modality;
+        if (detected === 'megasena' || detected === 'lotofacil') {
+          if (detected !== currentLotteryType) {
+            currentLotteryType = detected;
+            isMegaSena = detected === 'megasena';
+            prices = isMegaSena ? MEGASENA_PRICES : LOTOFACIL_PRICES;
+            const matchingPool = poolsRef.current.find(p => p.lotteryType === detected);
+            effectivePoolId = matchingPool?.id || (isMegaSena ? 'default_megasena_pool' : 'default_lotofacil_pool');
+            existingSigs = await loadBatchSignaturesAndHashes(effectivePoolId, currentLotteryType);
+            addToast(
+              `🔍 Bilhete identificado automaticamente como ${isMegaSena ? 'Mega-Sena' : 'Lotofácil'}. Salvando na modalidade correta!`,
+              'info'
+            );
+          }
+        }
+      } catch (detectErr) {
+        console.warn('[UploadQueue] Detecção automática de modalidade indisponível, mantendo modalidade ativa:', detectErr);
+      }
+
       // OCR executado exclusivamente no backend (GEMINI_API_KEY nunca fica exposta no cliente/Firestore)
-      const apiUrl = getApiUrl('/api/lotofacil/ocr-receipt');
+      const ocrEndpoint = isMegaSena ? '/api/megasena/ocr-receipt' : '/api/lotofacil/ocr-receipt';
+      const apiUrl = getApiUrl(ocrEndpoint);
       updateItem(itemId, {
         status: 'ocr',
         progress: 60,
-        message: `Analisando no servidor (${attemptLabel})...`
+        message: `Analisando bilhete ${isMegaSena ? 'Mega-Sena' : 'Lotofácil'} no servidor (${attemptLabel})...`
       });
       fetchRes = await safeFetchJson<any>(
         apiUrl,
@@ -780,7 +846,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       for (let i = 0; i < validGames.length; i++) {
         const gameNums = validGames[i];
         const numbersKey = gameNums.join('-');
-        const unitTotal = prices[gameNums.length] || (isMegaSena ? 5.0 : 3.5);
+        const unitTotal = prices[gameNums.length] || (isMegaSena ? 6.0 : 3.5);
         const gameLabel = validGames.length > 1 ? ` (Jogo ${i + 1})` : '';
 
         if (isTeim && startContestNum > 0) {
@@ -799,7 +865,8 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
             } else {
               const sig = `contest::${currentContestNum}::${numbersKey}`;
               const payload = {
-                poolId,
+                poolId: effectivePoolId,
+                lotteryType: currentLotteryType,
                 numbers: gameNums,
                 numbersKey,
                 contest: `Concurso #${currentContestNum}${gameLabel} (Teimosinha ${k + 1}/${teimCount})`,
@@ -845,7 +912,8 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
           } else {
             const sig = startContestNum > 0 ? `contest::${startContestNum}::${numbersKey}` : `date::${dateStr}::${numbersKey}`;
             const payload = {
-              poolId,
+              poolId: effectivePoolId,
+              lotteryType: currentLotteryType,
               numbers: gameNums,
               numbersKey,
               contest: contestLabel,
@@ -890,8 +958,8 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         await withTimeout(batch.commit(), FIRESTORE_WRITE_TIMEOUT_MS, 'gravação de apostas no Firestore');
       }
 
-      // Garante que as assinaturas salvas também reflitam no cache global de duplicatas
-      const cacheKey = '__all__';
+      // Garante que as assinaturas salvas também reflitam no cache de duplicatas da modalidade/bolão
+      const cacheKey = `${currentLotteryType}::${effectivePoolId || 'default'}`;
       const cachedSet = signaturesCacheRef.current.get(cacheKey);
       if (cachedSet) {
         newSigsToAdd.forEach(s => cachedSet.add(s));

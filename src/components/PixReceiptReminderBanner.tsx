@@ -29,7 +29,7 @@ interface PixReceiptReminderBannerProps {
 const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
 
 export default function PixReceiptReminderBanner({ user, userData }: PixReceiptReminderBannerProps) {
-  const { activePool } = usePool();
+  const { activePool, selectedModality } = usePool();
   const { addToast } = useToast();
 
   const [pendingReceipts, setPendingReceipts] = useState<any[]>([]);
@@ -40,6 +40,21 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
 
   const activeUid = user?.uid || userData?.id || '';
   const activeContest = activePool?.currentContest || null;
+  const activeLotteryType: 'lotofacil' | 'megasena' =
+    activePool?.lotteryType || (selectedModality === 'megasena' ? 'megasena' : 'lotofacil');
+  const activePoolId =
+    activePool?.id || (activeLotteryType === 'megasena' ? 'default_megasena_pool' : 'default_lotofacil_pool');
+  const isPrincipalLotofacilPool =
+    activeLotteryType === 'lotofacil' &&
+    (activePoolId === 'default_lotofacil_pool' || Boolean(activePool?.name?.toLowerCase().includes('principal')));
+  const modalityLabel = activeLotteryType === 'megasena' ? 'Mega-Sena' : 'Lotofácil';
+  const activePoolLabel = activePool?.name || `Bolão ${modalityLabel}`;
+
+  const isDocInActivePool = (item: any) => {
+    if (!item) return false;
+    if (item.poolId) return item.poolId === activePoolId;
+    return isPrincipalLotofacilPool && (!item.lotteryType || item.lotteryType === 'lotofacil');
+  };
   const currentMonthStr = useMemo(() => {
     const d = new Date();
     const m = String(d.getMonth() + 1).padStart(2, '0');
@@ -67,10 +82,32 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
     );
   }, [liveMemberDoc, userData, user]);
 
+  const hasExplicitPoolQuotas = useMemo(() => {
+    const livePQ = liveMemberDoc?.poolQuotas;
+    const dataPQ = userData?.poolQuotas;
+    return Boolean(
+      (livePQ && Object.prototype.hasOwnProperty.call(livePQ, activePoolId)) ||
+      (dataPQ && Object.prototype.hasOwnProperty.call(dataPQ, activePoolId))
+    );
+  }, [liveMemberDoc?.poolQuotas, userData?.poolQuotas, activePoolId]);
+
   const quotasCount = useMemo(() => {
-    const q = Number(liveMemberDoc?.quotas ?? userData?.quotas ?? 1);
-    return q > 0 ? q : 1;
-  }, [liveMemberDoc?.quotas, userData?.quotas]);
+    const livePQ = liveMemberDoc?.poolQuotas;
+    if (livePQ && Object.prototype.hasOwnProperty.call(livePQ, activePoolId)) {
+      const q = Number(livePQ[activePoolId]);
+      return Number.isFinite(q) && q >= 0 ? q : 0;
+    }
+    const dataPQ = userData?.poolQuotas;
+    if (dataPQ && Object.prototype.hasOwnProperty.call(dataPQ, activePoolId)) {
+      const q = Number(dataPQ[activePoolId]);
+      return Number.isFinite(q) && q >= 0 ? q : 0;
+    }
+    if (isPrincipalLotofacilPool) {
+      const q = Number(liveMemberDoc?.quotas ?? userData?.quotas ?? 1);
+      return q > 0 ? q : 1;
+    }
+    return 0;
+  }, [liveMemberDoc?.poolQuotas, liveMemberDoc?.quotas, userData?.poolQuotas, userData?.quotas, activePoolId, isPrincipalLotofacilPool]);
 
   const totalQuotaAmount = quotasCount * 20;
 
@@ -131,12 +168,13 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
     };
   }, [activeUid]);
 
-  // Verifica se já enviou comprovante em análise para o concurso vigente / mês atual
+  // Verifica se já enviou comprovante em análise para o bolão/modalidade ativo
   const matchingPendingReceipt = useMemo(() => {
     const normUserPhone = normalizeBrazilianPhoneDigits(userPhone);
     const cleanUserName = userName.trim().toLowerCase();
 
     return pendingReceipts.find((r) => {
+      if (!isDocInActivePool(r)) return false;
       if (r.userId && r.userId === activeUid) return true;
       const normReceiptPhone = normalizeBrazilianPhoneDigits(r.phone || '');
       if (normUserPhone && normReceiptPhone && normUserPhone === normReceiptPhone) {
@@ -148,17 +186,41 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
       }
       return false;
     });
-  }, [pendingReceipts, activeUid, userPhone, userName]);
+  }, [pendingReceipts, activeUid, userPhone, userName, activePoolId, isPrincipalLotofacilPool]);
 
-  // Determina o status de pagamento do usuário no concurso/ciclo vigente
-  const paymentState = useMemo<'paid' | 'under_review' | 'pending'>(() => {
-    const statusField = liveMemberDoc?.paymentStatus || userData?.paymentStatus;
+  const poolUserPayments = useMemo(() => {
+    return userPayments.filter(isDocInActivePool);
+  }, [userPayments, activePoolId, isPrincipalLotofacilPool]);
+
+  // Se o participante não está inscrito em um bolão secundário/Mega-Sena (0 cotas, sem recibo e sem pagamento), não exibe alerta indevido
+  const isEnrolledInActivePool =
+    isPrincipalLotofacilPool ||
+    (hasExplicitPoolQuotas && quotasCount > 0) ||
+    Boolean(liveMemberDoc?.poolPaymentStatus?.[activePoolId] || userData?.poolPaymentStatus?.[activePoolId]) ||
+    Boolean(matchingPendingReceipt) ||
+    poolUserPayments.length > 0;
+
+  // Determina o status de pagamento do usuário no bolão/modalidade ativo
+  const paymentState = useMemo<'paid' | 'under_review' | 'pending' | 'not_enrolled'>(() => {
+    if (!isEnrolledInActivePool) {
+      return 'not_enrolled';
+    }
+
+    const poolPayState =
+      liveMemberDoc?.poolPaymentStatus?.[activePoolId] ||
+      userData?.poolPaymentStatus?.[activePoolId];
+    const statusField =
+      poolPayState && typeof poolPayState.paymentStatus === 'string'
+        ? poolPayState.paymentStatus
+        : isPrincipalLotofacilPool
+          ? (liveMemberDoc?.paymentStatus || userData?.paymentStatus)
+          : undefined;
     if (statusField === 'Pago') {
       return 'paid';
     }
 
-    // Verifica se há pagamento registrado para o mês vigente ou concurso vigente
-    const hasCurrentPayment = userPayments.some((p) => {
+    // Verifica se há pagamento registrado para o mês vigente ou concurso vigente neste bolão
+    const hasCurrentPayment = poolUserPayments.some((p) => {
       if (activeContest && Number(p.contestNumber) === Number(activeContest)) return true;
       if (p.month && String(p.month).trim() === currentMonthStr) return true;
       return false;
@@ -173,28 +235,43 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
     }
 
     return 'pending';
-  }, [liveMemberDoc?.paymentStatus, userData?.paymentStatus, userPayments, activeContest, currentMonthStr, matchingPendingReceipt]);
+  }, [
+    isEnrolledInActivePool,
+    liveMemberDoc?.poolPaymentStatus,
+    liveMemberDoc?.paymentStatus,
+    userData?.poolPaymentStatus,
+    userData?.paymentStatus,
+    poolUserPayments,
+    activeContest,
+    currentMonthStr,
+    matchingPendingReceipt,
+    activePoolId,
+    isPrincipalLotofacilPool
+  ]);
 
-  // Sincroniza notificações a cada 3 dias caso o pagamento esteja pendente
+  // Sincroniza notificações a cada 3 dias caso o pagamento esteja pendente neste bolão
   useEffect(() => {
     if (!activeUid) return;
 
     const isPending = paymentState === 'pending';
+    const reminderScopeKey = isPrincipalLotofacilPool ? activeUid : `${activeUid}_${activePoolId}`;
 
-    // 1. Agenda ou cancela os alarmes nativos para +3, +6, +9 e +12 dias no Android
-    syncPendingPaymentThreeDayReminders(
-      isPending,
-      userName,
-      activeContest,
-      totalQuotaAmount,
-      activeUid
-    );
+    // 1. Agenda ou cancela os alarmes nativos para +3, +6, +9 e +12 dias no Android (apenas escopo principal Lotofácil para não colidir alarmes)
+    if (isPrincipalLotofacilPool) {
+      syncPendingPaymentThreeDayReminders(
+        isPending,
+        userName,
+        activeContest,
+        totalQuotaAmount,
+        activeUid
+      );
+    }
 
     if (!isPending) return;
 
-    // 2. Verifica se já se passaram 3 dias desde o último lembrete disparado para este membro
-    const storageKey = `bolao_pending_payment_3day_ts_${activeUid}`;
-    const firstSeenKey = `bolao_pending_payment_first_seen_${activeUid}`;
+    // 2. Verifica se já se passaram 3 dias desde o último lembrete disparado para este membro neste bolão
+    const storageKey = `bolao_pending_payment_3day_ts_${reminderScopeKey}`;
+    const firstSeenKey = `bolao_pending_payment_first_seen_${reminderScopeKey}`;
     const now = Date.now();
     const lastNotifiedRaw = localStorage.getItem(storageKey);
     const firstSeenRaw = localStorage.getItem(firstSeenKey);
@@ -212,15 +289,17 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
       const contestLabel = activeContest ? `Concurso #${activeContest}` : `Mês ${currentMonthStr}`;
       const formattedAmount = `R$ ${totalQuotaAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`;
       const bucket3Day = Math.floor(now / THREE_DAYS_MS);
-      const deterministicDocId = `pending_pix_${activeUid}_${bucket3Day}`;
+      const deterministicDocId = isPrincipalLotofacilPool
+        ? `pending_pix_${activeUid}_${bucket3Day}`
+        : `pending_pix_${activePoolId}_${activeUid}_${bucket3Day}`;
 
-      const notifTitle = `💳 Lembrete de PIX Pendente, ${userName}!`;
-      const notifBody = `Olá, ${userName}! Identificamos que o seu comprovante PIX (${contestLabel} • ${formattedAmount}) ainda está pendente. Envie seu comprovante na página inicial para confirmar sua participação!`;
+      const notifTitle = `💳 Lembrete de PIX Pendente (${modalityLabel}), ${userName}!`;
+      const notifBody = `Olá, ${userName}! Identificamos que o seu comprovante PIX (${modalityLabel} • ${activePoolLabel} • ${contestLabel} • ${formattedAmount}) ainda está pendente. Envie seu comprovante na página inicial para confirmar sua participação!`;
 
       // Dispara notificação no aparelho e registra no sino de notificações do membro
       sendAppNotification(notifTitle, {
         body: notifBody,
-        id: 770000 + (bucket3Day % 10000),
+        id: 770000 + (bucket3Day % 10000) + (activeLotteryType === 'megasena' ? 1 : 0),
         category: 'payment_system',
         uid: activeUid,
         targetPath: '/'
@@ -230,6 +309,8 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
         doc(db, 'notifications', deterministicDocId),
         {
           userId: activeUid,
+          poolId: activePoolId,
+          lotteryType: activeLotteryType,
           title: notifTitle,
           message: notifBody,
           type: 'payment',
@@ -240,7 +321,7 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
         { merge: true }
       ).catch(() => {});
     }
-  }, [paymentState, activeUid, userName, activeContest, currentMonthStr, totalQuotaAmount]);
+  }, [paymentState, activeUid, activePoolId, activeLotteryType, isPrincipalLotofacilPool, modalityLabel, activePoolLabel, userName, activeContest, currentMonthStr, totalQuotaAmount]);
 
   const handleConfirmPixSentWithoutFile = async () => {
     setIsUploadingReceipt(true);
@@ -251,13 +332,15 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
         userId: activeUid,
         name: userName,
         phone: phoneToSend,
+        poolId: activePoolId,
+        lotteryType: activeLotteryType,
         contestNumber: activeContest || null,
         referenceMonth: currentMonthStr,
         quotas: quotasCount,
         amount: totalQuotaAmount,
         imageBase64: '',
         mimeType: 'text/plain',
-        note: 'Confirmado pelo membro (aguardando validação)',
+        note: `Confirmado pelo membro (${modalityLabel} • ${activePoolLabel}) — aguardando validação`,
         createdAt: serverTimestamp(),
         status: 'aguardando_validacao'
       });
@@ -265,6 +348,9 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
       await addDoc(collection(db, 'payments'), {
         userId: activeUid,
         memberName: userName,
+        poolId: activePoolId,
+        lotteryType: activeLotteryType,
+        quotas: quotasCount,
         amount: totalQuotaAmount,
         month: currentMonthStr,
         contestNumber: activeContest || null,
@@ -279,8 +365,10 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
           const adminData = adminDoc.data();
           await addDoc(collection(db, 'notifications'), {
             userId: adminData.uid || adminDoc.id,
-            title: '💸 PIX Confirmado pelo Membro',
-            message: `${userName} confirmou o envio do PIX (${quotasCount} cota${quotasCount > 1 ? 's' : ''} - R$ ${totalQuotaAmount.toFixed(2)}) referente ao ${activeContest ? `Concurso #${activeContest}` : currentMonthStr}!`,
+            poolId: activePoolId,
+            lotteryType: activeLotteryType,
+            title: `💸 PIX Confirmado (${modalityLabel})`,
+            message: `${userName} confirmou o envio do PIX (${modalityLabel} • ${activePoolLabel} • ${quotasCount} cota${quotasCount > 1 ? 's' : ''} - R$ ${totalQuotaAmount.toFixed(2)}) referente ao ${activeContest ? `Concurso #${activeContest}` : currentMonthStr}!`,
             type: 'payment',
             targetPath: '/contatos?tab=receipts',
             read: false,
@@ -289,8 +377,10 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
         }
       } catch {}
 
-      syncPendingPaymentThreeDayReminders(false, userName, activeContest, totalQuotaAmount, activeUid);
-      addToast('✅ Confirmação de PIX enviada à administração com sucesso!', 'success');
+      if (isPrincipalLotofacilPool) {
+        syncPendingPaymentThreeDayReminders(false, userName, activeContest, totalQuotaAmount, activeUid);
+      }
+      addToast(`✅ Confirmação de PIX (${modalityLabel}) enviada à administração com sucesso!`, 'success');
     } catch (err) {
       console.error('Erro ao confirmar PIX:', err);
       addToast('Erro ao enviar confirmação. Tente novamente.', 'error');
@@ -311,11 +401,13 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
         const base64Data = String(reader.result || '');
         const phoneToSend = userPhone || 'Via App';
 
-        // Grava diretamente em pending_receipts com vínculo ao usuário e concurso vigente
+        // Grava diretamente em pending_receipts com vínculo ao usuário, bolão, modalidade e concurso vigente
         await addDoc(collection(db, 'pending_receipts'), {
           userId: activeUid,
           name: userName,
           phone: phoneToSend,
+          poolId: activePoolId,
+          lotteryType: activeLotteryType,
           contestNumber: activeContest || null,
           referenceMonth: currentMonthStr,
           quotas: quotasCount,
@@ -334,8 +426,10 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
             const adminData = adminDoc.data();
             await addDoc(collection(db, 'notifications'), {
               userId: adminData.uid || adminDoc.id,
-              title: '💸 Novo Comprovante PIX Recebido',
-              message: `${userName} enviou o comprovante PIX (${quotasCount} cota${quotasCount > 1 ? 's' : ''} - R$ ${totalQuotaAmount.toFixed(2)}) referente ao ${activeContest ? `Concurso #${activeContest}` : currentMonthStr}!`,
+              poolId: activePoolId,
+              lotteryType: activeLotteryType,
+              title: `💸 Novo Comprovante PIX (${modalityLabel})`,
+              message: `${userName} enviou o comprovante PIX (${modalityLabel} • ${activePoolLabel} • ${quotasCount} cota${quotasCount > 1 ? 's' : ''} - R$ ${totalQuotaAmount.toFixed(2)}) referente ao ${activeContest ? `Concurso #${activeContest}` : currentMonthStr}!`,
               type: 'payment',
               targetPath: '/contatos?tab=receipts',
               read: false,
@@ -345,9 +439,11 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
         } catch {}
 
         // Cancela os lembretes de 3 dias pois o comprovante já foi enviado
-        syncPendingPaymentThreeDayReminders(false, userName, activeContest, totalQuotaAmount, activeUid);
+        if (isPrincipalLotofacilPool) {
+          syncPendingPaymentThreeDayReminders(false, userName, activeContest, totalQuotaAmount, activeUid);
+        }
 
-        addToast('✅ Comprovante PIX enviado com sucesso! Aguardando homologação do administrador.', 'success');
+        addToast(`✅ Comprovante PIX (${modalityLabel}) enviado com sucesso! Aguardando homologação do administrador.`, 'success');
       } catch (err) {
         console.error('Erro ao enviar comprovante PIX:', err);
         addToast('Erro ao enviar comprovante PIX. Tente novamente.', 'error');
@@ -358,8 +454,8 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
     };
   };
 
-  // Se já estiver com status "Pago" homologado, oculta o lembrete de pendência
-  if (paymentState === 'paid') {
+  // Se já estiver com status "Pago" homologado neste bolão ou não estiver inscrito, oculta o lembrete
+  if (paymentState === 'paid' || paymentState === 'not_enrolled') {
     return null;
   }
 
@@ -375,6 +471,9 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="bg-amber-400 text-slate-950 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full tracking-wide">
                   Comprovante em Homologação
+                </span>
+                <span className="bg-white/15 text-white text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-white/20">
+                  {modalityLabel} • {activePoolLabel}
                 </span>
                 {activeContest && (
                   <span className="text-[11px] font-extrabold text-blue-200">
@@ -416,6 +515,9 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="bg-white text-rose-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full tracking-wider shadow-2xs">
                     ⚠️ Status: Pagamento Pendente
+                  </span>
+                  <span className="bg-black/30 text-white text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-white/20">
+                    {modalityLabel} • {activePoolLabel}
                   </span>
                   <span className="bg-black/25 text-amber-100 text-[10px] font-bold px-2.5 py-0.5 rounded-full border border-white/15">
                     {activeContest ? `Concurso Vigente #${activeContest}` : `Ref. ${currentMonthStr}`}
@@ -485,7 +587,7 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
               customAmount={totalQuotaAmount}
               showAdminEdit={false}
               onClose={() => setShowPixModal(false)}
-              title={`PIX do Concurso ${activeContest ? `#${activeContest}` : currentMonthStr}`}
+              title={`PIX ${modalityLabel} • ${activeContest ? `Concurso #${activeContest}` : currentMonthStr}`}
             />
           </div>
         </div>

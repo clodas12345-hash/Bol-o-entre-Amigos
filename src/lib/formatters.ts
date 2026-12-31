@@ -430,7 +430,10 @@ export interface ContestDataSchema {
   [key: string]: any;
 }
 
-export function validateGameSchema(game: any): { isValid: boolean; error?: string } {
+export function validateGameSchema(
+  game: any,
+  lotteryType: 'lotofacil' | 'megasena' = 'lotofacil'
+): { isValid: boolean; error?: string } {
   if (!game || typeof game !== 'object') {
     return { isValid: false, error: 'Objeto de jogo inválido ou nulo.' };
   }
@@ -439,8 +442,15 @@ export function validateGameSchema(game: any): { isValid: boolean; error?: strin
     return { isValid: false, error: 'O jogo deve conter um array de dezenas (numbers).' };
   }
 
-  if (game.numbers.length < 15 || game.numbers.length > 20) {
-    return { isValid: false, error: `Quantidade de dezenas inválida (${game.numbers.length}). A Lotofácil exige entre 15 e 20 dezenas.` };
+  const effectiveType = game.lotteryType === 'megasena' ? 'megasena' : lotteryType;
+  const isMega = effectiveType === 'megasena';
+  const minCount = isMega ? 6 : 15;
+  const maxCount = 20;
+  const maxNum = isMega ? 60 : 25;
+  const label = isMega ? 'Mega-Sena' : 'Lotofácil';
+
+  if (game.numbers.length < minCount || game.numbers.length > maxCount) {
+    return { isValid: false, error: `Quantidade de dezenas inválida (${game.numbers.length}). A ${label} exige entre ${minCount} e ${maxCount} dezenas.` };
   }
 
   const unique = new Set(game.numbers);
@@ -449,15 +459,18 @@ export function validateGameSchema(game: any): { isValid: boolean; error?: strin
   }
 
   for (const n of game.numbers) {
-    if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > 25) {
-      return { isValid: false, error: `Dezena fora do intervalo válido da Lotofácil (1-25): ${n}` };
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > maxNum) {
+      return { isValid: false, error: `Dezena fora do intervalo válido da ${label} (1-${maxNum}): ${n}` };
     }
   }
 
   return { isValid: true };
 }
 
-export function validateContestSchema(contestObj: any): { isValid: boolean; error?: string } {
+export function validateContestSchema(
+  contestObj: any,
+  lotteryType: 'lotofacil' | 'megasena' = 'lotofacil'
+): { isValid: boolean; error?: string } {
   if (!contestObj || typeof contestObj !== 'object') {
     return { isValid: false, error: 'Objeto de concurso inválido ou nulo.' };
   }
@@ -471,24 +484,39 @@ export function validateContestSchema(contestObj: any): { isValid: boolean; erro
     return { isValid: false, error: 'O concurso deve conter um array de números sorteados.' };
   }
 
-  if (contestObj.numbers.length !== 15) {
-    return { isValid: false, error: `Quantidade de números do concurso inválida (${contestObj.numbers.length}). A Lotofácil possui exatamente 15 números sorteados.` };
+  const effectiveType = contestObj.lotteryType === 'megasena' ? 'megasena' : lotteryType;
+  const isMega = effectiveType === 'megasena';
+  const expectedCount = isMega ? 6 : 15;
+  const maxNum = isMega ? 60 : 25;
+  const label = isMega ? 'Mega-Sena' : 'Lotofácil';
+
+  if (contestObj.numbers.length !== expectedCount) {
+    return { isValid: false, error: `Quantidade de números do concurso inválida (${contestObj.numbers.length}). A ${label} possui exatamente ${expectedCount} números sorteados.` };
+  }
+
+  const unique = new Set(contestObj.numbers);
+  if (unique.size !== contestObj.numbers.length) {
+    return { isValid: false, error: 'O resultado contém dezenas duplicadas.' };
   }
 
   for (const n of contestObj.numbers) {
-    if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > 25) {
-      return { isValid: false, error: `Número sorteado inválido da Lotofácil (1-25): ${n}` };
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > maxNum) {
+      return { isValid: false, error: `Número sorteado inválido da ${label} (1-${maxNum}): ${n}` };
     }
   }
 
   return { isValid: true };
 }
 
-export function validateDataSchema(data: any, type: 'game' | 'contest'): { isValid: boolean; error?: string } {
+export function validateDataSchema(
+  data: any,
+  type: 'game' | 'contest',
+  lotteryType: 'lotofacil' | 'megasena' = 'lotofacil'
+): { isValid: boolean; error?: string } {
   if (type === 'game') {
-    return validateGameSchema(data);
+    return validateGameSchema(data, lotteryType);
   } else if (type === 'contest') {
-    return validateContestSchema(data);
+    return validateContestSchema(data, lotteryType);
   }
   return { isValid: false, error: 'Tipo de validação desconhecido.' };
 }

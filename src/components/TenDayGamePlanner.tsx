@@ -311,7 +311,7 @@ export default function TenDayGamePlanner({
     return plan.validDays;
   }, [plan.validDays, batchTargetMode]);
 
-  const unitPrice = prices[selectedNumbers.length] || (isMegaSena ? 5.0 : 3.5);
+  const unitPrice = prices[selectedNumbers.length] || (isMegaSena ? 6.0 : 3.5);
   const batchTotalCost = unitPrice * targetBatchDays.length;
 
   const handleSaveBatchToCycle = async () => {
@@ -326,8 +326,8 @@ export default function TenDayGamePlanner({
 
     setIsSavingBatch(true);
     try {
-      const targetPoolId = activePool?.id || 'default_lotofacil_pool';
-      const existingSigs = await getExistingSignatures(targetPoolId);
+      const targetPoolId = activePool?.id || (isMegaSena ? 'default_megasena_pool' : 'default_lotofacil_pool');
+      const existingSigs = await getExistingSignatures(targetPoolId, lotteryType);
       const numbersKey = [...selectedNumbers].sort((a, b) => a - b).join('-');
       const batch = writeBatch(db);
       const previewPayloads: any[] = [];
@@ -350,6 +350,7 @@ export default function TenDayGamePlanner({
         const gameDateNoon = new Date(day.date.getFullYear(), day.date.getMonth(), day.date.getDate(), 12, 0, 0);
         const payload = {
           poolId: targetPoolId,
+          lotteryType,
           numbers: selectedNumbers,
           numbersKey,
           contest: `Concurso #${day.contestNumber} (Ciclo 10D ${day.drawIndex}/${plan.validDays.length})`,

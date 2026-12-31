@@ -52,7 +52,13 @@ const persistRejectedJoinIds = (ids: string[]) => {
 };
 
 export default function MembersList() {
-  const { setIsQuotaExceeded } = usePool();
+  const { setIsQuotaExceeded, activePool, selectedModality } = usePool();
+  const activeLotteryType: 'lotofacil' | 'megasena' = activePool?.lotteryType || selectedModality || 'lotofacil';
+  const activePoolId: string = activePool?.id || (activeLotteryType === 'megasena' ? 'default_megasena_pool' : 'default_lotofacil_pool');
+  const isPrincipalLotofacilPool = activeLotteryType === 'lotofacil' && (
+    activePoolId === 'default_lotofacil_pool' ||
+    Boolean(activePool?.name?.toLowerCase().includes('principal'))
+  );
   const { isMobile, compactTableClass } = useResponsiveLayout();
   const { can, isAdmin, isCounselor } = usePermissions();
   const isAdminOrCounselor = isAdmin || isCounselor;
@@ -107,12 +113,46 @@ export default function MembersList() {
   const [modalSelectedCustomMonths, setModalSelectedCustomMonths] = useState<string[]>([]);
   const [modalMultiSelect, setModalMultiSelect] = useState<boolean>(false);
 
+  const getMemberPoolQuotas = (member: any): number => {
+    const pq = member?.poolQuotas;
+    if (pq && typeof pq === 'object' && pq[activePoolId] !== undefined) {
+      return Math.max(0, Number(pq[activePoolId]) || 0);
+    }
+    // Preserva cotas legadas exclusivamente no bolão principal da Lotofácil
+    if (isPrincipalLotofacilPool) {
+      return Number(member?.quotas) > 0 ? Number(member.quotas) : 1;
+    }
+    return 0;
+  };
+
+  const poolPayments = useMemo(() => {
+    return payments.filter(p => {
+      if (p.poolId) {
+        return p.poolId === activePoolId;
+      }
+      // Pagamentos legados sem poolId pertencem exclusivamente ao bolão principal da Lotofácil
+      return isPrincipalLotofacilPool && (!p.lotteryType || p.lotteryType === 'lotofacil');
+    });
+  }, [payments, activePoolId, isPrincipalLotofacilPool]);
+
   const isMemberPaidInMonth = (member: any, targetMonthKey: string) => {
     const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
-    return payments.some(p => 
-      (p.userId === member.id || p.userId === member.uid || (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)) && 
+    const paidInPoolRecords = poolPayments.some(p =>
+      (p.userId === member.id || p.userId === member.uid || (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)) &&
       p.month === targetMonthKey
-    ) || (member.paymentStatus === 'Pago' && (!member.lastPaidMonth || member.lastPaidMonth === targetMonthKey));
+    );
+    if (paidInPoolRecords) return true;
+
+    const poolPayState = member?.poolPaymentStatus?.[activePoolId];
+    if (poolPayState && poolPayState.paymentStatus === 'Pago' && poolPayState.lastPaidMonth === targetMonthKey) {
+      return true;
+    }
+
+    // Fallback legado apenas para o bolão principal da Lotofácil
+    if (isPrincipalLotofacilPool) {
+      return member.paymentStatus === 'Pago' && (!member.lastPaidMonth || member.lastPaidMonth === targetMonthKey);
+    }
+    return false;
   };
 
   const handlePrevMonth = () => {
@@ -180,7 +220,7 @@ export default function MembersList() {
     setEditingMember(member);
     setEditName(member.displayName || '');
     setEditPhone(member.phone || '');
-    setEditQuotas(Number(member.quotas) > 0 ? Number(member.quotas) : 1);
+    setEditQuotas(getMemberPoolQuotas(member));
     setEditRole(member.role === 'counselor' ? 'counselor' : 'participant');
     setEditNotes(member.notes || '');
   };
@@ -198,7 +238,8 @@ export default function MembersList() {
 
     setIsSavingEdit(true);
     const normalizedPhone = editPhone.trim() ? normalizeBrazilianPhoneDigits(editPhone) : '';
-    const quotasVal = Math.max(1, Number(editQuotas) || 1);
+    const quotasVal = Math.max(0, Number(editQuotas) || 0);
+    const nextPoolQuotas = { ...(editingMember.poolQuotas || {}), [activePoolId]: quotasVal };
 
     if (normalizedPhone) {
       const isDuplicate = members.some(m => m.id !== editingMember.id && normalizeBrazilianPhoneDigits(m.phone || '') === normalizedPhone);
@@ -218,7 +259,8 @@ export default function MembersList() {
               ...m,
               displayName: editName.trim(),
               phone: normalizedPhone,
-              quotas: quotasVal,
+              ...(isPrincipalLotofacilPool ? { quotas: Math.max(1, quotasVal) } : {}),
+              poolQuotas: nextPoolQuotas,
               role: editRole,
               notes: editNotes.trim() || null
             };
@@ -242,19 +284,19 @@ export default function MembersList() {
       await updateDoc(doc(db, colName, editingMember.id), {
         displayName: editName.trim(),
         phone: normalizedPhone,
-        quotas: quotasVal,
+        ...(isPrincipalLotofacilPool ? { quotas: Math.max(1, quotasVal) } : {}),
+        [`poolQuotas.${activePoolId}`]: quotasVal,
         role: editRole,
         notes: editNotes.trim() || null,
       });
 
-      addToast(`Cadastro de "${editName.trim()}" atualizado!`, 'success');
+      addToast(`Cadastro de "${editName.trim()}" atualizado neste bolão!`, 'success');
       setEditingMember(null);
       fetchMembers();
     } catch (error) {
       console.error('Error updating member:', error);
       if (isQuotaError(error)) {
         setIsQuotaExceeded(true);
-        // Atualiza no cache local se falhar no banco por limite de cota
         const local = getLocalMembers();
         const existing = local.find(m => m.id === editingMember.id);
         if (!existing) {
@@ -262,7 +304,8 @@ export default function MembersList() {
             ...editingMember,
             displayName: editName.trim(),
             phone: normalizedPhone,
-            quotas: quotasVal,
+            ...(isPrincipalLotofacilPool ? { quotas: Math.max(1, quotasVal) } : {}),
+            poolQuotas: nextPoolQuotas,
             role: editRole,
             notes: editNotes.trim() || null
           });
@@ -273,7 +316,8 @@ export default function MembersList() {
                 ...m,
                 displayName: editName.trim(),
                 phone: normalizedPhone,
-                quotas: quotasVal,
+                ...(isPrincipalLotofacilPool ? { quotas: Math.max(1, quotasVal) } : {}),
+                poolQuotas: nextPoolQuotas,
                 role: editRole,
                 notes: editNotes.trim() || null
               };
@@ -294,21 +338,27 @@ export default function MembersList() {
   };
 
   const handleQuickChangeQuotas = async (member: any, delta: number) => {
-    const current = Number(member.quotas) || 1;
-    const nextVal = Math.max(1, current + delta);
+    const current = getMemberPoolQuotas(member);
+    const minVal = isPrincipalLotofacilPool ? 1 : 0;
+    const nextVal = Math.max(minVal, current + delta);
     if (nextVal === current) return;
+    const nextPoolQuotas = { ...(member.poolQuotas || {}), [activePoolId]: nextVal };
 
     if (member.isLocalOnly) {
       try {
         const local = getLocalMembers();
         const updated = local.map(m => {
           if (m.id === member.id) {
-            return { ...m, quotas: nextVal };
+            return {
+              ...m,
+              ...(isPrincipalLotofacilPool ? { quotas: nextVal } : {}),
+              poolQuotas: nextPoolQuotas
+            };
           }
           return m;
         });
         localStorage.setItem('bolao_local_members', JSON.stringify(updated));
-        addToast(`${formatFirstAndLastName(member.displayName || 'Participante')} agora possui ${nextVal} cota(s).`, 'info');
+        addToast(`${formatFirstAndLastName(member.displayName || 'Participante')} agora possui ${nextVal} cota(s) neste bolão.`, 'info');
         fetchMembers();
       } catch (err) {
         addToast('Erro ao atualizar cotas locais.', 'error');
@@ -318,18 +368,24 @@ export default function MembersList() {
 
     try {
       const colName = member.collectionName || 'members';
-      await updateDoc(doc(db, colName, member.id), { quotas: nextVal });
-      addToast(`${formatFirstAndLastName(member.displayName || 'Participante')} agora possui ${nextVal} cota(s).`, 'info');
+      await updateDoc(doc(db, colName, member.id), {
+        ...(isPrincipalLotofacilPool ? { quotas: nextVal } : {}),
+        [`poolQuotas.${activePoolId}`]: nextVal
+      });
+      addToast(`${formatFirstAndLastName(member.displayName || 'Participante')} agora possui ${nextVal} cota(s) neste bolão.`, 'info');
       fetchMembers();
     } catch (err) {
       console.error(err);
       if (isQuotaError(err)) {
         setIsQuotaExceeded(true);
-        // Atualiza localmente se falhar por limite de cota
         const local = getLocalMembers();
         const updated = local.map(m => {
           if (m.id === member.id) {
-            return { ...m, quotas: nextVal };
+            return {
+              ...m,
+              ...(isPrincipalLotofacilPool ? { quotas: nextVal } : {}),
+              poolQuotas: nextPoolQuotas
+            };
           }
           return m;
         });
@@ -344,7 +400,8 @@ export default function MembersList() {
 
   const executePaymentStatusChange = async (member: any, newStatus: 'Pago' | 'Pendente', targetMonth?: 'current' | 'previous', monthRefStr?: string, prevMonthKey?: string) => {
     const isLatePreviousMonth = targetMonth === 'previous';
-    const quotas = Number(member.quotas) > 0 ? Number(member.quotas) : 1;
+    const rawQuotas = getMemberPoolQuotas(member);
+    const quotas = rawQuotas > 0 ? rawQuotas : 1;
     const targetMonthKey = monthRefStr || monthKey;
     const memberId = member.id || member.uid;
     const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
@@ -386,12 +443,22 @@ export default function MembersList() {
       const newVal = (newY || 0) * 12 + (newM || 0);
       const nextLastPaid = (!member.lastPaidMonth || newVal >= curVal) ? targetMonthKey : member.lastPaidMonth;
 
-      const updatePayload: any = { paymentStatus: newStatus };
-      if (newStatus === 'Pago') {
-        updatePayload.lastPaidMonth = nextLastPaid;
-        updatePayload.lastHomologatedAt = serverTimestamp();
-      } else {
-        updatePayload.lastPaidMonth = '';
+      const updatePayload: any = {
+        [`poolPaymentStatus.${activePoolId}`]: {
+          paymentStatus: newStatus,
+          lastPaidMonth: newStatus === 'Pago' ? nextLastPaid : '',
+          updatedAt: new Date().toISOString()
+        }
+      };
+      // Preserva campos raiz legados apenas no bolão principal da Lotofácil
+      if (isPrincipalLotofacilPool) {
+        updatePayload.paymentStatus = newStatus;
+        if (newStatus === 'Pago') {
+          updatePayload.lastPaidMonth = nextLastPaid;
+          updatePayload.lastHomologatedAt = serverTimestamp();
+        } else {
+          updatePayload.lastPaidMonth = '';
+        }
       }
 
       const primaryCol = member.collectionName || (member.uid ? 'users' : 'members');
@@ -411,6 +478,9 @@ export default function MembersList() {
           userId: member.uid || member.id,
           memberName: member.displayName || member.name || 'Participante',
           phone: member.phone || '',
+          poolId: activePoolId,
+          lotteryType: activeLotteryType,
+          quotas,
           amount: quotas * 20.0,
           month: targetMonthKey,
           isLatePayment: isLatePreviousMonth,
@@ -448,12 +518,12 @@ export default function MembersList() {
           } catch {}
         }
       } else {
-        // DESFAZER PAGAMENTO: Deletar registros correspondentes de 'payments'
+        // DESFAZER PAGAMENTO: Deletar somente registros deste bolão/mês
         const isMatchingPayment = (p: any) =>
-          (p.userId === member.id || p.userId === member.uid || (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)) && 
+          (p.userId === member.id || p.userId === member.uid || (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)) &&
           p.month === targetMonthKey;
 
-        const matchingPayments = payments.filter(isMatchingPayment);
+        const matchingPayments = poolPayments.filter(isMatchingPayment);
         if (matchingPayments.length > 0) {
           await Promise.all(
             matchingPayments.map(p => deleteDoc(doc(db, 'payments', p.id)).catch(() => {}))
@@ -465,6 +535,10 @@ export default function MembersList() {
           const pSnap = await getDocs(qPay);
           const toDelete = pSnap.docs.filter(d => {
             const data = d.data() as any;
+            const samePool = data.poolId
+              ? data.poolId === activePoolId
+              : (isPrincipalLotofacilPool && (!data.lotteryType || data.lotteryType === 'lotofacil'));
+            if (!samePool) return false;
             const sameUser = (data.userId && (data.userId === member.id || data.userId === member.uid));
             const pPhone = data.phone ? normalizeBrazilianPhoneDigits(data.phone) : '';
             const samePhone = (memberPhoneClean && pPhone && memberPhoneClean === pPhone);
@@ -553,7 +627,8 @@ export default function MembersList() {
   };
 
   const executePaymentForMultipleMonths = async (member: any, monthsToPay: string[]) => {
-    const quotas = Number(member.quotas) > 0 ? Number(member.quotas) : 1;
+    const rawQuotas = getMemberPoolQuotas(member);
+    const quotas = rawQuotas > 0 ? rawQuotas : 1;
     const memberId = member.id || member.uid;
     const primaryCol = member.collectionName || (member.uid ? 'users' : 'members');
     const secondaryCol = primaryCol === 'users' ? 'members' : 'users';
@@ -575,10 +650,17 @@ export default function MembersList() {
       const nextLastPaid = (!member.lastPaidMonth || newVal >= curVal) ? lastMonth : member.lastPaidMonth;
 
       const updatePayload: any = {
-        paymentStatus: 'Pago',
-        lastPaidMonth: nextLastPaid,
-        lastHomologatedAt: serverTimestamp()
+        [`poolPaymentStatus.${activePoolId}`]: {
+          paymentStatus: 'Pago',
+          lastPaidMonth: nextLastPaid,
+          updatedAt: new Date().toISOString()
+        }
       };
+      if (isPrincipalLotofacilPool) {
+        updatePayload.paymentStatus = 'Pago';
+        updatePayload.lastPaidMonth = nextLastPaid;
+        updatePayload.lastHomologatedAt = serverTimestamp();
+      }
 
       if (memberId) {
         await setDoc(doc(db, primaryCol, memberId), updatePayload, { merge: true }).catch(() => {});
@@ -590,8 +672,8 @@ export default function MembersList() {
       }
 
       for (const m of sortedMonths) {
-        const alreadyExists = payments.some(p => 
-          (p.userId === member.id || p.userId === member.uid || (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)) && 
+        const alreadyExists = poolPayments.some(p =>
+          (p.userId === member.id || p.userId === member.uid || (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)) &&
           p.month === m
         );
         if (!alreadyExists) {
@@ -599,6 +681,9 @@ export default function MembersList() {
             userId: member.uid || member.id,
             memberName: member.displayName || member.name || 'Participante',
             phone: member.phone || '',
+            poolId: activePoolId,
+            lotteryType: activeLotteryType,
+            quotas,
             amount: quotas * 20.0,
             month: m,
             createdAt: serverTimestamp(),
@@ -1144,7 +1229,8 @@ export default function MembersList() {
         const m = latePaymentModal;
         const currentMonthStr = m.currentMonthStr;
         const prevMonthStr = m.prevMonthStr;
-        const quotas = Number(m.member.quotas) > 0 ? Number(m.member.quotas) : 1;
+        const rawQuotas = getMemberPoolQuotas(m.member);
+        const quotas = rawQuotas > 0 ? rawQuotas : 1;
         const unitAmount = 20.0;
         const monthlyAmount = quotas * unitAmount;
 
@@ -1510,6 +1596,21 @@ export default function MembersList() {
           </div>
         );
       })()}
+
+      {/* Indicador do Bolão/Modalidade ativo para cotas e pagamentos */}
+      <div className={`px-3 py-2 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 mb-2 ${
+        activeLotteryType === 'megasena'
+          ? 'bg-blue-50 border-blue-200 text-blue-900'
+          : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+      }`}>
+        <div className="flex items-center gap-2 font-bold">
+          <span>{activeLotteryType === 'megasena' ? '🌟' : '☘️'}</span>
+          <span>Cotas e pagamentos de: <strong>{activePool?.name || (activeLotteryType === 'megasena' ? 'Mega-Sena Principal' : 'Lotofácil Principal')}</strong></span>
+        </div>
+        <span className="text-[11px] font-medium opacity-80">
+          Cadastro pessoal compartilhado • cotas e pagamentos independentes por bolão
+        </span>
+      </div>
 
       {/* Abas Rápidas de Filtragem */}
       <div className="flex flex-wrap border-b border-gray-200 bg-gray-100/90 p-1.5 gap-1.5 text-xs rounded-xl w-full">
@@ -1954,12 +2055,8 @@ export default function MembersList() {
               {/* MOBILE VIEW: Cards Modernos */}
               <div className="md:hidden space-y-3">
                 {displayedMembers.map((member) => {
-                  const quotas = Number(member.quotas) > 0 ? Number(member.quotas) : 1;
-                  const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
-                  const isPaid = payments.some(p => 
-                    (p.userId === member.id || p.userId === member.uid || (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)) && 
-                    p.month === monthKey
-                  ) || (member.paymentStatus === 'Pago' && (!member.lastPaidMonth || member.lastPaidMonth === monthKey));
+                  const quotas = getMemberPoolQuotas(member);
+                  const isPaid = isMemberPaidInMonth(member, monthKey);
                   const monthlyValue = quotas * 20.00;
                   const memberName = member.displayName || 'Sem Nome';
                   const initials = memberName.split(' ').map((n: string) => n[0]).slice(0, 2).join('').toUpperCase();
@@ -2154,12 +2251,8 @@ export default function MembersList() {
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-sm">
                       {displayedMembers.map((member) => {
-                        const quotas = Number(member.quotas) > 0 ? Number(member.quotas) : 1;
-                        const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
-                        const isPaid = payments.some(p => 
-                          (p.userId === member.id || p.userId === member.uid || (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)) && 
-                          p.month === monthKey
-                        ) || (member.paymentStatus === 'Pago' && (!member.lastPaidMonth || member.lastPaidMonth === monthKey));
+                        const quotas = getMemberPoolQuotas(member);
+                        const isPaid = isMemberPaidInMonth(member, monthKey);
                         const monthlyValue = quotas * 20.00;
                         const memberName = member.displayName || 'Sem Nome';
                         const initials = memberName.split(' ').map((n: string) => n[0]).slice(0, 2).join('').toUpperCase();
