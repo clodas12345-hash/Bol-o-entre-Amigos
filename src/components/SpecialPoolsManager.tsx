@@ -1,0 +1,1399 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  Sparkles,
+  Plus,
+  Users,
+  Ticket,
+  Trophy,
+  CheckCircle2,
+  Clock,
+  Lock,
+  Unlock,
+  Trash2,
+  UserPlus,
+  ArrowLeft,
+  RefreshCw,
+  DollarSign,
+  AlertCircle,
+  MessageCircle,
+  Edit3
+} from 'lucide-react';
+import { useData } from '../lib/DataContext';
+import { usePermissions } from '../lib/PermissionsContext';
+import { useToast } from './NotificationManager';
+import { formatPhoneDisplay, normalizeBrazilianPhoneDigits } from '../lib/formatters';
+import { fetchLotteryResultDirectly } from '../lib/apiHelper';
+import { MEGASENA_PRICES } from '../lib/prizes';
+import {
+  SpecialPool,
+  SpecialPoolParticipant,
+  SpecialPoolBet,
+  subscribeSpecialPools,
+  createSpecialPool,
+  updateSpecialPool,
+  deleteSpecialPool,
+  validateMegaViradaBet,
+  computeParticipantFinancials,
+  computeSpecialPoolSummary,
+  evaluateSpecialPoolResults,
+  participantAlreadyInSpecialPool
+} from '../lib/specialPoolsService';
+
+const formatBRL = (value: number) =>
+  `R$ ${(Number(value) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+const formatDezena = (n: number) => String(n).padStart(2, '0');
+
+export default function SpecialPoolsManager() {
+  const { members: annualMembers } = useData();
+  const { isAdmin, isCounselor } = usePermissions();
+  const canManage = isAdmin || isCounselor;
+  const { addToast } = useToast();
+
+  const [pools, setPools] = useState<SpecialPool[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [selectedPoolId, setSelectedPoolId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<'participants' | 'bets' | 'results' | 'summary'>('participants');
+
+  // Modal: novo bolão especial
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const currentYear = new Date().getFullYear();
+  const [newYear, setNewYear] = useState<number>(currentYear);
+  const [newTitle, setNewTitle] = useState(`Mega da Virada ${currentYear}`);
+  const [newQuotaValue, setNewQuotaValue] = useState<string>('50');
+  const [newContestNumber, setNewContestNumber] = useState<string>('');
+  const [newDrawDate, setNewDrawDate] = useState<string>(`${currentYear}-12-31`);
+  const [newPixKey, setNewPixKey] = useState<string>('11953292570');
+  const [newNotes, setNewNotes] = useState<string>('');
+  const [isCreating, setIsCreating] = useState(false);
+
+  // Adicionar participante externo ou do bolão anual
+  const [showAddParticipant, setShowAddParticipant] = useState(false);
+  const [participantMode, setParticipantMode] = useState<'external' | 'annual'>('external');
+  const [extName, setExtName] = useState('');
+  const [extPhone, setExtPhone] = useState('');
+  const [extQuotas, setExtQuotas] = useState<number>(1);
+  const [extPaid, setExtPaid] = useState<string>('0');
+  const [extNotes, setExtNotes] = useState('');
+  const [selectedAnnualId, setSelectedAnnualId] = useState<string>('');
+  const [annualQuotas, setAnnualQuotas] = useState<number>(1);
+  const [annualPaid, setAnnualPaid] = useState<string>('0');
+
+  // Editar pagamento/cotas de participante
+  const [editingParticipant, setEditingParticipant] = useState<SpecialPoolParticipant | null>(null);
+  const [editPQuotas, setEditPQuotas] = useState<number>(1);
+  const [editPPaid, setEditPPaid] = useState<string>('0');
+  const [editPReceiptNote, setEditPReceiptNote] = useState<string>('');
+  const [editPNotes, setEditPNotes] = useState<string>('');
+
+  // Nova aposta (6 a 20 dezenas, 01 a 60)
+  const [showAddBet, setShowAddBet] = useState(false);
+  const [betLabel, setBetLabel] = useState('');
+  const [betNumbers, setBetNumbers] = useState<number[]>([]);
+  const [betPasteText, setBetPasteText] = useState('');
+  const [betParticipantIds, setBetParticipantIds] = useState<string[]>([]);
+
+  // Conferência de resultado
+  const [resContest, setResContest] = useState('');
+  const [resDrawnText, setResDrawnText] = useState('');
+  const [resPrize4, setResPrize4] = useState('');
+  const [resPrize5, setResPrize5] = useState('');
+  const [resPrize6, setResPrize6] = useState('');
+  const [isFetchingResult, setIsFetchingResult] = useState(false);
+
+  // Confirmação de exclusão / encerramento
+  const [confirmDialog, setConfirmDialog] = useState<{ title: string; message: string; onConfirm: () => Promise<void> } | null>(null);
+
+  useEffect(() => {
+    const unsub = subscribeSpecialPools(
+      (list) => {
+        setPools(list);
+        setLoading(false);
+      },
+      () => setLoading(false)
+    );
+    return () => unsub();
+  }, []);
+
+  const activePool = useMemo(
+    () => pools.find(p => p.id === selectedPoolId) || null,
+    [pools, selectedPoolId]
+  );
+
+  const summary = useMemo(
+    () => (activePool ? computeSpecialPoolSummary(activePool) : null),
+    [activePool]
+  );
+
+  const evaluation = useMemo(
+    () => (activePool ? evaluateSpecialPoolResults(activePool) : null),
+    [activePool]
+  );
+
+  const activeAnnualMembers = useMemo(
+    () =>
+      annualMembers
+        .filter(m => m.approved !== false && m.rejected !== true && m.active !== false && m.status !== 'inativo' && m.status !== 'recusado')
+        .sort((a, b) => (a.displayName || '').localeCompare(b.displayName || '', 'pt-BR')),
+    [annualMembers]
+  );
+
+  useEffect(() => {
+    if (!activePool) return;
+    setResContest(activePool.officialResult?.contest ? String(activePool.officialResult.contest) : (activePool.contestNumber ? String(activePool.contestNumber) : ''));
+    setResDrawnText(activePool.officialResult?.drawnNumbers?.map(formatDezena).join(' ') || '');
+    setResPrize4(activePool.officialResult?.prize4Amount ? String(activePool.officialResult.prize4Amount) : '');
+    setResPrize5(activePool.officialResult?.prize5Amount ? String(activePool.officialResult.prize5Amount) : '');
+    setResPrize6(activePool.officialResult?.prize6Amount ? String(activePool.officialResult.prize6Amount) : '');
+  }, [activePool?.id]);
+
+  const isClosed = activePool?.status === 'closed';
+
+  const handleCreatePool = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canManage) return;
+    const yr = Math.floor(Number(newYear) || currentYear);
+    const qVal = Math.max(0, Number(String(newQuotaValue).replace(',', '.')) || 0);
+    if (qVal <= 0) {
+      addToast('Informe um valor de cota maior que zero.', 'error');
+      return;
+    }
+
+    setIsCreating(true);
+    try {
+      const created = await createSpecialPool({
+        title: newTitle.trim() || `Mega da Virada ${yr}`,
+        year: yr,
+        quotaValue: qVal,
+        contestNumber: newContestNumber ? Number(newContestNumber) : null,
+        drawDate: newDrawDate || `${yr}-12-31`,
+        pixKey: newPixKey,
+        notes: newNotes
+      });
+      addToast(`Bolão especial "${created.title}" criado com ID exclusivo!`, 'success');
+      setShowCreateModal(false);
+      setSelectedPoolId(created.id);
+      setActiveTab('participants');
+    } catch (err) {
+      console.error(err);
+      addToast('Erro ao criar bolão especial.', 'error');
+    } finally {
+      setIsCreating(false);
+    }
+  };
+
+  const handleAddParticipant = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activePool || isClosed) return;
+
+    let entry: SpecialPoolParticipant;
+
+    if (participantMode === 'annual') {
+      const member = activeAnnualMembers.find(m => m.id === selectedAnnualId);
+      if (!member) {
+        addToast('Selecione um participante do bolão anual.', 'error');
+        return;
+      }
+      if (participantAlreadyInSpecialPool(activePool, { linkedMemberId: member.id, phone: member.phone })) {
+        addToast('Este participante já está inscrito neste bolão especial!', 'error');
+        return;
+      }
+      const quotas = Math.max(1, Number(annualQuotas) || 1);
+      const paid = Math.max(0, Number(String(annualPaid).replace(',', '.')) || 0);
+      const due = quotas * activePool.quotaValue;
+      entry = {
+        id: `sp_p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        linkedMemberId: member.id,
+        source: 'annual',
+        displayName: (member.displayName || member.name || 'Participante').trim(),
+        phone: normalizeBrazilianPhoneDigits(member.phone || ''),
+        quotas,
+        amountPaid: paid,
+        paymentStatus: paid >= due ? 'Pago' : paid > 0 ? 'Parcial' : 'Pendente',
+        paidAt: paid > 0 ? new Date().toISOString() : null,
+        addedAt: new Date().toISOString()
+      };
+    } else {
+      if (!extName.trim()) {
+        addToast('Informe o nome do participante externo.', 'error');
+        return;
+      }
+      const cleanPhone = extPhone.trim() ? normalizeBrazilianPhoneDigits(extPhone) : '';
+      if (cleanPhone && participantAlreadyInSpecialPool(activePool, { phone: cleanPhone })) {
+        addToast('Este telefone já está inscrito neste bolão especial!', 'error');
+        return;
+      }
+      const quotas = Math.max(1, Number(extQuotas) || 1);
+      const paid = Math.max(0, Number(String(extPaid).replace(',', '.')) || 0);
+      const due = quotas * activePool.quotaValue;
+      entry = {
+        id: `sp_p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        linkedMemberId: null,
+        source: 'external',
+        displayName: extName.trim(),
+        phone: cleanPhone,
+        quotas,
+        amountPaid: paid,
+        paymentStatus: paid >= due ? 'Pago' : paid > 0 ? 'Parcial' : 'Pendente',
+        paidAt: paid > 0 ? new Date().toISOString() : null,
+        notes: extNotes.trim() || null,
+        addedAt: new Date().toISOString()
+      };
+    }
+
+    try {
+      await updateSpecialPool(activePool.id, {
+        participants: [...activePool.participants, entry]
+      });
+      addToast(`${entry.displayName} adicionado(a) exclusivamente a ${activePool.title}!`, 'success');
+      setShowAddParticipant(false);
+      setExtName('');
+      setExtPhone('');
+      setExtQuotas(1);
+      setExtPaid('0');
+      setExtNotes('');
+      setSelectedAnnualId('');
+      setAnnualQuotas(1);
+      setAnnualPaid('0');
+    } catch (err) {
+      console.error(err);
+      addToast('Erro ao adicionar participante.', 'error');
+    }
+  };
+
+  const handleSaveParticipantEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activePool || !editingParticipant || isClosed) return;
+    const quotas = Math.max(1, Number(editPQuotas) || 1);
+    const paid = Math.max(0, Number(String(editPPaid).replace(',', '.')) || 0);
+    const due = quotas * activePool.quotaValue;
+    const status: 'Pago' | 'Parcial' | 'Pendente' = paid >= due ? 'Pago' : paid > 0 ? 'Parcial' : 'Pendente';
+
+    const updatedList = activePool.participants.map(p =>
+      p.id === editingParticipant.id
+        ? {
+            ...p,
+            quotas,
+            amountPaid: paid,
+            paymentStatus: status,
+            paidAt: paid > 0 ? (p.paidAt || new Date().toISOString()) : null,
+            receiptNote: editPReceiptNote.trim() || null,
+            notes: editPNotes.trim() || null
+          }
+        : p
+    );
+
+    try {
+      await updateSpecialPool(activePool.id, { participants: updatedList });
+      addToast(`Dados de ${editingParticipant.displayName} atualizados!`, 'success');
+      setEditingParticipant(null);
+    } catch (err) {
+      console.error(err);
+      addToast('Erro ao atualizar participante.', 'error');
+    }
+  };
+
+  const handleMarkParticipantFullPaid = async (p: SpecialPoolParticipant) => {
+    if (!activePool || isClosed) return;
+    const due = (Number(p.quotas) || 1) * activePool.quotaValue;
+    const updatedList = activePool.participants.map(item =>
+      item.id === p.id
+        ? { ...item, amountPaid: due, paymentStatus: 'Pago' as const, paidAt: new Date().toISOString() }
+        : item
+    );
+    try {
+      await updateSpecialPool(activePool.id, { participants: updatedList });
+      addToast(`Pagamento integral de ${p.displayName} confirmado!`, 'success');
+    } catch {
+      addToast('Erro ao registrar pagamento.', 'error');
+    }
+  };
+
+  const handleRemoveParticipant = async (p: SpecialPoolParticipant) => {
+    if (!activePool || isClosed) return;
+    setConfirmDialog({
+      title: 'Remover participante do evento',
+      message: `Remover "${p.displayName}" de ${activePool.title}? Isso não afeta o cadastro do bolão anual.`,
+      onConfirm: async () => {
+        const nextParticipants = activePool.participants.filter(item => item.id !== p.id);
+        const nextBets = activePool.bets.map(b => ({
+          ...b,
+          participantIds: b.participantIds.filter(id => id !== p.id)
+        }));
+        await updateSpecialPool(activePool.id, { participants: nextParticipants, bets: nextBets });
+        addToast(`${p.displayName} removido(a) do bolão especial.`, 'info');
+      }
+    });
+  };
+
+  const toggleBetNumber = (n: number) => {
+    setBetNumbers(prev => {
+      if (prev.includes(n)) return prev.filter(x => x !== n);
+      if (prev.length >= 20) {
+        addToast('Máximo de 20 dezenas por aposta.', 'info');
+        return prev;
+      }
+      return [...prev, n].sort((a, b) => a - b);
+    });
+  };
+
+  const applyPasteNumbers = () => {
+    const parsed = betPasteText
+      .split(/[\s,;.\-]+/)
+      .map(s => Number(s.trim()))
+      .filter(n => Number.isInteger(n) && n >= 1 && n <= 60);
+    const unique = Array.from(new Set(parsed)).sort((a, b) => a - b).slice(0, 20);
+    if (unique.length === 0) {
+      addToast('Nenhuma dezena válida (01 a 60) encontrada no texto.', 'error');
+      return;
+    }
+    setBetNumbers(unique);
+    addToast(`${unique.length} dezenas aplicadas.`, 'success');
+  };
+
+  const handleOpenAddBet = () => {
+    if (!activePool) return;
+    setBetLabel(`Jogo ${String(activePool.bets.length + 1).padStart(2, '0')}`);
+    setBetNumbers([]);
+    setBetPasteText('');
+    setBetParticipantIds(activePool.participants.map(p => p.id));
+    setShowAddBet(true);
+  };
+
+  const handleSaveBet = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activePool || isClosed) return;
+    const validation = validateMegaViradaBet(betNumbers);
+    if (!validation.valid) {
+      addToast(validation.error || 'Aposta inválida.', 'error');
+      return;
+    }
+    if (activePool.participants.length > 0 && betParticipantIds.length === 0) {
+      addToast('Selecione ao menos um participante para este jogo.', 'error');
+      return;
+    }
+
+    const newBet: SpecialPoolBet = {
+      id: `sp_b_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      label: betLabel.trim() || `Jogo ${String(activePool.bets.length + 1).padStart(2, '0')}`,
+      numbers: validation.normalized,
+      cost: validation.cost,
+      participantIds: betParticipantIds,
+      createdAt: new Date().toISOString()
+    };
+
+    try {
+      await updateSpecialPool(activePool.id, {
+        bets: [...activePool.bets, newBet]
+      });
+      addToast(`Aposta registrada (${newBet.numbers.length} dezenas — ${formatBRL(newBet.cost)})!`, 'success');
+      setShowAddBet(false);
+    } catch (err) {
+      console.error(err);
+      addToast('Erro ao salvar aposta.', 'error');
+    }
+  };
+
+  const handleRemoveBet = (bet: SpecialPoolBet) => {
+    if (!activePool || isClosed) return;
+    setConfirmDialog({
+      title: 'Excluir aposta',
+      message: `Excluir "${bet.label || 'Aposta'}" (${bet.numbers.map(formatDezena).join(' - ')})?`,
+      onConfirm: async () => {
+        await updateSpecialPool(activePool.id, {
+          bets: activePool.bets.filter(b => b.id !== bet.id)
+        });
+        addToast('Aposta removida.', 'info');
+      }
+    });
+  };
+
+  const handleFetchOfficialResult = async () => {
+    if (!resContest.trim()) {
+      addToast('Informe o número do concurso da Mega da Virada para buscar o resultado oficial.', 'error');
+      return;
+    }
+    setIsFetchingResult(true);
+    try {
+      const data = await fetchLotteryResultDirectly('megasena', resContest.trim());
+      if (!data || !Array.isArray(data.numbers) || data.numbers.length !== 6) {
+        addToast('Resultado oficial não encontrado para este concurso.', 'error');
+        return;
+      }
+      setResDrawnText(data.numbers.map((n: number) => formatDezena(n)).join(' '));
+      if (Number(data.prize4Amount) > 0) setResPrize4(String(data.prize4Amount));
+      if (Number(data.prize5Amount) > 0) setResPrize5(String(data.prize5Amount));
+      if (Number(data.prize6Amount) > 0) setResPrize6(String(data.prize6Amount));
+      addToast(`Resultado oficial do concurso #${data.contest} carregado!`, 'success');
+    } catch {
+      addToast('Não foi possível consultar a API da Caixa agora. Preencha manualmente se já houver sorteio.', 'error');
+    } finally {
+      setIsFetchingResult(false);
+    }
+  };
+
+  const handleSaveOfficialResult = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activePool) return;
+    const nums = Array.from(
+      new Set(
+        resDrawnText
+          .split(/[\s,;.\-]+/)
+          .map(s => Number(s.trim()))
+          .filter(n => Number.isInteger(n) && n >= 1 && n <= 60)
+      )
+    ).sort((a, b) => a - b);
+
+    if (nums.length !== 6) {
+      addToast('Informe exatamente 6 dezenas sorteadas (entre 01 e 60).', 'error');
+      return;
+    }
+
+    try {
+      await updateSpecialPool(activePool.id, {
+        contestNumber: resContest ? Number(resContest) : activePool.contestNumber,
+        officialResult: {
+          contest: resContest ? Number(resContest) : null,
+          drawnNumbers: nums,
+          prize4Amount: Math.max(0, Number(String(resPrize4).replace(',', '.')) || 0),
+          prize5Amount: Math.max(0, Number(String(resPrize5).replace(',', '.')) || 0),
+          prize6Amount: Math.max(0, Number(String(resPrize6).replace(',', '.')) || 0),
+          checkedAt: new Date().toISOString()
+        }
+      });
+      addToast('Resultado salvo e conferência atualizada!', 'success');
+    } catch {
+      addToast('Erro ao salvar resultado.', 'error');
+    }
+  };
+
+  const handleTogglePoolClosed = () => {
+    if (!activePool || !isAdmin) return;
+    const closing = activePool.status === 'open';
+    setConfirmDialog({
+      title: closing ? 'Encerrar Bolão Especial' : 'Reabrir Bolão Especial',
+      message: closing
+        ? `Encerrar "${activePool.title}" após o sorteio? Todo o histórico de participantes, apostas, pagamentos e prêmios ficará preservado para consulta.`
+        : `Reabrir "${activePool.title}" para ajustes?`,
+      onConfirm: async () => {
+        await updateSpecialPool(activePool.id, {
+          status: closing ? 'closed' : 'open',
+          closedAt: closing ? new Date().toISOString() : null
+        });
+        addToast(closing ? `${activePool.title} encerrado! Histórico mantido.` : `${activePool.title} reaberto.`, 'success');
+      }
+    });
+  };
+
+  const handleDeletePool = (pool: SpecialPool) => {
+    if (!isAdmin) return;
+    const hasData = pool.participants.length > 0 || pool.bets.length > 0;
+    setConfirmDialog({
+      title: 'Excluir Bolão Especial',
+      message: hasData
+        ? `Atenção: "${pool.title}" possui ${pool.participants.length} participante(s) e ${pool.bets.length} aposta(s). Tem certeza que deseja excluir permanentemente? (O bolão anual não é afetado.)`
+        : `Excluir "${pool.title}"?`,
+      onConfirm: async () => {
+        await deleteSpecialPool(pool.id);
+        if (selectedPoolId === pool.id) setSelectedPoolId(null);
+        addToast(`"${pool.title}" excluído.`, 'info');
+      }
+    });
+  };
+
+  // =========================================================================
+  // VISÃO DETALHADA DE UM BOLÃO ESPECIAL
+  // =========================================================================
+  if (activePool && summary && evaluation) {
+    const currentBetCost = MEGASENA_PRICES[betNumbers.length] || 0;
+    return (
+      <div className="max-w-5xl mx-auto space-y-4">
+        <div className="bg-gradient-to-r from-emerald-900 via-teal-800 to-emerald-900 text-white rounded-2xl p-4 sm:p-5 shadow-md">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <button
+                type="button"
+                onClick={() => setSelectedPoolId(null)}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-100 hover:text-white cursor-pointer mb-1"
+              >
+                <ArrowLeft size={14} /> Voltar para Bolões Especiais
+              </button>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h1 className="text-lg sm:text-2xl font-black flex items-center gap-2">
+                  <Sparkles size={20} className="text-amber-300" />
+                  {activePool.title}
+                </h1>
+                <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                  isClosed ? 'bg-slate-900/60 text-slate-200' : 'bg-amber-400 text-emerald-950'
+                }`}>
+                  {isClosed ? '🔒 Encerrado (Histórico)' : '🟢 Aberto'}
+                </span>
+              </div>
+              <p className="text-xs text-emerald-100">
+                ID isolado: <span className="font-mono font-bold">{activePool.poolId}</span> • Cota: <strong>{formatBRL(activePool.quotaValue)}</strong>
+                {activePool.contestNumber ? ` • Concurso #${activePool.contestNumber}` : ''}
+                {activePool.drawDate ? ` • Sorteio: ${activePool.drawDate}` : ''}
+              </p>
+            </div>
+
+            {isAdmin && (
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={handleTogglePoolClosed}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-white/15 hover:bg-white/25 transition cursor-pointer"
+                >
+                  {isClosed ? <Unlock size={14} /> : <Lock size={14} />}
+                  {isClosed ? 'Reabrir' : 'Encerrar após sorteio'}
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mt-4">
+            <div className="bg-white/10 rounded-xl p-3">
+              <div className="text-[10px] uppercase tracking-wider text-emerald-100">Arrecadado</div>
+              <div className="text-base sm:text-lg font-black text-amber-300 tabular-nums">{formatBRL(summary.totalCollected)}</div>
+              <div className="text-[10px] text-emerald-100">Previsto: {formatBRL(summary.totalExpected)}</div>
+            </div>
+            <div className="bg-white/10 rounded-xl p-3">
+              <div className="text-[10px] uppercase tracking-wider text-emerald-100">Pendente</div>
+              <div className="text-base sm:text-lg font-black text-rose-200 tabular-nums">{formatBRL(summary.totalPending)}</div>
+              <div className="text-[10px] text-emerald-100">{summary.pendingCount + summary.partialCount} participante(s)</div>
+            </div>
+            <div className="bg-white/10 rounded-xl p-3">
+              <div className="text-[10px] uppercase tracking-wider text-emerald-100">Cotas & Pessoas</div>
+              <div className="text-base sm:text-lg font-black tabular-nums">{summary.totalQuotas} cota(s)</div>
+              <div className="text-[10px] text-emerald-100">{summary.annualCount} anual • {summary.externalCount} externo</div>
+            </div>
+            <div className="bg-white/10 rounded-xl p-3">
+              <div className="text-[10px] uppercase tracking-wider text-emerald-100">Apostas ({summary.totalBetsCount})</div>
+              <div className="text-base sm:text-lg font-black tabular-nums">{formatBRL(summary.totalBetsCost)}</div>
+              <div className={`text-[10px] font-bold ${summary.balanceAfterBets >= 0 ? 'text-emerald-200' : 'text-rose-200'}`}>
+                Saldo: {formatBRL(summary.balanceAfterBets)}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Aviso de separação */}
+        <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs text-emerald-900 flex items-center gap-2">
+          <AlertCircle size={16} className="shrink-0 text-emerald-700" />
+          <span>
+            Este evento possui <strong>controle totalmente separado</strong> da Lotofácil e da Mega-Sena normal. Participantes externos cadastrados aqui <strong>não</strong> entram no grupo anual.
+          </span>
+        </div>
+
+        {/* Abas internas */}
+        <div className="flex gap-1.5 overflow-x-auto pb-1">
+          {[
+            { id: 'participants', label: `Participantes (${summary.totalParticipants})`, icon: Users },
+            { id: 'bets', label: `Apostas (${summary.totalBetsCount})`, icon: Ticket },
+            { id: 'results', label: 'Conferir Resultado', icon: Trophy },
+            { id: 'summary', label: 'Resumo & Valores', icon: DollarSign }
+          ].map(t => {
+            const Icon = t.icon;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setActiveTab(t.id as any)}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition cursor-pointer border ${
+                  activeTab === t.id
+                    ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <Icon size={14} /> {t.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* ABA 1: PARTICIPANTES */}
+        {activeTab === 'participants' && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-black text-slate-900 text-sm">Participantes de {activePool.title}</h2>
+                <p className="text-[11px] text-slate-500">Reutilize cadastros do bolão anual (sem duplicar) ou adicione convidados externos.</p>
+              </div>
+              {canManage && !isClosed && (
+                <button
+                  type="button"
+                  onClick={() => setShowAddParticipant(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-xs cursor-pointer"
+                >
+                  <UserPlus size={14} /> Adicionar Participante
+                </button>
+              )}
+            </div>
+
+            {activePool.participants.length === 0 ? (
+              <div className="text-center py-10 text-slate-500 text-xs">
+                Nenhum participante inscrito neste bolão especial ainda.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {activePool.participants.map(p => {
+                  const fin = computeParticipantFinancials(p, activePool.quotaValue);
+                  const prize = evaluation.participantPrizes.get(p.id) || 0;
+                  const waUrl = p.phone
+                    ? `https://wa.me/${normalizeBrazilianPhoneDigits(p.phone)}?text=${encodeURIComponent(
+                        `Olá ${p.displayName}! Resumo do bolão ${activePool.title}: ${fin.quotas} cota(s) (${formatBRL(fin.amountDue)}). Pago: ${formatBRL(fin.amountPaid)}. Pendente: ${formatBRL(fin.amountPending)}.${activePool.pixKey ? ` PIX: ${activePool.pixKey}` : ''}`
+                      )}`
+                    : '';
+                  return (
+                    <div key={p.id} className="border border-slate-200 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/70 transition">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-bold text-slate-900 text-sm">{p.displayName}</span>
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                            p.source === 'external' ? 'bg-amber-50 text-amber-800 border border-amber-200' : 'bg-blue-50 text-blue-700 border border-blue-200'
+                          }`}>
+                            {p.source === 'external' ? 'Externo' : 'Do Bolão Anual'}
+                          </span>
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                            fin.status === 'Pago'
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              : fin.status === 'Parcial'
+                                ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                                : 'bg-rose-50 text-rose-700 border border-rose-200'
+                          }`}>
+                            {fin.status}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-600 flex flex-wrap gap-x-3 gap-y-0.5">
+                          {p.phone && <span className="font-mono">{formatPhoneDisplay(p.phone)}</span>}
+                          <span><strong>{fin.quotas}</strong> cota(s) = <strong>{formatBRL(fin.amountDue)}</strong></span>
+                          <span>Pago: <strong className="text-emerald-700">{formatBRL(fin.amountPaid)}</strong></span>
+                          {fin.amountPending > 0 && <span>Falta: <strong className="text-rose-600">{formatBRL(fin.amountPending)}</strong></span>}
+                          {prize > 0 && <span>Prêmio estimado: <strong className="text-purple-700">{formatBRL(prize)}</strong></span>}
+                        </div>
+                        {(p.receiptNote || p.notes) && (
+                          <div className="text-[10px] text-slate-500">
+                            {p.receiptNote ? `Comprovante: ${p.receiptNote}` : ''}
+                            {p.receiptNote && p.notes ? ' • ' : ''}
+                            {p.notes || ''}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {waUrl && (
+                          <a
+                            href={waUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold"
+                          >
+                            <MessageCircle size={13} /> WhatsApp
+                          </a>
+                        )}
+                        {canManage && !isClosed && fin.status !== 'Pago' && (
+                          <button
+                            type="button"
+                            onClick={() => handleMarkParticipantFullPaid(p)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                          >
+                            <CheckCircle2 size={13} /> Quitar
+                          </button>
+                        )}
+                        {canManage && !isClosed && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingParticipant(p);
+                                setEditPQuotas(p.quotas);
+                                setEditPPaid(String(p.amountPaid));
+                                setEditPReceiptNote(p.receiptNote || '');
+                                setEditPNotes(p.notes || '');
+                              }}
+                              className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+                              title="Editar cotas e pagamento"
+                            >
+                              <Edit3 size={14} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveParticipant(p)}
+                              className="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 cursor-pointer"
+                              title="Remover deste bolão especial"
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ABA 2: APOSTAS (6 A 20 DEZENAS, 01 A 60) */}
+        {activeTab === 'bets' && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-black text-slate-900 text-sm">Apostas da Mega da Virada (6 a 20 dezenas)</h2>
+                <p className="text-[11px] text-slate-500">Custo oficial Caixa calculado automaticamente • Vincule quem participa de cada jogo.</p>
+              </div>
+              {canManage && !isClosed && (
+                <button
+                  type="button"
+                  onClick={handleOpenAddBet}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-xs cursor-pointer"
+                >
+                  <Plus size={14} /> Nova Aposta
+                </button>
+              )}
+            </div>
+
+            {activePool.bets.length === 0 ? (
+              <div className="text-center py-10 text-slate-500 text-xs">
+                Nenhuma aposta registrada neste bolão especial ainda.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {activePool.bets.map(bet => {
+                  const res = evaluation.betResults.find(r => r.bet.id === bet.id);
+                  const joinedNames = activePool.participants
+                    .filter(p => bet.participantIds.length === 0 || bet.participantIds.includes(p.id))
+                    .map(p => p.displayName);
+                  return (
+                    <div key={bet.id} className="border border-slate-200 rounded-xl p-3.5 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-black text-slate-900 text-sm">{bet.label || 'Aposta'}</span>
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700">
+                            {bet.numbers.length} dezenas
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                            {formatBRL(bet.cost)}
+                          </span>
+                          {res && (
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                              res.isWinner ? 'bg-purple-600 text-white' : 'bg-slate-100 text-slate-600'
+                            }`}>
+                              {res.hits} acerto(s)
+                            </span>
+                          )}
+                        </div>
+                        {canManage && !isClosed && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveBet(bet)}
+                            className="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 cursor-pointer"
+                            title="Excluir aposta"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {bet.numbers.map(n => {
+                          const hit = res?.matchedNumbers?.includes(n);
+                          return (
+                            <span
+                              key={n}
+                              className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-black tabular-nums ${
+                                hit
+                                  ? 'bg-emerald-600 text-white ring-2 ring-amber-300'
+                                  : 'bg-slate-100 text-slate-800 border border-slate-200'
+                              }`}
+                            >
+                              {formatDezena(n)}
+                            </span>
+                          );
+                        })}
+                      </div>
+
+                      <div className="text-[11px] text-slate-600 pt-1 border-t border-slate-100">
+                        <strong>Participantes ({joinedNames.length}):</strong>{' '}
+                        {joinedNames.length > 0 ? joinedNames.join(', ') : 'Nenhum selecionado'}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ABA 3: CONFERÊNCIA DE RESULTADO */}
+        {activeTab === 'results' && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4 shadow-xs">
+            <h2 className="font-black text-slate-900 text-sm flex items-center gap-2">
+              <Trophy size={16} className="text-amber-500" /> Conferência de Resultados e Prêmios
+            </h2>
+
+            <form onSubmit={handleSaveOfficialResult} className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">Nº do Concurso</label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="number"
+                      placeholder="Ex: 2955"
+                      value={resContest}
+                      onChange={e => setResContest(e.target.value)}
+                      className="w-full border border-slate-300 rounded-lg p-2 text-xs bg-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleFetchOfficialResult}
+                      disabled={isFetchingResult}
+                      className="px-3 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw size={12} className={isFetchingResult ? 'animate-spin' : ''} /> Buscar
+                    </button>
+                  </div>
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">6 Dezenas Sorteadas (01 a 60)</label>
+                  <input
+                    type="text"
+                    placeholder="Ex: 01 12 24 35 48 59"
+                    value={resDrawnText}
+                    onChange={e => setResDrawnText(e.target.value)}
+                    className="w-full border border-slate-300 rounded-lg p-2 text-xs font-mono bg-white"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">Rateio Quadra (R$ oficial)</label>
+                  <input type="text" placeholder="0,00" value={resPrize4} onChange={e => setResPrize4(e.target.value)} className="w-full border border-slate-300 rounded-lg p-2 text-xs bg-white" />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">Rateio Quina (R$ oficial)</label>
+                  <input type="text" placeholder="0,00" value={resPrize5} onChange={e => setResPrize5(e.target.value)} className="w-full border border-slate-300 rounded-lg p-2 text-xs bg-white" />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">Rateio Sena (R$ oficial)</label>
+                  <input type="text" placeholder="0,00" value={resPrize6} onChange={e => setResPrize6(e.target.value)} className="w-full border border-slate-300 rounded-lg p-2 text-xs bg-white" />
+                </div>
+              </div>
+
+              {canManage && (
+                <div className="flex justify-end">
+                  <button type="submit" className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer">
+                    Salvar Resultado & Conferir Apostas
+                  </button>
+                </div>
+              )}
+            </form>
+
+            {evaluation.hasResult ? (
+              <div className="space-y-3">
+                <div className="bg-purple-50 border border-purple-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs text-purple-900">
+                    <strong>Dezenas Sorteadas:</strong>{' '}
+                    <span className="font-mono font-black">{activePool.officialResult?.drawnNumbers.map(formatDezena).join(' - ')}</span>
+                  </div>
+                  <div className="text-sm font-black text-purple-900">
+                    Prêmio Total: {formatBRL(evaluation.totalPrize)}
+                  </div>
+                </div>
+
+                {evaluation.betResults.map(r => (
+                  <div key={r.bet.id} className={`border rounded-xl p-3 text-xs space-y-1 ${r.isWinner ? 'border-emerald-400 bg-emerald-50' : 'border-slate-200 bg-white'}`}>
+                    <div className="flex flex-wrap justify-between gap-2 font-bold">
+                      <span>{r.bet.label} ({r.bet.numbers.length} dezenas)</span>
+                      <span className={r.isWinner ? 'text-emerald-800' : 'text-slate-600'}>{r.statusText}</span>
+                    </div>
+                    {r.explanation && <div className="text-[11px] text-emerald-900">{r.explanation}</div>}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500 text-center py-6">Informe ou busque o resultado oficial para conferir Quadra, Quina e Sena automaticamente.</p>
+            )}
+          </div>
+        )}
+
+        {/* ABA 4: RESUMO DE VALORES */}
+        {activeTab === 'summary' && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4 shadow-xs">
+            <h2 className="font-black text-slate-900 text-sm">Lista Consolidada de Participantes e Valores</h2>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-[10px] uppercase text-slate-500">
+                    <th className="py-2.5 px-3">Participante</th>
+                    <th className="py-2.5 px-2 text-center">Origem</th>
+                    <th className="py-2.5 px-2 text-center">Cotas</th>
+                    <th className="py-2.5 px-2 text-right">Devido</th>
+                    <th className="py-2.5 px-2 text-right">Pago</th>
+                    <th className="py-2.5 px-2 text-right">Pendente</th>
+                    <th className="py-2.5 px-2 text-right">Prêmio</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {activePool.participants.map(p => {
+                    const fin = computeParticipantFinancials(p, activePool.quotaValue);
+                    const prize = evaluation.participantPrizes.get(p.id) || 0;
+                    return (
+                      <tr key={p.id}>
+                        <td className="py-2.5 px-3 font-semibold text-slate-900">{p.displayName}</td>
+                        <td className="py-2.5 px-2 text-center">{p.source === 'external' ? 'Externo' : 'Anual'}</td>
+                        <td className="py-2.5 px-2 text-center font-bold">{fin.quotas}</td>
+                        <td className="py-2.5 px-2 text-right tabular-nums">{formatBRL(fin.amountDue)}</td>
+                        <td className="py-2.5 px-2 text-right text-emerald-700 font-bold tabular-nums">{formatBRL(fin.amountPaid)}</td>
+                        <td className="py-2.5 px-2 text-right text-rose-600 font-bold tabular-nums">{formatBRL(fin.amountPending)}</td>
+                        <td className="py-2.5 px-2 text-right text-purple-700 font-bold tabular-nums">{formatBRL(prize)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t-2 border-slate-200 bg-slate-50 font-black">
+                    <td className="py-2.5 px-3">TOTAL</td>
+                    <td className="py-2.5 px-2 text-center">{summary.totalParticipants}</td>
+                    <td className="py-2.5 px-2 text-center">{summary.totalQuotas}</td>
+                    <td className="py-2.5 px-2 text-right tabular-nums">{formatBRL(summary.totalExpected)}</td>
+                    <td className="py-2.5 px-2 text-right text-emerald-700 tabular-nums">{formatBRL(summary.totalCollected)}</td>
+                    <td className="py-2.5 px-2 text-right text-rose-600 tabular-nums">{formatBRL(summary.totalPending)}</td>
+                    <td className="py-2.5 px-2 text-right text-purple-700 tabular-nums">{formatBRL(evaluation.totalPrize)}</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* MODAL: ADICIONAR PARTICIPANTE */}
+        {showAddParticipant && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl">
+              <div className="flex justify-between items-center border-b pb-2">
+                <h3 className="font-black text-slate-900 text-sm">Adicionar Participante em {activePool.title}</h3>
+                <button type="button" onClick={() => setShowAddParticipant(false)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer">✕</button>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setParticipantMode('external')}
+                  className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
+                    participantMode === 'external' ? 'bg-amber-50 border-amber-400 text-amber-900' : 'bg-slate-50 border-slate-200 text-slate-600'
+                  }`}
+                >
+                  Participante Externo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setParticipantMode('annual')}
+                  className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
+                    participantMode === 'annual' ? 'bg-blue-50 border-blue-400 text-blue-900' : 'bg-slate-50 border-slate-200 text-slate-600'
+                  }`}
+                >
+                  Do Bolão Anual
+                </button>
+              </div>
+
+              <form onSubmit={handleAddParticipant} className="space-y-3">
+                {participantMode === 'external' ? (
+                  <>
+                    <input type="text" required placeholder="Nome completo *" value={extName} onChange={e => setExtName(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2.5 text-xs" />
+                    <input type="tel" placeholder="WhatsApp / Celular (com DDD)" value={extPhone} onChange={e => setExtPhone(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2.5 text-xs" />
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] font-bold text-slate-600 mb-1">Cotas</label>
+                        <input type="number" min={1} value={extQuotas} onChange={e => setExtQuotas(Math.max(1, Number(e.target.value) || 1))} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-slate-600 mb-1">Valor Pago (R$)</label>
+                        <input type="text" value={extPaid} onChange={e => setExtPaid(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
+                      </div>
+                    </div>
+                    <input type="text" placeholder="Observações (opcional)" value={extNotes} onChange={e => setExtNotes(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2.5 text-xs" />
+                    <p className="text-[10px] text-amber-800 bg-amber-50 p-2 rounded-lg">
+                      Este contato será salvo <strong>somente</strong> neste bolão especial e não aparecerá no bolão anual.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <select required value={selectedAnnualId} onChange={e => setSelectedAnnualId(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2.5 text-xs bg-white">
+                      <option value="">Selecione um participante já cadastrado...</option>
+                      {activeAnnualMembers.map(m => (
+                        <option key={m.id} value={m.id}>
+                          {m.displayName} {m.phone ? `(${formatPhoneDisplay(m.phone)})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] font-bold text-slate-600 mb-1">Cotas neste evento</label>
+                        <input type="number" min={1} value={annualQuotas} onChange={e => setAnnualQuotas(Math.max(1, Number(e.target.value) || 1))} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-slate-600 mb-1">Valor Pago (R$)</label>
+                        <input type="text" value={annualPaid} onChange={e => setAnnualPaid(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
+                      </div>
+                    </div>
+                    <p className="text-[10px] text-blue-800 bg-blue-50 p-2 rounded-lg">
+                      Reutiliza o cadastro existente sem duplicar pessoas. Cotas e pagamentos ficam independentes do bolão anual.
+                    </p>
+                  </>
+                )}
+
+                <div className="flex gap-2 pt-2">
+                  <button type="button" onClick={() => setShowAddParticipant(false)} className="flex-1 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Cancelar</button>
+                  <button type="submit" className="flex-1 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer">Adicionar</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* MODAL: EDITAR PARTICIPANTE */}
+        {editingParticipant && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+            <form onSubmit={handleSaveParticipantEdit} className="bg-white rounded-2xl max-w-md w-full p-5 space-y-3 shadow-2xl">
+              <div className="flex justify-between items-center border-b pb-2">
+                <h3 className="font-black text-slate-900 text-sm">Editar — {editingParticipant.displayName}</h3>
+                <button type="button" onClick={() => setEditingParticipant(null)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer">✕</button>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-600 mb-1">Cotas</label>
+                  <input type="number" min={1} value={editPQuotas} onChange={e => setEditPQuotas(Math.max(1, Number(e.target.value) || 1))} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-600 mb-1">Valor Pago (R$)</label>
+                  <input type="text" value={editPPaid} onChange={e => setEditPPaid(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
+                </div>
+              </div>
+              <div className="text-[11px] text-slate-600">
+                Valor devido: <strong>{formatBRL((Number(editPQuotas) || 1) * activePool.quotaValue)}</strong>
+              </div>
+              <input type="text" placeholder="Referência/Comprovante PIX (ex: PIX 20/12)" value={editPReceiptNote} onChange={e => setEditPReceiptNote(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs" />
+              <input type="text" placeholder="Observações" value={editPNotes} onChange={e => setEditPNotes(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs" />
+              <div className="flex gap-2 pt-2">
+                <button type="button" onClick={() => setEditingParticipant(null)} className="flex-1 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Voltar</button>
+                <button type="submit" className="flex-1 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer">Salvar</button>
+              </div>
+            </form>
+          </div>
+        )}
+
+        {/* MODAL: NOVA APOSTA (6 A 20 DEZENAS) */}
+        {showAddBet && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+            <form onSubmit={handleSaveBet} className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-5 space-y-4 shadow-2xl">
+              <div className="flex justify-between items-center border-b pb-2">
+                <div>
+                  <h3 className="font-black text-slate-900 text-sm">Registrar Aposta — {activePool.title}</h3>
+                  <p className="text-[11px] text-slate-500">Selecione de 6 a 20 dezenas (01 a 60)</p>
+                </div>
+                <button type="button" onClick={() => setShowAddBet(false)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer">✕</button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input type="text" placeholder="Identificação (ex: Jogo 01)" value={betLabel} onChange={e => setBetLabel(e.target.value)} className="border border-slate-300 rounded-xl p-2 text-xs font-semibold" />
+                <div className="flex gap-1.5">
+                  <input type="text" placeholder="Colar dezenas (ex: 05 12 23 34 45 58)" value={betPasteText} onChange={e => setBetPasteText(e.target.value)} className="flex-1 border border-slate-300 rounded-xl p-2 text-xs font-mono" />
+                  <button type="button" onClick={applyPasteNumbers} className="px-3 rounded-xl bg-slate-800 text-white text-xs font-bold cursor-pointer">Aplicar</button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-10 gap-1.5">
+                {Array.from({ length: 60 }, (_, idx) => idx + 1).map(n => {
+                  const selected = betNumbers.includes(n);
+                  return (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => toggleBetNumber(n)}
+                      className={`h-8 rounded-lg text-xs font-bold tabular-nums transition cursor-pointer ${
+                        selected
+                          ? 'bg-emerald-600 text-white shadow-xs'
+                          : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                      }`}
+                    >
+                      {formatDezena(n)}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs">
+                <span><strong>{betNumbers.length}</strong> dezena(s) selecionada(s)</span>
+                <span className="font-black text-emerald-900">
+                  Custo oficial Caixa: {currentBetCost > 0 ? formatBRL(currentBetCost) : 'Selecione 6 a 20 dezenas'}
+                </span>
+              </div>
+
+              {activePool.participants.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-800">Participantes deste jogo ({betParticipantIds.length}/{activePool.participants.length})</span>
+                    <div className="flex gap-2">
+                      <button type="button" onClick={() => setBetParticipantIds(activePool.participants.map(p => p.id))} className="text-[11px] font-bold text-emerald-700 hover:underline cursor-pointer">Marcar todos</button>
+                      <button type="button" onClick={() => setBetParticipantIds([])} className="text-[11px] font-bold text-slate-500 hover:underline cursor-pointer">Limpar</button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto border border-slate-200 rounded-xl p-2">
+                    {activePool.participants.map(p => {
+                      const checked = betParticipantIds.includes(p.id);
+                      return (
+                        <label key={p.id} className="flex items-center gap-2 text-xs p-1.5 rounded-lg hover:bg-slate-50 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setBetParticipantIds(prev => (checked ? prev.filter(id => id !== p.id) : [...prev, p.id]))
+                            }
+                          />
+                          <span className="font-semibold text-slate-800 truncate">{p.displayName}</span>
+                          <span className="text-[10px] text-slate-500 ml-auto">{p.quotas}c</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex gap-2 pt-2">
+                <button type="button" onClick={() => setShowAddBet(false)} className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Cancelar</button>
+                <button type="submit" className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer">Salvar Aposta</button>
+              </div>
+            </form>
+          </div>
+        )}
+
+        {/* MODAL DE CONFIRMAÇÃO */}
+        {confirmDialog && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-[60] flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-2xl">
+              <h3 className="font-black text-slate-900 text-sm">{confirmDialog.title}</h3>
+              <p className="text-xs text-slate-600">{confirmDialog.message}</p>
+              <div className="flex gap-2 justify-end">
+                <button type="button" onClick={() => setConfirmDialog(null)} className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Cancelar</button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await confirmDialog.onConfirm();
+                    setConfirmDialog(null);
+                  }}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black cursor-pointer"
+                >
+                  Confirmar
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // LISTA DE BOLÕES ESPECIAIS (ANO A ANO)
+  // =========================================================================
+  return (
+    <div className="max-w-5xl mx-auto space-y-4">
+      <div className="bg-gradient-to-r from-emerald-900 via-teal-800 to-emerald-900 text-white rounded-2xl p-5 shadow-md flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl sm:text-2xl font-black flex items-center gap-2">
+            <Sparkles size={22} className="text-amber-300" /> BOLÕES ESPECIAIS
+          </h1>
+          <p className="text-xs text-emerald-100 mt-1">
+            Organize a <strong>Mega da Virada</strong> ano a ano com participantes externos, cotas, apostas e prêmios separados do bolão anual.
+          </p>
+        </div>
+        {canManage && (
+          <button
+            type="button"
+            onClick={() => {
+              setNewYear(currentYear);
+              setNewTitle(`Mega da Virada ${currentYear}`);
+              setNewDrawDate(`${currentYear}-12-31`);
+              setShowCreateModal(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-emerald-950 text-xs font-black shadow-md transition cursor-pointer"
+          >
+            <Plus size={16} /> Abrir Mega da Virada
+          </button>
+        )}
+      </div>
+
+      {loading ? (
+        <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-xs text-slate-500">
+          Carregando bolões especiais...
+        </div>
+      ) : pools.length === 0 ? (
+        <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-3">
+          <div className="text-4xl">🎆</div>
+          <h2 className="font-black text-slate-800 text-base">Nenhum Bolão Especial criado ainda</h2>
+          <p className="text-xs text-slate-500 max-w-md mx-auto">
+            Abra o bolão da <strong>Mega da Virada {currentYear}</strong> para cadastrar participantes externos ou reutilizar membros do grupo anual sem misturar com a Lotofácil nem com a Mega-Sena normal.
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          {pools.map(pool => {
+            const s = computeSpecialPoolSummary(pool);
+            const ev = evaluateSpecialPoolResults(pool);
+            return (
+              <div
+                key={pool.id}
+                onClick={() => {
+                  setSelectedPoolId(pool.id);
+                  setActiveTab('participants');
+                }}
+                className="bg-white rounded-2xl border border-slate-200 hover:border-emerald-400 hover:shadow-md transition p-4 space-y-3 cursor-pointer"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="font-black text-slate-900 text-base">{pool.title}</h3>
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                        pool.status === 'closed' ? 'bg-slate-200 text-slate-700' : 'bg-emerald-100 text-emerald-800'
+                      }`}>
+                        {pool.status === 'closed' ? '🔒 Encerrado' : '🟢 Aberto'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Ano {pool.year} • Cota {formatBRL(pool.quotaValue)} • <span className="font-mono">{pool.poolId}</span>
+                    </div>
+                  </div>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDeletePool(pool);
+                      }}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                      title="Excluir evento"
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 text-center bg-slate-50 rounded-xl p-2.5 text-xs">
+                  <div>
+                    <div className="text-[10px] text-slate-500">Arrecadado</div>
+                    <div className="font-black text-emerald-700 tabular-nums">{formatBRL(s.totalCollected)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500">Pendente</div>
+                    <div className="font-black text-rose-600 tabular-nums">{formatBRL(s.totalPending)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500">Cotas / Jogos</div>
+                    <div className="font-black text-slate-800 tabular-nums">{s.totalQuotas}c / {s.totalBetsCount}j</div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between text-[11px] text-slate-600">
+                  <span>{s.totalParticipants} participante(s) ({s.externalCount} ext.)</span>
+                  {ev.hasResult ? (
+                    <span className="font-bold text-purple-700">Conferido • {formatBRL(ev.totalPrize)}</span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-slate-500"><Clock size={12} /> Aguardando sorteio</span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* MODAL: CRIAR BOLÃO ESPECIAL */}
+      {showCreateModal && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+          <form onSubmit={handleCreatePool} className="bg-white rounded-2xl max-w-md w-full p-5 space-y-3 shadow-2xl">
+            <div className="flex justify-between items-center border-b pb-2">
+              <h3 className="font-black text-slate-900 text-sm flex items-center gap-1.5">
+                <Sparkles size={16} className="text-amber-500" /> Abrir Novo Bolão Mega da Virada
+              </h3>
+              <button type="button" onClick={() => setShowCreateModal(false)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer">✕</button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] font-bold text-slate-700 mb-1">Ano do Evento *</label>
+                <input
+                  type="number"
+                  min={2020}
+                  max={2100}
+                  required
+                  value={newYear}
+                  onChange={e => {
+                    const y = Number(e.target.value) || currentYear;
+                    setNewYear(y);
+                    setNewTitle(`Mega da Virada ${y}`);
+                    setNewDrawDate(`${y}-12-31`);
+                  }}
+                  className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-slate-700 mb-1">Valor da Cota (R$) *</label>
+                <input type="text" required value={newQuotaValue} onChange={e => setNewQuotaValue(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
+              </div>
+            </div>
+            <div>
+              <label className="block text-[10px] font-bold text-slate-700 mb-1">Nome do Bolão *</label>
+              <input type="text" required value={newTitle} onChange={e => setNewTitle(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-semibold" />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] font-bold text-slate-700 mb-1">Concurso (opcional)</label>
+                <input type="number" placeholder="Ex: 2955" value={newContestNumber} onChange={e => setNewContestNumber(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs" />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-slate-700 mb-1">Data do Sorteio</label>
+                <input type="date" value={newDrawDate} onChange={e => setNewDrawDate(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs" />
+              </div>
+            </div>
+            <div>
+              <label className="block text-[10px] font-bold text-slate-700 mb-1">Chave PIX do Evento</label>
+              <input type="text" value={newPixKey} onChange={e => setNewPixKey(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs" />
+            </div>
+            <div>
+              <label className="block text-[10px] font-bold text-slate-700 mb-1">Observações</label>
+              <textarea rows={2} value={newNotes} onChange={e => setNewNotes(e.target.value)} placeholder="Regras específicas deste evento..." className="w-full border border-slate-300 rounded-xl p-2 text-xs resize-none" />
+            </div>
+            <div className="flex gap-2 pt-2">
+              <button type="button" onClick={() => setShowCreateModal(false)} className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Cancelar</button>
+              <button type="submit" disabled={isCreating} className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer disabled:opacity-50">
+                {isCreating ? 'Criando...' : 'Criar Bolão Especial'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {confirmDialog && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-[60] flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-2xl">
+            <h3 className="font-black text-slate-900 text-sm">{confirmDialog.title}</h3>
+            <p className="text-xs text-slate-600">{confirmDialog.message}</p>
+            <div className="flex gap-2 justify-end">
+              <button type="button" onClick={() => setConfirmDialog(null)} className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Cancelar</button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await confirmDialog.onConfirm();
+                  setConfirmDialog(null);
+                }}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black cursor-pointer"
+              >
+                Confirmar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

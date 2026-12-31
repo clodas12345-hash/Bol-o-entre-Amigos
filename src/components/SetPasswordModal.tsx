@@ -1,19 +1,22 @@
 import React, { useState } from 'react';
 import { doc, updateDoc } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { db, isNativeApk } from '../lib/firebase';
+import { updateLinkedMemberDocs } from '../lib/participantUtils';
+import { getPreviewSandboxMembers, setPreviewSandboxMembers } from '../lib/previewSandbox';
 import { useToast } from './NotificationManager';
 import bcrypt from 'bcryptjs';
 import { Eye, EyeOff } from 'lucide-react';
 
 interface SetPasswordModalProps {
   userId: string;
+  memberData?: any;
   onClose: () => void;
   onSuccess: () => void;
   onSignOut?: () => void;
   canSkip?: boolean;
 }
 
-export default function SetPasswordModal({ userId, onClose, onSuccess, onSignOut, canSkip = false }: SetPasswordModalProps) {
+export default function SetPasswordModal({ userId, memberData, onClose, onSuccess, onSignOut, canSkip = false }: SetPasswordModalProps) {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -35,32 +38,49 @@ export default function SetPasswordModal({ userId, onClose, onSuccess, onSignOut
     setLoading(true);
     try {
       const passwordHash = await bcrypt.hash(password, 10);
-      
-      // Update in both collections just in case
-      if (!userId) {
+      const targetId = userId || memberData?.id || memberData?.uid;
+
+      if (!targetId) {
         addToast('Erro: ID do usuário inválido.', 'error');
         return;
       }
-      
-      let success = false;
-      try {
-        await updateDoc(doc(db, 'users', userId), { passwordHash, passwordSet: true });
-        success = true;
-      } catch (err) {
-        console.warn('Could not update users collection:', err);
+
+      if (!isNativeApk) {
+        const current = getPreviewSandboxMembers();
+        setPreviewSandboxMembers(
+          current.map((m: any) =>
+            m.id === targetId || m.uid === targetId ? { ...m, passwordHash, passwordSet: true } : m
+          )
+        );
+        window.dispatchEvent(new Event('bolao-members-updated'));
+        addToast('Senha definida com sucesso!', 'success');
+        onSuccess();
+        return;
       }
 
-      try {
-        await updateDoc(doc(db, 'members', userId), { passwordHash, passwordSet: true });
-        success = true;
-      } catch (err) {
-        console.warn('Could not update members collection:', err);
+      let updatedCount = 0;
+      if (memberData) {
+        const res = await updateLinkedMemberDocs(db, memberData, { passwordHash, passwordSet: true });
+        updatedCount += res.updatedCount;
       }
 
-      if (!success) {
+      if (updatedCount === 0) {
+        try {
+          await updateDoc(doc(db, 'users', targetId), { passwordHash, passwordSet: true });
+          updatedCount++;
+        } catch {}
+
+        try {
+          await updateDoc(doc(db, 'members', targetId), { passwordHash, passwordSet: true });
+          updatedCount++;
+        } catch {}
+      }
+
+      if (updatedCount === 0) {
         throw new Error('Não foi possível encontrar o registro do usuário para atualizar a senha.');
       }
 
+      window.dispatchEvent(new Event('bolao-members-updated'));
       addToast('Senha definida com sucesso!', 'success');
       onSuccess();
     } catch (err) {

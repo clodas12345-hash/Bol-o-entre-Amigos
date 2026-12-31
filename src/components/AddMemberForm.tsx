@@ -1,8 +1,11 @@
 import { useState } from 'react';
-import { collection, addDoc } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { collection, doc, setDoc, getDocs, serverTimestamp } from 'firebase/firestore';
+import { db, isNativeApk } from '../lib/firebase';
 import { useToast } from './NotificationManager';
 import { normalizeBrazilianPhoneDigits } from '../lib/formatters';
+import { phonesMatch, isPrincipalLotofacilPoolCheck } from '../lib/participantUtils';
+import { usePool } from '../lib/PoolContext';
+import { getPreviewSandboxMembers, setPreviewSandboxMembers } from '../lib/previewSandbox';
 import { Contacts } from '@capacitor-community/contacts';
 import { UserPlus, UserSearch } from 'lucide-react';
 
@@ -11,20 +14,18 @@ export default function AddMemberForm({ onMemberAdded }: { onMemberAdded: () => 
   const [phone, setPhone] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const { addToast } = useToast();
+  const { activePool, selectedModality } = usePool();
 
   const handlePickContact = async () => {
     try {
       const win = window as any;
       const isNative = !!(win.Capacitor && win.Capacitor.isNativePlatform());
 
-      console.log('[ContactPicker] isNative:', isNative, 'Window:', !!win.Capacitor);
-
       if (!isNative) {
         addToast('A busca na agenda só está disponível no aplicativo instalado.', 'info');
         return;
       }
 
-      // Explicitly check if the plugin is available
       if (!Contacts) {
         addToast('Recurso de agenda não disponível.', 'error');
         return;
@@ -35,19 +36,17 @@ export default function AddMemberForm({ onMemberAdded }: { onMemberAdded: () => 
         addToast('Permissão de acesso à agenda negada.', 'error');
         return;
       }
-      
+
       const result: any = await Contacts.pickContact({ projection: { name: true, phones: true } });
       const contact = result.contact;
       if (contact) {
         if (contact.name?.display) setDisplayName(contact.name.display);
         if (contact.phones && contact.phones.length > 0) {
-          // Takes the first phone number found
           setPhone(contact.phones[0].number || '');
         }
       }
     } catch (error: any) {
       console.error('Error picking contact:', error);
-      // Handle the specific error if it's "Not implemented on web"
       if (error.message && error.message.includes('Not implemented')) {
         addToast('A busca na agenda só está disponível no aplicativo instalado.', 'info');
       } else {
@@ -61,18 +60,91 @@ export default function AddMemberForm({ onMemberAdded }: { onMemberAdded: () => 
     if (!displayName.trim()) return;
 
     setIsSubmitting(true);
+    const activeLotteryType = activePool?.lotteryType || selectedModality || 'lotofacil';
+    const activePoolId = activePool?.id || (activeLotteryType === 'megasena' ? 'default_megasena_pool' : 'default_lotofacil_pool');
+    const isPrincipalLotofacil = isPrincipalLotofacilPoolCheck(activePoolId, activeLotteryType, activePool?.name);
+    const normalizedPhone = phone.trim() ? normalizeBrazilianPhoneDigits(phone) : '';
+    const nowIso = new Date().toISOString();
+
     try {
-      const normalizedPhone = phone.trim() ? normalizeBrazilianPhoneDigits(phone) : '';
-      await addDoc(collection(db, 'users'), {
+      if (!isNativeApk) {
+        const existing = getPreviewSandboxMembers();
+        if (normalizedPhone && existing.some((m: any) => m.rejected !== true && phonesMatch(m.phone, normalizedPhone))) {
+          addToast('Este telefone já está cadastrado!', 'error');
+          setIsSubmitting(false);
+          return;
+        }
+        const id = `preview_member_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        setPreviewSandboxMembers([
+          ...existing,
+          {
+            id,
+            uid: id,
+            displayName: displayName.trim(),
+            name: displayName.trim(),
+            phone: normalizedPhone,
+            quotas: isPrincipalLotofacil ? 1 : 0,
+            poolQuotas: { [activePoolId]: 1 },
+            poolPaymentStatus: {
+              [activePoolId]: { paymentStatus: 'Pendente', lastPaidMonth: '', updatedAt: nowIso }
+            },
+            paymentStatus: 'Pendente',
+            approved: true,
+            active: true,
+            status: 'ativo',
+            role: 'participant',
+            collectionName: 'members',
+            createdAt: nowIso,
+            updatedAt: nowIso
+          }
+        ]);
+        setDisplayName('');
+        setPhone('');
+        window.dispatchEvent(new Event('bolao-members-updated'));
+        onMemberAdded();
+        addToast('Participante adicionado com sucesso!', 'success');
+        return;
+      }
+
+      // Verifica duplicidade nas duas coleções antes de cadastrar
+      if (normalizedPhone) {
+        const [uSnap, mSnap] = await Promise.all([
+          getDocs(collection(db, 'users')).catch(() => null),
+          getDocs(collection(db, 'members')).catch(() => null)
+        ]);
+        const duplicateExists = [
+          ...(uSnap?.docs || []).map(d => d.data()),
+          ...(mSnap?.docs || []).map(d => d.data())
+        ].some(d => d.rejected !== true && d.status !== 'recusado' && phonesMatch(d.phone, normalizedPhone));
+        if (duplicateExists) {
+          addToast('Este número de telefone já está cadastrado para outro participante!', 'error');
+          setIsSubmitting(false);
+          return;
+        }
+      }
+
+      const newRef = doc(collection(db, 'members'));
+      await setDoc(newRef, {
         displayName: displayName.trim(),
+        name: displayName.trim(),
         phone: normalizedPhone,
-        createdAt: new Date(),
+        quotas: isPrincipalLotofacil ? 1 : 0,
+        poolQuotas: { [activePoolId]: 1 },
+        poolPaymentStatus: {
+          [activePoolId]: { paymentStatus: 'Pendente', lastPaidMonth: '', updatedAt: nowIso }
+        },
+        createdAt: serverTimestamp(),
+        updatedAt: nowIso,
         paymentStatus: 'Pendente',
         approved: true,
+        active: true,
+        status: 'ativo',
         role: 'participant'
       });
+
       setDisplayName('');
       setPhone('');
+      window.dispatchEvent(new Event('bolao-members-updated'));
       onMemberAdded();
       addToast('Membro adicionado com sucesso!', 'success');
     } catch (error) {

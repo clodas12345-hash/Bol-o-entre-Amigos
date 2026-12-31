@@ -1,9 +1,11 @@
-import React, { useState, useEffect } from 'react';
-import { doc, updateDoc, setDoc } from 'firebase/firestore';
+import React, { useState } from 'react';
 import { updateProfile } from 'firebase/auth';
-import { auth, db } from '../lib/firebase';
+import { auth, db, isNativeApk } from '../lib/firebase';
 import { useToast } from './NotificationManager';
 import { formatPhoneDisplay, normalizeBrazilianPhoneDigits } from '../lib/formatters';
+import { updateLinkedMemberDocs, normalizeRole, getPoolQuotas, isPrincipalLotofacilPoolCheck } from '../lib/participantUtils';
+import { usePool } from '../lib/PoolContext';
+import { getPreviewSandboxMembers, setPreviewSandboxMembers } from '../lib/previewSandbox';
 
 interface EditProfileModalProps {
   user: any;
@@ -14,6 +16,10 @@ interface EditProfileModalProps {
 
 export default function EditProfileModal({ user, userData, onClose, onSaved }: EditProfileModalProps) {
   const { addToast } = useToast();
+  const { activePool, selectedModality } = usePool();
+  const activeLotteryType = activePool?.lotteryType || selectedModality || 'lotofacil';
+  const activePoolId = activePool?.id || (activeLotteryType === 'megasena' ? 'default_megasena_pool' : 'default_lotofacil_pool');
+  const isPrincipalLotofacilPool = isPrincipalLotofacilPoolCheck(activePoolId, activeLotteryType, activePool?.name);
 
   const [displayName, setDisplayName] = useState(
     userData?.displayName || userData?.name || user?.displayName || ''
@@ -23,14 +29,14 @@ export default function EditProfileModal({ user, userData, onClose, onSaved }: E
   );
 
   const [quotas, setQuotas] = useState<number>(
-    Number(userData?.quotas) > 0 ? Number(userData?.quotas) : 1
+    getPoolQuotas(userData, activePoolId, isPrincipalLotofacilPool) || 1
   );
   const [notes, setNotes] = useState(
     userData?.notes || ''
   );
   const [isSaving, setIsSaving] = useState(false);
 
-  const isAdmin = userData?.role === 'admin';
+  const isAdmin = normalizeRole(userData?.role) === 'admin';
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -41,18 +47,25 @@ export default function EditProfileModal({ user, userData, onClose, onSaved }: E
 
     setIsSaving(true);
     const cleanPhone = normalizeBrazilianPhoneDigits(phone);
-    const userId = user?.uid || user?.id || userData?.id || userData?.uid;
+    const userId = userData?.id || userData?.uid || user?.uid || user?.id;
+    const nowIso = new Date().toISOString();
 
-    const updatedProfileData = {
+    const updatedProfileData: Record<string, any> = {
       displayName: displayName.trim(),
       name: displayName.trim(),
       phone: cleanPhone,
-
-      quotas: Math.max(1, quotas),
       notes: notes.trim(),
-      approved: true,
-      updatedAt: new Date().toISOString()
+      updatedAt: nowIso
     };
+
+    // Apenas admin altera cotas diretamente, respeitando o bolão ativo
+    if (isAdmin) {
+      const safeQuotas = Math.max(isPrincipalLotofacilPool ? 1 : 0, Number(quotas) || 0);
+      updatedProfileData[`poolQuotas.${activePoolId}`] = safeQuotas;
+      if (isPrincipalLotofacilPool) {
+        updatedProfileData.quotas = safeQuotas;
+      }
+    }
 
     try {
       // 1. Atualiza no Firebase Auth se estiver logado via Auth
@@ -66,24 +79,53 @@ export default function EditProfileModal({ user, userData, onClose, onSaved }: E
         }
       }
 
-      // 2. Atualiza no Firestore nas coleções users e members se houver id/uid
-      if (userId) {
-        try {
-          const userDocRef = doc(db, 'users', userId);
-          await setDoc(userDocRef, updatedProfileData, { merge: true });
-        } catch (err) {
-          console.warn('Erro ao salvar em users:', err);
-        }
-
-        try {
-          const memberDocRef = doc(db, 'members', userId);
-          await setDoc(memberDocRef, updatedProfileData, { merge: true });
-        } catch (err) {
-          console.warn('Erro ao salvar em members:', err);
-        }
+      // 2. Atualiza apenas os documentos REAIS vinculados (sem setDoc cego que cria fantasma)
+      if (!isNativeApk && userId) {
+        const current = getPreviewSandboxMembers();
+        const next = current.map((m: any) =>
+          m.id === userId || m.uid === userId
+            ? {
+                ...m,
+                displayName: displayName.trim(),
+                name: displayName.trim(),
+                phone: cleanPhone,
+                notes: notes.trim(),
+                updatedAt: nowIso,
+                ...(isAdmin
+                  ? {
+                      ...(isPrincipalLotofacilPool ? { quotas: Math.max(1, Number(quotas) || 1) } : {}),
+                      poolQuotas: { ...(m.poolQuotas || {}), [activePoolId]: Math.max(isPrincipalLotofacilPool ? 1 : 0, Number(quotas) || 0) }
+                    }
+                  : {})
+              }
+            : m
+        );
+        setPreviewSandboxMembers(next);
+      } else if (userId && !String(userId).startsWith('admin_phone_')) {
+        const targetMember = {
+          ...userData,
+          id: userData?.id || userId,
+          userDocId: userData?.userDocId || (auth.currentUser ? auth.currentUser.uid : undefined),
+          memberDocId: userData?.memberDocId,
+          collectionName: userData?.collectionName || (auth.currentUser ? 'users' : 'members')
+        };
+        await updateLinkedMemberDocs(db, targetMember, updatedProfileData);
       }
 
       // 3. Atualiza sessão local de login via celular e cache de usuário se aplicável
+      const localPatch: Record<string, any> = {
+        displayName: displayName.trim(),
+        name: displayName.trim(),
+        phone: cleanPhone,
+        notes: notes.trim(),
+        updatedAt: nowIso
+      };
+      if (isAdmin) {
+        const safeQuotas = Math.max(isPrincipalLotofacilPool ? 1 : 0, Number(quotas) || 0);
+        localPatch.poolQuotas = { ...(userData?.poolQuotas || {}), [activePoolId]: safeQuotas };
+        if (isPrincipalLotofacilPool) localPatch.quotas = safeQuotas;
+      }
+
       try {
         const savedPhoneUser = localStorage.getItem('bolao_phone_user');
         if (savedPhoneUser) {
@@ -96,7 +138,7 @@ export default function EditProfileModal({ user, userData, onClose, onSaved }: E
             },
             memberData: {
               ...(parsed.memberData || {}),
-              ...updatedProfileData
+              ...localPatch
             }
           };
           localStorage.setItem('bolao_phone_user', JSON.stringify(updated));
@@ -109,19 +151,16 @@ export default function EditProfileModal({ user, userData, onClose, onSaved }: E
         const savedUserData = localStorage.getItem('bolao_cache_user_data');
         if (savedUserData) {
           const parsed = JSON.parse(savedUserData);
-          const updated = {
-            ...parsed,
-            ...updatedProfileData
-          };
-          localStorage.setItem('bolao_cache_user_data', JSON.stringify(updated));
+          localStorage.setItem('bolao_cache_user_data', JSON.stringify({ ...parsed, ...localPatch }));
         }
-      } catch (e) {}
+      } catch {}
 
       localStorage.setItem('bolao_cached_user_name', displayName.trim());
+      window.dispatchEvent(new Event('bolao-members-updated'));
 
       addToast('Cadastro atualizado com sucesso!', 'success');
       if (onSaved) {
-        onSaved(updatedProfileData);
+        onSaved(localPatch);
       }
       onClose();
     } catch (error) {

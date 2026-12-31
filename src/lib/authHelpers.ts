@@ -1,23 +1,25 @@
 import { auth } from './firebase';
+import { ADMIN_EMAIL, isAdminPhoneExact, normalizeRole } from './participantUtils';
 
 export function getIsAdmin(): boolean {
   // 1. Google user admin check
-  if (auth.currentUser?.email === 'clodas12345@gmail.com') return true;
+  if (auth.currentUser?.email === ADMIN_EMAIL) return true;
 
-  // 2. Check local phone user session
+  // 2. Check local phone user session (igualdade exata de telefone normalizado)
   try {
     const phoneUserSaved = localStorage.getItem('bolao_phone_user');
     if (phoneUserSaved) {
       const parsed = JSON.parse(phoneUserSaved);
       const phone = parsed?.memberData?.phone || parsed?.sessionUser?.phone || '';
       const uid = parsed?.sessionUser?.uid || '';
-      const cleanP = phone.replace(/\D/g, '');
       if (
-        parsed?.memberData?.role === 'admin' ||
-        parsed?.sessionUser?.email === 'clodas12345@gmail.com' ||
+        normalizeRole(parsed?.memberData?.role) === 'admin' ||
+        parsed?.sessionUser?.email === ADMIN_EMAIL ||
         uid.startsWith('admin_phone_') ||
-        cleanP.includes('11953292570')
-      ) return true;
+        isAdminPhoneExact(phone)
+      ) {
+        return true;
+      }
     }
   } catch {}
 
@@ -27,12 +29,13 @@ export function getIsAdmin(): boolean {
     if (cachedData) {
       const parsed = JSON.parse(cachedData);
       const phone = parsed?.phone || '';
-      const cleanP = phone.replace(/\D/g, '');
       if (
-        parsed?.role === 'admin' ||
-        parsed?.email === 'clodas12345@gmail.com' ||
-        cleanP.includes('11953292570')
-      ) return true;
+        normalizeRole(parsed?.role) === 'admin' ||
+        parsed?.email === ADMIN_EMAIL ||
+        isAdminPhoneExact(phone)
+      ) {
+        return true;
+      }
     }
   } catch {}
 

@@ -165,6 +165,11 @@ export function normalizeBrazilianPhoneDigits(phone?: string | null): string {
   let digits = phone.replace(/\D/g, '');
   if (!digits) return '';
 
+  // Remove zeros à esquerda (ex: 011999998888 -> 11999998888)
+  while (digits.startsWith('0') && digits.length > 10) {
+    digits = digits.slice(1);
+  }
+
   // Se já tiver DDI 55 e tamanho de 12 ou 13 dígitos (ex: 5511999998888 ou 551188887777)
   if (digits.startsWith('55') && (digits.length === 12 || digits.length === 13)) {
     return digits;

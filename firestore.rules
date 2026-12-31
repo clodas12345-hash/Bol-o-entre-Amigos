@@ -250,5 +250,22 @@ service cloud.firestore {
       allow create, update: if isValidId(pixId) && isValidPayment(request.resource.data);
       allow delete: if isValidId(pixId);
     }
+
+    // Bolões Especiais (ex.: Mega da Virada) - coleção isolada dos bolões anuais
+    // (Regra local preparada para futura publicação; NÃO publicada automaticamente em produção)
+    function isValidSpecialPool(data) {
+      return isNonNegativeNumberOrNull(data, 'quotaValue')
+        && (!('year' in data) || data.year == null || (data.year is number && data.year >= 2000 && data.year <= 2100))
+        && (!('title' in data) || data.title == null || (data.title is string && data.title.size() <= 160))
+        && (!('status' in data) || data.status == null || data.status in ['open', 'closed'])
+        && (!('participants' in data) || data.participants is list)
+        && (!('bets' in data) || data.bets is list);
+    }
+
+    match /special_pools/{poolId} {
+      allow read: if true;
+      allow create, update: if isValidId(poolId) && isValidSpecialPool(request.resource.data);
+      allow delete: if isValidId(poolId);
+    }
   }
 }

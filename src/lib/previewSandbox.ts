@@ -172,3 +172,71 @@ export function subscribePreviewSandboxGames(callback: (games: any[]) => void): 
     }
   };
 }
+
+// =====================================================================
+// SANDBOX LOCAL DE PARTICIPANTES, PAGAMENTOS E BOLÕES ESPECIAIS (PREVIEW)
+// =====================================================================
+export const PREVIEW_MEMBERS_KEY = 'bolao_preview_sandbox_members';
+export const PREVIEW_PAYMENTS_KEY = 'bolao_preview_sandbox_payments';
+export const PREVIEW_SPECIAL_POOLS_KEY = 'bolao_preview_sandbox_special_pools';
+
+export const PREVIEW_MEMBERS_EVENT = 'bolao_preview_members_updated';
+export const PREVIEW_PAYMENTS_EVENT = 'bolao_preview_payments_updated';
+export const PREVIEW_SPECIAL_POOLS_EVENT = 'bolao_preview_special_pools_updated';
+
+function readPreviewArray(key: string): any[] {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePreviewArray(key: string, eventName: string, list: any[]): void {
+  const normalized = Array.isArray(list) ? list.map(serializeValueForPreview) : [];
+  try {
+    localStorage.setItem(key, JSON.stringify(normalized));
+  } catch (err) {
+    console.warn(`[PreviewSandbox] Erro ao salvar ${key}:`, err);
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(eventName, { detail: normalized }));
+  }
+}
+
+function subscribePreviewKey(key: string, eventName: string, callback: (items: any[]) => void): () => void {
+  callback(readPreviewArray(key));
+  const onCustom = (ev: Event) => {
+    const detail = (ev as CustomEvent)?.detail;
+    callback(Array.isArray(detail) ? detail : readPreviewArray(key));
+  };
+  const onStorage = (ev: StorageEvent) => {
+    if (ev.key === key) callback(readPreviewArray(key));
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener(eventName, onCustom);
+    window.addEventListener('storage', onStorage);
+  }
+  return () => {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener(eventName, onCustom);
+      window.removeEventListener('storage', onStorage);
+    }
+  };
+}
+
+export const getPreviewSandboxMembers = () => readPreviewArray(PREVIEW_MEMBERS_KEY);
+export const setPreviewSandboxMembers = (items: any[]) => writePreviewArray(PREVIEW_MEMBERS_KEY, PREVIEW_MEMBERS_EVENT, items);
+export const subscribePreviewSandboxMembers = (cb: (items: any[]) => void) => subscribePreviewKey(PREVIEW_MEMBERS_KEY, PREVIEW_MEMBERS_EVENT, cb);
+
+export const getPreviewSandboxPayments = () => readPreviewArray(PREVIEW_PAYMENTS_KEY);
+export const setPreviewSandboxPayments = (items: any[]) => writePreviewArray(PREVIEW_PAYMENTS_KEY, PREVIEW_PAYMENTS_EVENT, items);
+export const subscribePreviewSandboxPayments = (cb: (items: any[]) => void) => subscribePreviewKey(PREVIEW_PAYMENTS_KEY, PREVIEW_PAYMENTS_EVENT, cb);
+
+export const getPreviewSandboxSpecialPools = () => readPreviewArray(PREVIEW_SPECIAL_POOLS_KEY);
+export const setPreviewSandboxSpecialPools = (items: any[]) => writePreviewArray(PREVIEW_SPECIAL_POOLS_KEY, PREVIEW_SPECIAL_POOLS_EVENT, items);
+export const subscribePreviewSandboxSpecialPools = (cb: (items: any[]) => void) => subscribePreviewKey(PREVIEW_SPECIAL_POOLS_KEY, PREVIEW_SPECIAL_POOLS_EVENT, cb);
+

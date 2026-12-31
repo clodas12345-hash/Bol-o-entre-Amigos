@@ -65,6 +65,8 @@ import { UploadProvider, useUpload } from './lib/UploadContext';
 import { PermissionsProvider, usePermissions } from './lib/PermissionsContext';
 import { PendingRequestsProvider, usePendingRequests } from './lib/PendingRequestsContext';
 import { formatFirstAndLastName, normalizeBrazilianPhoneDigits } from './lib/formatters';
+import { ADMIN_EMAIL, isAdminPhoneExact, normalizeRole } from './lib/participantUtils';
+import SpecialPoolsManager from './components/SpecialPoolsManager';
 import { PermissionKey } from './lib/permissions';
 import { fetchLotteryResultDirectly } from './lib/apiHelper';
 import { checkAndNotifyWinningGamesForResult, checkScheduledPix, startScheduledPixCronService } from './lib/autoNotificationService';
@@ -820,6 +822,7 @@ function Layout({ children, user, userData, isAdmin, onSignOut, onUpdateUserData
       { to: '/desdobramentos', label: 'Desdobramentos', icon: '🎯' },
       { to: '/chat', label: 'Chat', icon: '💬' },
       { to: '/historico-boloes', label: 'Histórico', icon: '📜' },
+      { to: '/boloes-especiais', label: 'Bolões Especiais', icon: '🎆' },
     ];
 
     if (can('members_view')) {
@@ -868,7 +871,8 @@ function Layout({ children, user, userData, isAdmin, onSignOut, onUpdateUserData
   if (isSettingPassword) {
     return (
       <SetPasswordModal 
-        userId={userData.id} 
+        userId={userData.id}
+        memberData={userData}
         onClose={() => {
           // If admin skips, we just let them through this session
           if (isAdmin) {
@@ -1604,17 +1608,23 @@ export default function App() {
     }
   }, [activeUserData?.name, activeUserData?.displayName, activeUser?.displayName, phoneUser]);
 
-  const isUserAdmin = activeUserData?.role === 'admin' ||
-    activeUser?.email === 'clodas12345@gmail.com' ||
+  const isUserAdmin = normalizeRole(activeUserData?.role) === 'admin' ||
+    activeUser?.email === ADMIN_EMAIL ||
     phoneUser?.sessionUser?.uid?.startsWith('admin_phone_') ||
-    (activeUserData?.phone && normalizeBrazilianPhoneDigits(activeUserData.phone).includes('11953292570')) ||
-    (activeUser?.phoneNumber && normalizeBrazilianPhoneDigits(activeUser.phoneNumber).includes('11953292570'));
+    isAdminPhoneExact(activeUserData?.phone) ||
+    isAdminPhoneExact(activeUser?.phoneNumber);
+
+  const phoneUserRef = useRef(phoneUser);
+  phoneUserRef.current = phoneUser;
+  const isUserAdminRef = useRef(isUserAdmin);
+  isUserAdminRef.current = isUserAdmin;
 
   const handleSignOut = () => {
     try {
       localStorage.removeItem('bolao_phone_user');
       localStorage.removeItem('bolao_cache_auth_user');
       localStorage.removeItem('bolao_cache_user_data');
+      window.dispatchEvent(new Event('bolao-auth-updated'));
     } catch {}
     setPhoneUser(null);
     setUserDataState(null);
@@ -1623,51 +1633,78 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!phoneUser?.sessionUser?.uid) return;
-    const phoneUid = phoneUser.sessionUser.uid;
-
+    const phoneUid = phoneUser?.sessionUser?.uid;
+    if (!phoneUid) return;
+    if (!isNativeApk) return;
     if (phoneUid.startsWith('admin_phone_')) {
       return;
     }
 
-    const unsubMember = onSnapshot(doc(db, 'members', phoneUid), (docSnap) => {
-      if (docSnap.exists()) {
-        const mData = docSnap.data();
-        if (isUserAdmin || mData.email === 'clodas12345@gmail.com' || (mData.phone && normalizeBrazilianPhoneDigits(mData.phone).includes('11953292570'))) {
-          mData.role = 'admin';
-        }
-        const updated = {
-          sessionUser: {
-            ...phoneUser.sessionUser,
-            displayName: mData.displayName || mData.name || phoneUser.sessionUser?.displayName || 'Participante'
-          },
-          memberData: { id: docSnap.id, ...mData }
-        };
-        setPhoneUser(updated);
-        localStorage.setItem('bolao_phone_user', JSON.stringify(updated));
-      } else {
-        const unsubUser = onSnapshot(doc(db, 'users', phoneUid), (userSnap) => {
-          if (userSnap.exists()) {
-            const uData = userSnap.data();
-            if (isUserAdmin || uData.email === 'clodas12345@gmail.com' || (uData.phone && normalizeBrazilianPhoneDigits(uData.phone).includes('11953292570'))) {
-              uData.role = 'admin';
-            }
-            const updated = {
-              sessionUser: {
-                ...phoneUser.sessionUser,
-                displayName: uData.displayName || uData.name || phoneUser.sessionUser?.displayName || 'Participante'
-              },
-              memberData: { id: userSnap.id, ...uData }
-            };
-            setPhoneUser(updated);
-            localStorage.setItem('bolao_phone_user', JSON.stringify(updated));
-          }
-        });
-        return () => unsubUser();
-      }
-    });
+    let unsubUser: (() => void) | null = null;
+    let cancelled = false;
 
-    return () => unsubMember();
+    const applyUpdatedMember = (docId: string, rawData: any) => {
+      if (cancelled) return;
+      const currentPhoneUser = phoneUserRef.current;
+      if (!currentPhoneUser?.sessionUser || currentPhoneUser.sessionUser.uid !== phoneUid) return;
+
+      const mData = { ...rawData };
+      if (isUserAdminRef.current || mData.email === ADMIN_EMAIL || isAdminPhoneExact(mData.phone)) {
+        mData.role = 'admin';
+      } else {
+        mData.role = normalizeRole(mData.role);
+      }
+
+      const updated = {
+        sessionUser: {
+          ...currentPhoneUser.sessionUser,
+          displayName: mData.displayName || mData.name || currentPhoneUser.sessionUser?.displayName || 'Participante'
+        },
+        memberData: { id: docId, ...mData }
+      };
+      setPhoneUser(updated);
+      try {
+        localStorage.setItem('bolao_phone_user', JSON.stringify(updated));
+        window.dispatchEvent(new Event('bolao-auth-updated'));
+      } catch {}
+    };
+
+    const unsubMember = onSnapshot(
+      doc(db, 'members', phoneUid),
+      (docSnap) => {
+        if (docSnap.exists()) {
+          if (unsubUser) {
+            unsubUser();
+            unsubUser = null;
+          }
+          applyUpdatedMember(docSnap.id, docSnap.data());
+        } else if (!unsubUser) {
+          unsubUser = onSnapshot(
+            doc(db, 'users', phoneUid),
+            (userSnap) => {
+              if (userSnap.exists()) {
+                applyUpdatedMember(userSnap.id, userSnap.data());
+              }
+            },
+            (err) => {
+              console.warn('Erro ao escutar users para login por celular:', err);
+            }
+          );
+        }
+      },
+      (err) => {
+        console.warn('Erro ao escutar members para login por celular:', err);
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      unsubMember();
+      if (unsubUser) {
+        unsubUser();
+        unsubUser = null;
+      }
+    };
   }, [phoneUser?.sessionUser?.uid]);
 
   useEffect(() => {
@@ -1811,12 +1848,12 @@ export default function App() {
                 setUserData(mData);
                 setLoading(false);
               } else {
-                const isAdminEmail = currentUser.email === 'clodas12345@gmail.com';
+                const isAdminEmail = currentUser.email === ADMIN_EMAIL;
                 const defaultData = {
                   uid: currentUser.uid,
                   email: currentUser.email,
                   displayName: currentUser.displayName || 'Participante',
-                  role: isAdminEmail ? 'admin' : 'participante',
+                  role: isAdminEmail ? 'admin' : 'participant',
                   approved: isAdminEmail ? true : false,
                   createdAt: new Date().toISOString()
                 };
@@ -1922,9 +1959,9 @@ export default function App() {
                       <p className="text-xs text-gray-500 mt-1">
                         Perfil: <span className="font-semibold text-blue-600 uppercase">
                           {
-                            (activeUserData?.role === 'admin' || activeUser?.email === 'clodas12345@gmail.com' || phoneUser?.sessionUser?.uid?.startsWith('admin_phone_') || (activeUserData?.phone && normalizeBrazilianPhoneDigits(activeUserData.phone).includes('11953292570')) || activeUser?.email === 'clodas12345@gmail.com')
+                            (normalizeRole(activeUserData?.role) === 'admin' || activeUser?.email === ADMIN_EMAIL || phoneUser?.sessionUser?.uid?.startsWith('admin_phone_') || isAdminPhoneExact(activeUserData?.phone))
                               ? 'Administrador'
-                              : (activeUserData?.role === 'counselor' ? 'Conselheiro' : 'Participante')
+                              : (normalizeRole(activeUserData?.role) === 'counselor' ? 'Conselheiro' : 'Participante')
                           }
                         </span>
                       </p>
@@ -1969,7 +2006,7 @@ export default function App() {
                           </div>
                         </div>
                         <div className="flex items-center gap-2">
-                          {(activeUserData?.role === 'admin' || activeUserData?.role === 'counselor' || activeUser?.email === 'clodas12345@gmail.com' || (activeUserData?.phone && normalizeBrazilianPhoneDigits(activeUserData.phone).includes('11953292570'))) && (
+                          {(normalizeRole(activeUserData?.role) === 'admin' || normalizeRole(activeUserData?.role) === 'counselor' || activeUser?.email === ADMIN_EMAIL || isAdminPhoneExact(activeUserData?.phone)) && (
                             <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
                               <button
                                 type="button"
@@ -2074,10 +2111,11 @@ export default function App() {
                       const memberData = {
                         ...member,
                         approved: member.approved === true, // Strict check: only true becomes true
-                        role: member.role || 'participante'
+                        role: normalizeRole(member.role)
                       };
                       setPhoneUser({ sessionUser, memberData });
                       localStorage.setItem('bolao_phone_user', JSON.stringify({ sessionUser, memberData }));
+                      window.dispatchEvent(new Event('bolao-auth-updated'));
                     }}
                   />
                 </div>
@@ -2086,6 +2124,7 @@ export default function App() {
             })()
           } />
            <Route path="/contatos" element={activeUser ? <ProtectedRoute permission="members_view"><MembersList /></ProtectedRoute> : <Navigate to="/" />} />
+          <Route path="/boloes-especiais" element={activeUser ? <SpecialPoolsManager /> : <Navigate to="/" />} />
           <Route path="/chat" element={activeUser ? <Chat /> : <Navigate to="/" />} />
           <Route path="/whatsapp" element={activeUser ? <ProtectedRoute permission="whatsapp_view"><WhatsAppHub /></ProtectedRoute> : <Navigate to="/" />} />
           <Route path="/desdobramentos" element={activeUser ? <LotofacilDesdobramento /> : <Navigate to="/" />} />

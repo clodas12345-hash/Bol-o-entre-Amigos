@@ -8,6 +8,7 @@ import { getNextDrawDate, getDayNameBR, getDrawTimeTextForDate } from '../lib/dr
 import { getApiUrl } from '../lib/apiHelper';
 import { DEFAULT_PIX_CONFIG } from '../lib/pix';
 import { calculateGamePrize } from '../lib/prizes';
+import { normalizeBrazilianPhoneDigits } from '../lib/formatters';
 import logoImg from '../assets/images/bolao_logo_app.png';
 
 export default function VisitorPortal() {
@@ -77,7 +78,14 @@ export default function VisitorPortal() {
     const unsubGames = onSnapshot(
       query(collection(db, 'games'), limit(2000)),
       (gamesSnap) => {
-        const allDocs = gamesSnap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
+        const targetLottery = isMegaSena ? 'megasena' : 'lotofacil';
+        const targetPoolId = activePool?.id || (isMegaSena ? 'default_megasena_pool' : 'default_lotofacil_pool');
+        const allDocs = gamesSnap.docs
+          .map((d: any) => ({ id: d.id, ...d.data() }))
+          .filter((g: any) => {
+            if (g.poolId) return g.poolId === targetPoolId;
+            return (g.lotteryType || 'lotofacil') === targetLottery;
+          });
         allDocs.sort((a: any, b: any) => {
           const cA = Number(extractContestNumber(a.contestNumber || a.contest)) || 0;
           const cB = Number(extractContestNumber(b.contestNumber || b.contest)) || 0;
@@ -86,16 +94,19 @@ export default function VisitorPortal() {
           const dB = b.date?.seconds || b.createdAt?.seconds || 0;
           return dB - dA;
         });
+        const gamesCacheKey = `bolao_cache_games_${targetPoolId}`;
         setGames(allDocs);
         try {
-          localStorage.setItem('bolao_cache_games', JSON.stringify(allDocs));
+          localStorage.setItem(gamesCacheKey, JSON.stringify(allDocs));
         } catch {}
       },
       (err) => {
         console.warn('Erro ao escutar jogos no modo visitante, usando cache:', err);
         try {
-          const cached = localStorage.getItem('bolao_cache_games');
+          const targetPoolId = activePool?.id || (isMegaSena ? 'default_megasena_pool' : 'default_lotofacil_pool');
+          const cached = localStorage.getItem(`bolao_cache_games_${targetPoolId}`);
           if (cached) setGames(JSON.parse(cached));
+          else setGames([]);
         } catch {}
       }
     );
@@ -118,14 +129,15 @@ export default function VisitorPortal() {
         );
         setOfficialResults(resList);
         try {
-          localStorage.setItem('bolao_cache_results', JSON.stringify(resList));
+          localStorage.setItem(`bolao_cache_results_${col}`, JSON.stringify(resList));
         } catch {}
       },
       (err) => {
         console.warn('Erro ao escutar resultados no modo visitante, usando cache:', err);
         try {
-          const cached = localStorage.getItem('bolao_cache_results');
+          const cached = localStorage.getItem(`bolao_cache_results_${col}`);
           if (cached) setOfficialResults(JSON.parse(cached));
+          else setOfficialResults([]);
         } catch {}
       }
     );
@@ -134,7 +146,7 @@ export default function VisitorPortal() {
       unsubGames();
       unsubResults();
     };
-  }, [isMegaSena]);
+  }, [isMegaSena, activePool?.id]);
 
   const latestOfficialResult = officialResults[0] || null;
 
@@ -167,7 +179,9 @@ export default function VisitorPortal() {
 
   const pixKey = (activePool as any)?.pixKey || DEFAULT_PIX_CONFIG.pixKey || '11953292570';
   const pixName = DEFAULT_PIX_CONFIG.receiverName || 'Clodas';
-  const quotaValue = isMegaSena ? 'R$ 10,00' : 'R$ 5,00';
+  const quotaValue = (activePool as any)?.quotaValue
+    ? `R$ ${Number((activePool as any).quotaValue).toFixed(2).replace('.', ',')}`
+    : 'R$ 20,00';
 
   const handleCopyPix = () => {
     navigator.clipboard.writeText(pixKey);
@@ -183,31 +197,59 @@ export default function VisitorPortal() {
       return;
     }
 
+    const cleanPhone = normalizeBrazilianPhoneDigits(joinPhone);
+    const targetLottery: 'lotofacil' | 'megasena' = isMegaSena ? 'megasena' : 'lotofacil';
+    const targetPoolId = activePool?.id || (isMegaSena ? 'default_megasena_pool' : 'default_lotofacil_pool');
+    const qty = Math.max(1, Number(joinQuotas) || 1);
+
     setJoinLoading(true);
     try {
+      // Verifica se telefone já existe para evitar cadastro duplicado
+      const [mSnap, uSnap] = await Promise.all([
+        getDocs(collection(db, 'members')).catch(() => null),
+        getDocs(collection(db, 'users')).catch(() => null)
+      ]);
+      const alreadyExists = [
+        ...(mSnap?.docs || []).map(d => d.data()),
+        ...(uSnap?.docs || []).map(d => d.data())
+      ].some(d => d.rejected !== true && d.status !== 'recusado' && normalizeBrazilianPhoneDigits(d.phone || '') === cleanPhone);
+
+      if (alreadyExists) {
+        addToast('Este telefone já possui cadastro ou solicitação registrada. Faça login usando seu celular!', 'info');
+        setJoinLoading(false);
+        return;
+      }
+
       await addDoc(collection(db, 'members'), {
         displayName: joinName.trim(),
         name: joinName.trim(),
-        phone: joinPhone.trim(),
-        quotas: Number(joinQuotas) || 1,
+        phone: cleanPhone,
+        quotas: qty,
+        poolQuotas: { [targetPoolId]: qty },
+        poolPaymentStatus: {
+          [targetPoolId]: { paymentStatus: 'Pendente', lastPaidMonth: '', updatedAt: new Date().toISOString() }
+        },
+        lotteryType: targetLottery,
+        poolId: targetPoolId,
         paymentStatus: 'Pendente',
         approved: false,
         source: 'visitor_portal',
         createdAt: serverTimestamp(),
-        role: 'member'
+        role: 'participant'
       });
 
       try {
-        const qAdmin = query(collection(db, 'users'));
-        const userSnap = await getDocs(qAdmin);
+        const userSnap = uSnap || await getDocs(query(collection(db, 'users')));
         for (const uDoc of userSnap.docs) {
           const uData = uDoc.data();
           if (uData.role === 'admin') {
             await addDoc(collection(db, 'notifications'), {
               userId: uData.uid || uDoc.id,
               title: '👤 Nova Solicitação de Entrada (Visitante)',
-              message: `${joinName.trim()} (${joinPhone.trim()}) solicitou entrada com ${joinQuotas} cota(s) pelo Portal de Visitantes!`,
+              message: `${joinName.trim()} (${cleanPhone}) solicitou entrada no bolão ${activePool?.name || targetLottery} com ${qty} cota(s)!`,
               type: 'member_request',
+              poolId: targetPoolId,
+              lotteryType: targetLottery,
               read: false,
               createdAt: serverTimestamp()
             });
@@ -236,6 +278,10 @@ export default function VisitorPortal() {
       return;
     }
 
+    const cleanReceiptPhone = normalizeBrazilianPhoneDigits(receiptPhone);
+    const targetLottery: 'lotofacil' | 'megasena' = isMegaSena ? 'megasena' : 'lotofacil';
+    const targetPoolId = activePool?.id || (isMegaSena ? 'default_megasena_pool' : 'default_lotofacil_pool');
+
     setReceiptLoading(true);
     const reader = new FileReader();
     reader.readAsDataURL(receiptFile);
@@ -243,7 +289,10 @@ export default function VisitorPortal() {
       try {
         await addDoc(collection(db, 'pending_receipts'), {
           name: receiptName.trim(),
-          phone: receiptPhone.trim(),
+          phone: cleanReceiptPhone,
+          poolId: targetPoolId,
+          lotteryType: targetLottery,
+          quotas: Number(joinQuotas) || 1,
           imageBase64: String(reader.result || ''),
           mimeType: receiptFile.type || 'image/jpeg',
           createdAt: serverTimestamp(),

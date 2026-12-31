@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, ReactNode } from 'react';
 import { doc, onSnapshot, setDoc } from 'firebase/firestore';
+import { onAuthStateChanged } from 'firebase/auth';
 import { auth, db, isNativeApk } from './firebase';
 import {
   RoleType,
@@ -7,6 +8,7 @@ import {
   RolePermissionsMatrix,
   DEFAULT_PERMISSIONS_MATRIX
 } from './permissions';
+import { ADMIN_EMAIL, isAdminPhoneExact, normalizeRole } from './participantUtils';
 
 interface PermissionsContextValue {
   // Papel real e papel em simulação
@@ -42,7 +44,7 @@ const SIMULATED_ROLE_KEY = 'bolao_simulated_role';
 
 function detectUserRole(): RoleType {
   const currentEmail = auth.currentUser?.email;
-  if (currentEmail === 'clodas12345@gmail.com') return 'admin';
+  if (currentEmail === ADMIN_EMAIL) return 'admin';
 
   try {
     const phoneUserSaved = localStorage.getItem('bolao_phone_user');
@@ -51,20 +53,17 @@ function detectUserRole(): RoleType {
       const phone = parsed?.memberData?.phone || parsed?.sessionUser?.phone || '';
       const email = parsed?.memberData?.email || parsed?.sessionUser?.email || '';
       const uid = parsed?.sessionUser?.uid || '';
-      const cleanP = phone.replace(/\D/g, '');
 
       if (
-        email === 'clodas12345@gmail.com' ||
+        email === ADMIN_EMAIL ||
         uid.startsWith('admin_phone_') ||
-        cleanP.includes('11953292570') ||
-        parsed?.memberData?.role === 'admin'
+        isAdminPhoneExact(phone) ||
+        normalizeRole(parsed?.memberData?.role) === 'admin'
       ) {
         return 'admin';
       }
 
-      const r = parsed?.memberData?.role;
-      if (r === 'counselor' || r === 'conselheiro') return 'counselor';
-      return 'participant';
+      return normalizeRole(parsed?.memberData?.role);
     }
   } catch {}
 
@@ -74,19 +73,16 @@ function detectUserRole(): RoleType {
       const parsed = JSON.parse(cachedUser);
       const email = parsed?.email || '';
       const phone = parsed?.phone || '';
-      const cleanP = phone.replace(/\D/g, '');
 
       if (
-        email === 'clodas12345@gmail.com' ||
-        cleanP.includes('11953292570') ||
-        parsed?.role === 'admin'
+        email === ADMIN_EMAIL ||
+        isAdminPhoneExact(phone) ||
+        normalizeRole(parsed?.role) === 'admin'
       ) {
         return 'admin';
       }
 
-      const r = parsed?.role;
-      if (r === 'counselor' || r === 'conselheiro') return 'counselor';
-      return 'participant';
+      return normalizeRole(parsed?.role);
     }
   } catch {}
 
@@ -131,7 +127,7 @@ export const PermissionsProvider: React.FC<{ children: ReactNode }> = ({ childre
     }
   };
 
-  // Escuta permissões do Firestore em tempo real
+  // Escuta permissões do Firestore em tempo real no APK (Web Preview usa cache local)
   useEffect(() => {
     if (!isNativeApk) {
       setLoading(false);
@@ -159,16 +155,25 @@ export const PermissionsProvider: React.FC<{ children: ReactNode }> = ({ childre
     return () => unsub();
   }, []);
 
-  // Monitora alterações na autenticação para atualizar o realRole
+  // Reage a eventos de auth/storage/login sem polling infinito
   useEffect(() => {
     const checkRole = () => {
       const detected = detectUserRole();
-      setRealRole(detected);
+      setRealRole(prev => (prev !== detected ? detected : prev));
     };
 
     checkRole();
-    const interval = setInterval(checkRole, 1500);
-    return () => clearInterval(interval);
+    const unsubAuth = onAuthStateChanged(auth, checkRole);
+    window.addEventListener('storage', checkRole);
+    window.addEventListener('bolao-auth-updated', checkRole);
+    window.addEventListener('bolao-members-updated', checkRole);
+
+    return () => {
+      unsubAuth();
+      window.removeEventListener('storage', checkRole);
+      window.removeEventListener('bolao-auth-updated', checkRole);
+      window.removeEventListener('bolao-members-updated', checkRole);
+    };
   }, []);
 
   // Papel efetivo (considera simulação se o usuário for admin)

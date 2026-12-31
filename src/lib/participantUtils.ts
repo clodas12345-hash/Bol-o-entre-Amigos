@@ -1,0 +1,456 @@
+import { doc, updateDoc, deleteDoc, Firestore } from 'firebase/firestore';
+import { normalizeBrazilianPhoneDigits } from './formatters';
+
+export type CanonicalRole = 'admin' | 'counselor' | 'participant';
+
+export const ADMIN_EMAIL = 'clodas12345@gmail.com';
+export const ADMIN_PHONE_NORMALIZED = '5511953292570';
+
+/**
+ * Padroniza qualquer variação histórica de papel para o conjunto canônico:
+ * 'admin' | 'counselor' | 'participant'.
+ */
+export function normalizeRole(role?: string | null): CanonicalRole {
+  const r = String(role || '').trim().toLowerCase();
+  if (r === 'admin' || r === 'administrador') return 'admin';
+  if (r === 'counselor' || r === 'conselheiro') return 'counselor';
+  return 'participant';
+}
+
+/**
+ * Verifica igualdade exata de telefone administrativo (sem substring .includes).
+ */
+export function isAdminPhoneExact(phone?: string | null): boolean {
+  const norm = normalizeBrazilianPhoneDigits(phone || '');
+  if (!norm) return false;
+  return norm === ADMIN_PHONE_NORMALIZED;
+}
+
+/**
+ * Gera chave canônica de telefone brasileiro (DDD + últimos 8 dígitos) para
+ * reconciliar inconsistências do 9º dígito móvel entre cadastros antigos e novos.
+ * Ex: 5511988887777 e 551188887777 -> '1188887777'.
+ */
+export function getPhoneCanonicalKey(phone?: string | null): string {
+  const norm = normalizeBrazilianPhoneDigits(phone || '');
+  if (!norm) return '';
+  let national = norm.startsWith('55') && norm.length >= 12 ? norm.slice(2) : norm;
+  // Remove eventual zero inicial residual
+  while (national.startsWith('0') && national.length > 10) {
+    national = national.slice(1);
+  }
+  if (national.length === 11) {
+    // DDD (2) + 9 + 8 dígitos -> DDD + 8 dígitos
+    return `${national.slice(0, 2)}${national.slice(3)}`;
+  }
+  if (national.length === 10) {
+    return national;
+  }
+  return norm;
+}
+
+/**
+ * Compara dois telefones considerando normalização DDI 55, zero à esquerda e
+ * variação do 9º dígito móvel brasileiro (exige mesmo DDD).
+ */
+export function phonesMatch(a?: string | null, b?: string | null): boolean {
+  const normA = normalizeBrazilianPhoneDigits(a || '');
+  const normB = normalizeBrazilianPhoneDigits(b || '');
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  const keyA = getPhoneCanonicalKey(normA);
+  const keyB = getPhoneCanonicalKey(normB);
+  return Boolean(keyA && keyB && keyA.length >= 10 && keyA === keyB);
+}
+
+export function isPrincipalLotofacilPoolCheck(
+  poolId?: string | null,
+  lotteryType?: string | null,
+  poolName?: string | null
+): boolean {
+  const type = lotteryType || 'lotofacil';
+  if (type !== 'lotofacil') return false;
+  if (poolId === 'default_lotofacil_pool') return true;
+  if (poolName && poolName.toLowerCase().includes('principal')) return true;
+  return false;
+}
+
+export function getSnapshotDocIdForPool(
+  baseMonthKey: string,
+  poolId?: string | null,
+  isPrincipalLotofacil: boolean = false
+): string {
+  if (isPrincipalLotofacil || !poolId) return baseMonthKey;
+  return `${baseMonthKey}_${poolId}`;
+}
+
+export function getPoolQuotas(
+  member: any,
+  poolId: string,
+  isPrincipalLotofacil: boolean
+): number {
+  const pq = member?.poolQuotas;
+  if (pq && typeof pq === 'object' && Object.prototype.hasOwnProperty.call(pq, poolId)) {
+    return Math.max(0, Number(pq[poolId]) || 0);
+  }
+  if (isPrincipalLotofacil) {
+    const legacy = Number(member?.quotas);
+    return legacy > 0 ? legacy : 1;
+  }
+  return 0;
+}
+
+export function getPoolPaymentState(
+  member: any,
+  poolId: string,
+  isPrincipalLotofacil: boolean
+): { paymentStatus: string; lastPaidMonth: string } {
+  const scoped = member?.poolPaymentStatus?.[poolId];
+  if (scoped && typeof scoped === 'object') {
+    return {
+      paymentStatus: scoped.paymentStatus || 'Pendente',
+      lastPaidMonth: scoped.lastPaidMonth || ''
+    };
+  }
+  if (isPrincipalLotofacil) {
+    return {
+      paymentStatus: member?.paymentStatus || 'Pendente',
+      lastPaidMonth: member?.lastPaidMonth || ''
+    };
+  }
+  return { paymentStatus: 'Pendente', lastPaidMonth: '' };
+}
+
+export function getPoolQuotaRequest(
+  member: any,
+  poolId: string,
+  isPrincipalLotofacil: boolean
+): any | null {
+  const scoped = member?.poolQuotaRequests?.[poolId];
+  if (scoped && typeof scoped === 'object' && scoped.status === 'Pendente') {
+    return scoped;
+  }
+  if (isPrincipalLotofacil) {
+    const legacy = member?.quotaRequest;
+    if (legacy && typeof legacy === 'object' && legacy.status === 'Pendente') {
+      return legacy;
+    }
+  }
+  return null;
+}
+
+export interface LinkedDocRef {
+  col: 'users' | 'members';
+  id: string;
+}
+
+/**
+ * Retorna exclusivamente os documentos realmente existentes vinculados ao participante.
+ * Nunca inventa um documento na coleção oposta.
+ */
+export function getLinkedDocTargets(member: any): LinkedDocRef[] {
+  const targets: LinkedDocRef[] = [];
+  const seen = new Set<string>();
+  const add = (col: 'users' | 'members', id?: string | null) => {
+    if (!id || typeof id !== 'string' || id.startsWith('local_') || id.startsWith('preview_')) return;
+    const key = `${col}:${id}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      targets.push({ col, id });
+    }
+  };
+
+  if (Array.isArray(member?.linkedDocs)) {
+    member.linkedDocs.forEach((ld: any) => {
+      if ((ld?.col === 'users' || ld?.col === 'members') && ld?.id) {
+        add(ld.col, String(ld.id));
+      }
+    });
+  }
+  if (member?.userDocId) add('users', String(member.userDocId));
+  if (member?.memberDocId) add('members', String(member.memberDocId));
+  if ((member?.collectionName === 'users' || member?.collectionName === 'members') && member?.id) {
+    add(member.collectionName, String(member.id));
+  }
+  return targets;
+}
+
+/**
+ * Atualiza todos os documentos reais vinculados ao participante usando updateDoc
+ * (evitando criação de documentos fantasma via setDoc cego).
+ */
+export async function updateLinkedMemberDocs(
+  db: Firestore,
+  member: any,
+  patch: Record<string, any>
+): Promise<{ updatedCount: number; errors: any[] }> {
+  const targets = getLinkedDocTargets(member);
+  const errors: any[] = [];
+  let updatedCount = 0;
+
+  for (const t of targets) {
+    try {
+      await updateDoc(doc(db, t.col, t.id), patch);
+      updatedCount++;
+    } catch (err: any) {
+      // Ignora not-found em espelho antigo, registra outros erros
+      if (err?.code !== 'not-found') {
+        errors.push({ target: t, err });
+      }
+    }
+  }
+
+  return { updatedCount, errors };
+}
+
+/**
+ * Remove todos os documentos reais vinculados ao participante.
+ */
+export async function deleteLinkedMemberDocs(
+  db: Firestore,
+  member: any
+): Promise<{ deletedCount: number; errors: any[] }> {
+  const targets = getLinkedDocTargets(member);
+  const errors: any[] = [];
+  let deletedCount = 0;
+
+  for (const t of targets) {
+    try {
+      await deleteDoc(doc(db, t.col, t.id));
+      deletedCount++;
+    } catch (err: any) {
+      if (err?.code !== 'not-found') {
+        errors.push({ target: t, err });
+      }
+    }
+  }
+
+  return { deletedCount, errors };
+}
+
+function getTimestampMillis(val: any): number {
+  if (!val) return 0;
+  if (typeof val === 'number') return val;
+  if (typeof val === 'string') {
+    const t = Date.parse(val);
+    return Number.isNaN(t) ? 0 : t;
+  }
+  if (typeof val?.toMillis === 'function') {
+    try { return val.toMillis(); } catch { return 0; }
+  }
+  if (typeof val?.seconds === 'number') return val.seconds * 1000;
+  return 0;
+}
+
+function mergeTwoMemberDocs(base: any, incoming: any): any {
+  const baseTs = getTimestampMillis(base.updatedAt || base.createdAt);
+  const incTs = getTimestampMillis(incoming.updatedAt || incoming.createdAt);
+
+  // Prioriza nome/telefone preenchidos, registro aprovado, registro com senha e mais recente
+  const baseHasName = Boolean((base.displayName || base.name || '').trim());
+  const incHasName = Boolean((incoming.displayName || incoming.name || '').trim());
+  const baseValidApp = base.approved === true && base.rejected !== true && base.status !== 'recusado';
+  const incValidApp = incoming.approved === true && incoming.rejected !== true && incoming.status !== 'recusado';
+  const baseHasPwd = Boolean(base.passwordHash);
+  const incHasPwd = Boolean(incoming.passwordHash);
+  const baseRank = (baseHasName ? 100 : 0) + (baseValidApp ? 10 : 0) + (baseHasPwd ? 5 : 0);
+  const incRank = (incHasName ? 100 : 0) + (incValidApp ? 10 : 0) + (incHasPwd ? 5 : 0);
+  const preferIncomingCore = incRank > baseRank || (incRank === baseRank && incTs > baseTs);
+
+  const primary = preferIncomingCore ? incoming : base;
+  const secondary = preferIncomingCore ? base : incoming;
+
+  const userDocId =
+    base.userDocId ||
+    incoming.userDocId ||
+    (base.collectionName === 'users' && !base.isLocalOnly ? base.id : undefined) ||
+    (incoming.collectionName === 'users' && !incoming.isLocalOnly ? incoming.id : undefined);
+
+  const memberDocId =
+    base.memberDocId ||
+    incoming.memberDocId ||
+    (base.collectionName === 'members' && !base.isLocalOnly ? base.id : undefined) ||
+    (incoming.collectionName === 'members' && !incoming.isLocalOnly ? incoming.id : undefined);
+
+  const linkedMap = new Map<string, LinkedDocRef>();
+  const addLink = (col?: string, id?: string, isLocal?: boolean) => {
+    if ((col === 'users' || col === 'members') && id && !isLocal && !id.startsWith('local_') && !id.startsWith('preview_')) {
+      linkedMap.set(`${col}:${id}`, { col, id });
+    }
+  };
+  [base, incoming].forEach(d => {
+    addLink(d.collectionName, d.id, d.isLocalOnly);
+    addLink('users', d.userDocId, false);
+    addLink('members', d.memberDocId, false);
+    if (Array.isArray(d.linkedDocs)) {
+      d.linkedDocs.forEach((ld: any) => addLink(ld.col, ld.id, false));
+    }
+  });
+
+  const mergedPoolQuotas = {
+    ...(secondary.poolQuotas || {}),
+    ...(primary.poolQuotas || {})
+  };
+  const mergedPoolPaymentStatus = {
+    ...(secondary.poolPaymentStatus || {}),
+    ...(primary.poolPaymentStatus || {})
+  };
+  const mergedPoolQuotaRequests = {
+    ...(secondary.poolQuotaRequests || {}),
+    ...(primary.poolQuotaRequests || {})
+  };
+  const mergedChargeHistory = {
+    ...(secondary.charge_history || {}),
+    ...(primary.charge_history || {})
+  };
+
+  // Se qualquer um dos docs reais vinculados está aprovado e não recusado, preserva aprovado
+  const isBaseValidApproved = base.approved === true && base.rejected !== true && base.status !== 'recusado';
+  const isIncValidApproved = incoming.approved === true && incoming.rejected !== true && incoming.status !== 'recusado';
+  const mergedApproved = isBaseValidApproved || isIncValidApproved;
+
+  // Se qualquer doc já definiu senha, preserva passwordHash/passwordSet
+  const hasPassword = Boolean(primary.passwordHash || secondary.passwordHash);
+  const passwordHash = primary.passwordHash || secondary.passwordHash;
+  const passwordSet = Boolean(primary.passwordSet || secondary.passwordSet || hasPassword);
+
+  // Papel mais privilegiado entre os docs mesclados
+  const roleRank: Record<CanonicalRole, number> = { admin: 3, counselor: 2, participant: 1 };
+  const roleA = normalizeRole(primary.role);
+  const roleB = normalizeRole(secondary.role);
+  const mergedRole: CanonicalRole = roleRank[roleA] >= roleRank[roleB] ? roleA : roleB;
+
+  const isLocalOnly = Boolean(base.isLocalOnly && incoming.isLocalOnly);
+
+  // Para ID/collectionName principal, prefere o doc real 'members' quando ambos existem e não for só local
+  const preferCollection = memberDocId
+    ? { id: memberDocId, collectionName: 'members' as const }
+    : userDocId
+      ? { id: userDocId, collectionName: 'users' as const }
+      : { id: primary.id, collectionName: primary.collectionName || 'members' };
+
+  const displayName = (primary.displayName || primary.name || secondary.displayName || secondary.name || '').trim();
+  const phone = normalizeBrazilianPhoneDigits(primary.phone || secondary.phone || '') || '';
+
+  return {
+    ...secondary,
+    ...primary,
+    ...preferCollection,
+    uid: primary.uid || secondary.uid || userDocId || preferCollection.id,
+    displayName,
+    name: displayName,
+    phone,
+    email: primary.email || secondary.email || '',
+    role: mergedRole,
+    approved: mergedApproved,
+    passwordHash,
+    passwordSet,
+    poolQuotas: mergedPoolQuotas,
+    poolPaymentStatus: mergedPoolPaymentStatus,
+    poolQuotaRequests: mergedPoolQuotaRequests,
+    charge_history: mergedChargeHistory,
+    quotaRequest: primary.quotaRequest || secondary.quotaRequest || null,
+    userDocId,
+    memberDocId,
+    linkedDocs: Array.from(linkedMap.values()),
+    isLocalOnly,
+    // Mantém flags de rejeição somente se o registro não estiver aprovado e ativo
+    rejected: mergedApproved ? false : (primary.rejected === true || secondary.rejected === true),
+    // Se um doc real foi marcado inativo mais recentemente, respeita o mais recente
+    active: primary.active !== undefined ? primary.active : secondary.active,
+    status: primary.status || secondary.status,
+    archived: primary.archived !== undefined ? primary.archived : secondary.archived,
+    removedMonth: primary.removedMonth !== undefined ? primary.removedMonth : secondary.removedMonth
+  };
+}
+
+/**
+ * Unifica listas de participantes (users, members, local) sem duplicar pessoas
+ * e descartando documentos fantasma sem nome/telefone/email.
+ */
+export function mergeParticipantsLists(
+  usersList: any[],
+  membersList: any[],
+  localList: any[] = []
+): any[] {
+  const result: any[] = [];
+
+  const isPhantomDoc = (m: any): boolean => {
+    const hasName = Boolean((m?.displayName || m?.name || '').trim());
+    const hasPhone = Boolean(normalizeBrazilianPhoneDigits(m?.phone || ''));
+    const hasEmail = Boolean((m?.email || '').trim());
+    return !hasName && !hasPhone && !hasEmail;
+  };
+
+  const findMatchIndex = (candidate: any): number => {
+    const candId = candidate?.id ? String(candidate.id) : '';
+    const candUid = candidate?.uid ? String(candidate.uid) : '';
+    const candEmail = (candidate?.email || '').trim().toLowerCase();
+    const candPhone = candidate?.phone || '';
+
+    return result.findIndex(existing => {
+      if (candId && (String(existing.id) === candId || String(existing.userDocId || '') === candId || String(existing.memberDocId || '') === candId)) {
+        return true;
+      }
+      if (candUid && (String(existing.id) === candUid || String(existing.uid || '') === candUid)) {
+        return true;
+      }
+      if (candEmail && existing.email && String(existing.email).trim().toLowerCase() === candEmail) {
+        return true;
+      }
+      if (candPhone && existing.phone && phonesMatch(candPhone, existing.phone)) {
+        return true;
+      }
+      return false;
+    });
+  };
+
+  const ingest = (rawItem: any, defaultCol?: 'users' | 'members') => {
+    if (!rawItem || !rawItem.id) return;
+    const item = rawItem.collectionName || !defaultCol ? rawItem : { ...rawItem, collectionName: defaultCol };
+    // Ignora documentos fantasma vazios criados pelo bug antigo de setDoc merge
+    if (isPhantomDoc(item)) return;
+    const idx = findMatchIndex(item);
+    if (idx === -1) {
+      const role = normalizeRole(item.role);
+      const linkedDocs: LinkedDocRef[] = [];
+      if ((item.collectionName === 'users' || item.collectionName === 'members') && !item.isLocalOnly && !String(item.id).startsWith('local_') && !String(item.id).startsWith('preview_')) {
+        linkedDocs.push({ col: item.collectionName, id: String(item.id) });
+      }
+      result.push({
+        ...item,
+        role,
+        phone: normalizeBrazilianPhoneDigits(item.phone || '') || '',
+        displayName: (item.displayName || item.name || '').trim(),
+        userDocId: item.collectionName === 'users' && !item.isLocalOnly ? item.id : item.userDocId,
+        memberDocId: item.collectionName === 'members' && !item.isLocalOnly ? item.id : item.memberDocId,
+        linkedDocs
+      });
+    } else {
+      result[idx] = mergeTwoMemberDocs(result[idx], item);
+    }
+  };
+
+  // Ingestão priorizando docs reais (members e users) antes de locais
+  membersList.forEach(item => ingest(item, 'members'));
+  usersList.forEach(item => ingest(item, 'users'));
+  localList.forEach(item => ingest(item));
+
+  return result;
+}
+
+/**
+ * Seleciona o melhor registro no login por telefone entre múltiplos docs encontrados.
+ */
+export function pickBestLoginMember(candidates: any[]): any | null {
+  if (!candidates.length) return null;
+  const nonRejected = candidates.filter(c => c.rejected !== true && c.status !== 'recusado');
+  if (!nonRejected.length) return null;
+  // Reaproveita mergeParticipantsLists para consolidar approved, passwordHash e IDs vinculados
+  const users = nonRejected.filter(c => c.collectionName === 'users');
+  const members = nonRejected.filter(c => c.collectionName === 'members');
+  const locals = nonRejected.filter(c => c.collectionName !== 'users' && c.collectionName !== 'members');
+  const merged = mergeParticipantsLists(users, members, locals);
+  if (merged.length > 0) return merged[0];
+  return nonRejected[0];
+}
