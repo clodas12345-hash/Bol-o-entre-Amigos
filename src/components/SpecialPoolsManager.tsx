@@ -896,6 +896,14 @@ export default function SpecialPoolsManager() {
                   };
                 })}
                 emptyScopeMessage="Nenhuma aposta registrada neste bolão especial ainda."
+                shareTitle={activePool.title}
+                contestLabel={
+                  resContest
+                    ? `Concurso #${resContest}`
+                    : activePool.contestNumber
+                    ? `Concurso #${activePool.contestNumber}`
+                    : undefined
+                }
               />
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">

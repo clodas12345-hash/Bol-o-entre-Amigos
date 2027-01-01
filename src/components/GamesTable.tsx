@@ -4,7 +4,7 @@ import { db, isAIStudioPreview, isQuotaError } from '../lib/firebase';
 import { deletePreviewSandboxGames } from '../lib/previewSandbox';
 import { useToast } from './NotificationManager';
 import { usePool } from '../lib/PoolContext';
-import { useResponsiveLayout, formatAnyDateBR } from '../lib/formatters';
+import { useResponsiveLayout, formatAnyDateBR, buildWhatsAppUrl } from '../lib/formatters';
 import { calculateGamePrize, MEGASENA_STATS, LOTOFACIL_STATS, getCorrectGameCost } from '../lib/prizes';
 import PrizeSplitModal from './PrizeSplitModal';
 import ContestHistoryChecker from './ContestHistoryChecker';
@@ -35,7 +35,7 @@ import { useData } from '../lib/DataContext';
 import TenDayGamePlanner from './TenDayGamePlanner';
 import TicketAndResultModal from './TicketAndResultModal';
 import SafeModal from './SafeModal';
-import LiveManualChecker, { LiveCheckerTicket } from './LiveManualChecker';
+import LiveManualChecker, { LiveCheckerTicket, buildLiveCheckerWhatsAppMessage } from './LiveManualChecker';
 
 interface GamesTableProps {
   onOpenNewGame?: () => void;
@@ -1857,6 +1857,45 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
                 <span>🎯</span> Conferência Manual
               </button>
             )}
+
+            {drawnNumbers.length > 0 && (() => {
+              const cardContestNum = Number(latestResult?.contest || 0);
+              const contestGames = cardContestNum > 0
+                ? uniqueGames.filter(g => extractContestNumber(g.contestNumber || g.contest) === cardContestNum)
+                : [];
+              const targetGames = contestGames.length > 0 ? contestGames : uniqueGames;
+              const cardTickets: LiveCheckerTicket[] = targetGames.map((g: any, index: number) => {
+                const cNum = extractContestNumber(g.contestNumber || g.contest);
+                const nums = Array.isArray(g.numbers)
+                  ? g.numbers.map((n: any) => Number(n)).sort((a: number, b: number) => a - b)
+                  : [];
+                return {
+                  id: String(g.id || `card_game_${index}`),
+                  label: g.label || g.name || `Volante #${index + 1}`,
+                  contestLabel: cNum ? `Concurso #${cNum}` : undefined,
+                  subtitle: g.date ? `Data: ${formatAnyDateBR(g.date)}` : undefined,
+                  numbers: nums
+                };
+              });
+              const msg = buildLiveCheckerWhatsAppMessage({
+                title: activePool?.name || (isMegaSena ? 'Bolão Mega-Sena' : 'Bolão Lotofácil'),
+                contestLabel: cardContestNum ? `Concurso #${cardContestNum}` : undefined,
+                drawnNumbers,
+                tickets: cardTickets,
+                isMegaSena
+              });
+              return (
+                <a
+                  href={buildWhatsAppUrl(null, msg)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-black px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 border border-emerald-300/40 shadow-2xs"
+                  title="Enviar resultado e volantes com números sorteados para grupo no WhatsApp"
+                >
+                  <span>📲</span> WhatsApp
+                </a>
+              );
+            })()}
           </div>
         </div>
 
@@ -2806,6 +2845,8 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
                   isMegaSena={isMegaSena}
                   tickets={checkerTickets}
                   emptyScopeMessage="Nenhum volante cadastrado nesta modalidade para conferir."
+                  shareTitle={activePool?.name || (isMegaSena ? 'Bolão Mega-Sena' : 'Bolão Lotofácil')}
+                  contestLabel={manualContest ? `Concurso #${manualContest}` : undefined}
                 />
 
                 <div className="bg-amber-50 border border-amber-200 p-2.5 rounded-xl">

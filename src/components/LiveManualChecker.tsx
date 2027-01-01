@@ -1,4 +1,5 @@
 import React, { useState, useMemo } from 'react';
+import { buildWhatsAppUrl } from '../lib/formatters';
 
 export interface LiveCheckerTicket {
   id: string;
@@ -6,6 +7,95 @@ export interface LiveCheckerTicket {
   numbers: number[];
   contestLabel?: string;
   subtitle?: string;
+}
+
+export function buildLiveCheckerWhatsAppMessage({
+  title,
+  contestLabel,
+  drawnNumbers,
+  tickets,
+  isMegaSena
+}: {
+  title: string;
+  contestLabel?: string;
+  drawnNumbers: number[];
+  tickets: LiveCheckerTicket[];
+  isMegaSena: boolean;
+}): string {
+  const sortedDrawn = Array.from(
+    new Set(drawnNumbers.map(n => Number(n)).filter(n => Number.isInteger(n) && n > 0))
+  ).sort((a, b) => a - b);
+  const drawnSet = new Set(sortedDrawn);
+
+  const getBadge = (hits: number) => {
+    if (isMegaSena) {
+      if (hits === 6) return '🏆 SENA (6 acertos)';
+      if (hits === 5) return '⭐ QUINA (5 acertos)';
+      if (hits === 4) return '🎯 QUADRA (4 acertos)';
+    } else if (hits >= 11) {
+      return `🎉 ${hits} pontos`;
+    }
+    return hits === 1 ? '1 acerto' : `${hits} acertos`;
+  };
+
+  const matched = tickets
+    .map(ticket => {
+      const nums = Array.isArray(ticket.numbers)
+        ? ticket.numbers.map(n => Number(n)).filter(n => Number.isInteger(n) && n > 0).sort((a, b) => a - b)
+        : [];
+      const hits = nums.filter(n => drawnSet.has(n)).length;
+      return { ...ticket, numbers: nums, hits };
+    })
+    .filter(t => t.hits > 0)
+    .sort((a, b) => {
+      if (b.hits !== a.hits) return b.hits - a.hits;
+      return a.label.localeCompare(b.label, 'pt-BR', { numeric: true });
+    });
+
+  const minPrizeHits = isMegaSena ? 4 : 11;
+  const winnersCount = matched.filter(t => t.hits >= minPrizeHits).length;
+
+  const lines: string[] = [
+    `🍀 *${title}*${contestLabel ? ` — *${contestLabel}*` : ''}`,
+    `🎯 *Números Sorteados (${sortedDrawn.length}):* ${sortedDrawn.map(n => String(n).padStart(2, '0')).join(' - ')}`,
+    ''
+  ];
+
+  if (matched.length === 0) {
+    lines.push('_Nenhum volante possui os números sorteados até o momento._');
+  } else {
+    const MAX_TICKETS = 25;
+    const shown = matched.slice(0, MAX_TICKETS);
+    lines.push(`📋 *Volantes com os números sorteados (${matched.length} de ${tickets.length}):*`);
+    lines.push('');
+
+    shown.forEach(ticket => {
+      const formattedNums = ticket.numbers
+        .map(n => {
+          const pad = String(n).padStart(2, '0');
+          return drawnSet.has(n) ? `*[${pad}]*` : pad;
+        })
+        .join(' - ');
+      lines.push(`🎟️ *${ticket.label}*${ticket.contestLabel ? ` (${ticket.contestLabel})` : ''} — *${getBadge(ticket.hits)}*`);
+      lines.push(`   ${formattedNums}`);
+      if (ticket.subtitle) {
+        lines.push(`   _${ticket.subtitle}_`);
+      }
+    });
+
+    if (matched.length > MAX_TICKETS) {
+      lines.push('');
+      lines.push(`_...e mais ${matched.length - MAX_TICKETS} volante(s) com acertos no aplicativo._`);
+    }
+  }
+
+  lines.push('');
+  lines.push(
+    `📊 *Resumo:* ${matched.length} de ${tickets.length} volante(s) com acerto` +
+      (winnersCount > 0 ? ` • 🏆 *${winnersCount} premiado(s)!*` : '')
+  );
+
+  return lines.join('\n');
 }
 
 interface LiveManualCheckerProps {
@@ -18,6 +108,8 @@ interface LiveManualCheckerProps {
   showGridToggle?: boolean;
   defaultGridOpen?: boolean;
   emptyScopeMessage?: string;
+  shareTitle?: string;
+  contestLabel?: string;
 }
 
 export default function LiveManualChecker({
@@ -29,11 +121,14 @@ export default function LiveManualChecker({
   tickets,
   showGridToggle = true,
   defaultGridOpen = false,
-  emptyScopeMessage = 'Nenhum volante encontrado neste concurso para conferir.'
+  emptyScopeMessage = 'Nenhum volante encontrado neste concurso para conferir.',
+  shareTitle,
+  contestLabel
 }: LiveManualCheckerProps) {
   const [inputValue, setInputValue] = useState('');
   const [feedback, setFeedback] = useState<string | null>(null);
   const [showGrid, setShowGrid] = useState(defaultGridOpen);
+  const [copiedWhatsApp, setCopiedWhatsApp] = useState(false);
 
   const numbersSet = useMemo(() => new Set(numbers), [numbers]);
 
@@ -175,6 +270,33 @@ export default function LiveManualChecker({
 
   const isWinningHits = (hits: number) => (isMegaSena ? hits >= 4 : hits >= 11);
 
+  const whatsappText = useMemo(() => {
+    if (numbers.length === 0) return '';
+    return buildLiveCheckerWhatsAppMessage({
+      title: shareTitle || (isMegaSena ? 'Bolão Mega-Sena' : 'Bolão Lotofácil'),
+      contestLabel,
+      drawnNumbers: numbers,
+      tickets,
+      isMegaSena
+    });
+  }, [numbers, shareTitle, contestLabel, tickets, isMegaSena]);
+
+  const whatsappUrl = useMemo(() => {
+    if (!whatsappText) return '';
+    return buildWhatsAppUrl(null, whatsappText);
+  }, [whatsappText]);
+
+  const handleCopyWhatsApp = async () => {
+    if (!whatsappText) return;
+    try {
+      await navigator.clipboard.writeText(whatsappText);
+      setCopiedWhatsApp(true);
+      setTimeout(() => setCopiedWhatsApp(false), 2500);
+    } catch {
+      setFeedback('Não foi possível copiar automaticamente. Use o botão Enviar no WhatsApp.');
+    }
+  };
+
   return (
     <div className="space-y-3">
       {/* Entrada rápida de dezena ao vivo */}
@@ -307,6 +429,29 @@ export default function LiveManualChecker({
             </span>
           )}
         </div>
+
+        {numbers.length > 0 && (
+          <div className="px-3 py-2 bg-emerald-50 border-b border-emerald-200 flex items-center justify-between gap-2 flex-wrap">
+            <a
+              href={whatsappUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex-1 min-w-[180px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white font-black text-xs shadow-xs transition"
+              title="Enviar resultado e volantes com números escolhidos para um grupo no WhatsApp"
+            >
+              <span>📲</span>
+              <span>Enviar no WhatsApp (Grupo)</span>
+            </a>
+            <button
+              type="button"
+              onClick={handleCopyWhatsApp}
+              className="px-3 py-2 rounded-xl bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold text-xs transition cursor-pointer shrink-0"
+              title="Copiar texto formatado do resultado e volantes"
+            >
+              {copiedWhatsApp ? '✓ Copiado!' : '📋 Copiar'}
+            </button>
+          </div>
+        )}
 
         <div className="p-3 space-y-2.5 max-h-72 overflow-y-auto bg-slate-50/60">
           {tickets.length === 0 ? (
