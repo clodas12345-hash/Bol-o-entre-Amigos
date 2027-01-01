@@ -5,6 +5,11 @@ const config: CapacitorConfig = {
   appName: 'Bolão Amigos',
   webDir: 'dist',
   plugins: {
+    SystemBars: {
+      insetsHandling: 'css',
+      initialViewportFitValueHint: 'cover',
+      hidden: false
+    },
     LocalNotifications: {
       smallIcon: 'ic_launcher',
       sound: 'default'

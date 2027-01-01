@@ -21,6 +21,7 @@ import {
 import { useData } from '../lib/DataContext';
 import { usePermissions } from '../lib/PermissionsContext';
 import { useToast } from './NotificationManager';
+import SafeModal from './SafeModal';
 import { formatPhoneDisplay, normalizeBrazilianPhoneDigits } from '../lib/formatters';
 import { fetchLotteryResultDirectly } from '../lib/apiHelper';
 import { MEGASENA_PRICES } from '../lib/prizes';
@@ -580,7 +581,7 @@ export default function SpecialPoolsManager() {
         <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs text-emerald-900 flex items-center gap-2">
           <AlertCircle size={16} className="shrink-0 text-emerald-700" />
           <span>
-            Este evento possui <strong>controle totalmente separado</strong> da Lotofácil e da Mega-Sena normal. Participantes externos cadastrados aqui <strong>não</strong> entram no grupo anual.
+            A <strong>Mega-Sena anual</strong> compartilha os mesmos membros da Lotofácil. Já a <strong>Mega da Virada</strong> possui lista própria de participantes, cotas, pagamentos e apostas totalmente separados — quem entra aqui <strong>não</strong> é adicionado ao grupo anual.
           </span>
         </div>
 
@@ -616,7 +617,7 @@ export default function SpecialPoolsManager() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="font-black text-slate-900 text-sm">Participantes de {activePool.title}</h2>
-                <p className="text-[11px] text-slate-500">Reutilize cadastros do bolão anual (sem duplicar) ou adicione convidados externos.</p>
+                <p className="text-[11px] text-slate-500">Lista exclusiva deste evento. Cadastre os participantes da Mega da Virada (ou reutilize um membro do grupo anual sem duplicar).</p>
               </div>
               {canManage && !isClosed && (
                 <button
@@ -970,34 +971,35 @@ export default function SpecialPoolsManager() {
 
         {/* MODAL: ADICIONAR PARTICIPANTE */}
         {showAddParticipant && (
-          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-            <div className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl">
-              <div className="flex justify-between items-center border-b pb-2">
-                <h3 className="font-black text-slate-900 text-sm">Adicionar Participante em {activePool.title}</h3>
-                <button type="button" onClick={() => setShowAddParticipant(false)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer">✕</button>
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setParticipantMode('external')}
-                  className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
-                    participantMode === 'external' ? 'bg-amber-50 border-amber-400 text-amber-900' : 'bg-slate-50 border-slate-200 text-slate-600'
-                  }`}
-                >
-                  Participante Externo
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setParticipantMode('annual')}
-                  className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
-                    participantMode === 'annual' ? 'bg-blue-50 border-blue-400 text-blue-900' : 'bg-slate-50 border-slate-200 text-slate-600'
-                  }`}
-                >
-                  Do Bolão Anual
-                </button>
-              </div>
+          <SafeModal maxWidthClass="max-w-md" onBackdropClick={() => setShowAddParticipant(false)}>
+            <div className="px-5 pt-4 pb-3 border-b shrink-0 flex justify-between items-center">
+              <h3 className="font-black text-slate-900 text-sm pr-2">Adicionar Participante em {activePool.title}</h3>
+              <button type="button" onClick={() => setShowAddParticipant(false)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer shrink-0">✕</button>
+            </div>
 
-              <form onSubmit={handleAddParticipant} className="space-y-3">
+            <form onSubmit={handleAddParticipant} className="flex flex-col flex-1 min-h-0">
+              <div className="modal-safe-body px-5 py-4 space-y-3">
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setParticipantMode('external')}
+                    className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
+                      participantMode === 'external' ? 'bg-amber-50 border-amber-400 text-amber-900' : 'bg-slate-50 border-slate-200 text-slate-600'
+                    }`}
+                  >
+                    Participante Externo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setParticipantMode('annual')}
+                    className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
+                      participantMode === 'annual' ? 'bg-blue-50 border-blue-400 text-blue-900' : 'bg-slate-50 border-slate-200 text-slate-600'
+                    }`}
+                  >
+                    Do Bolão Anual
+                  </button>
+                </div>
+
                 {participantMode === 'external' ? (
                   <>
                     <input type="text" required placeholder="Nome completo *" value={extName} onChange={e => setExtName(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2.5 text-xs" />
@@ -1042,153 +1044,157 @@ export default function SpecialPoolsManager() {
                     </p>
                   </>
                 )}
+              </div>
 
-                <div className="flex gap-2 pt-2">
-                  <button type="button" onClick={() => setShowAddParticipant(false)} className="flex-1 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Cancelar</button>
-                  <button type="submit" className="flex-1 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer">Adicionar</button>
-                </div>
-              </form>
-            </div>
-          </div>
+              <div className="modal-safe-footer px-5 py-3 border-t bg-white flex gap-2">
+                <button type="button" onClick={() => setShowAddParticipant(false)} className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Cancelar</button>
+                <button type="submit" className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer">Adicionar</button>
+              </div>
+            </form>
+          </SafeModal>
         )}
 
         {/* MODAL: EDITAR PARTICIPANTE */}
         {editingParticipant && (
-          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-            <form onSubmit={handleSaveParticipantEdit} className="bg-white rounded-2xl max-w-md w-full p-5 space-y-3 shadow-2xl">
-              <div className="flex justify-between items-center border-b pb-2">
-                <h3 className="font-black text-slate-900 text-sm">Editar — {editingParticipant.displayName}</h3>
-                <button type="button" onClick={() => setEditingParticipant(null)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer">✕</button>
+          <SafeModal maxWidthClass="max-w-md" onBackdropClick={() => setEditingParticipant(null)}>
+            <form onSubmit={handleSaveParticipantEdit} className="flex flex-col flex-1 min-h-0">
+              <div className="px-5 pt-4 pb-3 border-b shrink-0 flex justify-between items-center">
+                <h3 className="font-black text-slate-900 text-sm pr-2">Editar — {editingParticipant.displayName}</h3>
+                <button type="button" onClick={() => setEditingParticipant(null)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer shrink-0">✕</button>
               </div>
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-600 mb-1">Cotas</label>
-                  <input type="number" min={1} value={editPQuotas} onChange={e => setEditPQuotas(Math.max(1, Number(e.target.value) || 1))} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
+              <div className="modal-safe-body px-5 py-4 space-y-3">
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 mb-1">Cotas</label>
+                    <input type="number" min={1} value={editPQuotas} onChange={e => setEditPQuotas(Math.max(1, Number(e.target.value) || 1))} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 mb-1">Valor Pago (R$)</label>
+                    <input type="text" value={editPPaid} onChange={e => setEditPPaid(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-600 mb-1">Valor Pago (R$)</label>
-                  <input type="text" value={editPPaid} onChange={e => setEditPPaid(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
+                <div className="text-[11px] text-slate-600">
+                  Valor devido: <strong>{formatBRL((Number(editPQuotas) || 1) * activePool.quotaValue)}</strong>
                 </div>
+                <input type="text" placeholder="Referência/Comprovante PIX (ex: PIX 20/12)" value={editPReceiptNote} onChange={e => setEditPReceiptNote(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs" />
+                <input type="text" placeholder="Observações" value={editPNotes} onChange={e => setEditPNotes(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs" />
               </div>
-              <div className="text-[11px] text-slate-600">
-                Valor devido: <strong>{formatBRL((Number(editPQuotas) || 1) * activePool.quotaValue)}</strong>
-              </div>
-              <input type="text" placeholder="Referência/Comprovante PIX (ex: PIX 20/12)" value={editPReceiptNote} onChange={e => setEditPReceiptNote(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs" />
-              <input type="text" placeholder="Observações" value={editPNotes} onChange={e => setEditPNotes(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs" />
-              <div className="flex gap-2 pt-2">
-                <button type="button" onClick={() => setEditingParticipant(null)} className="flex-1 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Voltar</button>
-                <button type="submit" className="flex-1 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer">Salvar</button>
+              <div className="modal-safe-footer px-5 py-3 border-t bg-white flex gap-2">
+                <button type="button" onClick={() => setEditingParticipant(null)} className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Voltar</button>
+                <button type="submit" className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer">Salvar</button>
               </div>
             </form>
-          </div>
+          </SafeModal>
         )}
 
         {/* MODAL: NOVA APOSTA (6 A 20 DEZENAS) */}
         {showAddBet && (
-          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-            <form onSubmit={handleSaveBet} className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-5 space-y-4 shadow-2xl">
-              <div className="flex justify-between items-center border-b pb-2">
-                <div>
+          <SafeModal maxWidthClass="max-w-2xl" onBackdropClick={() => setShowAddBet(false)}>
+            <form onSubmit={handleSaveBet} className="flex flex-col flex-1 min-h-0">
+              <div className="px-5 pt-4 pb-3 border-b shrink-0 flex justify-between items-center">
+                <div className="pr-2">
                   <h3 className="font-black text-slate-900 text-sm">Registrar Aposta — {activePool.title}</h3>
                   <p className="text-[11px] text-slate-500">Selecione de 6 a 20 dezenas (01 a 60)</p>
                 </div>
-                <button type="button" onClick={() => setShowAddBet(false)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer">✕</button>
+                <button type="button" onClick={() => setShowAddBet(false)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer shrink-0">✕</button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <input type="text" placeholder="Identificação (ex: Jogo 01)" value={betLabel} onChange={e => setBetLabel(e.target.value)} className="border border-slate-300 rounded-xl p-2 text-xs font-semibold" />
-                <div className="flex gap-1.5">
-                  <input type="text" placeholder="Colar dezenas (ex: 05 12 23 34 45 58)" value={betPasteText} onChange={e => setBetPasteText(e.target.value)} className="flex-1 border border-slate-300 rounded-xl p-2 text-xs font-mono" />
-                  <button type="button" onClick={applyPasteNumbers} className="px-3 rounded-xl bg-slate-800 text-white text-xs font-bold cursor-pointer">Aplicar</button>
+              <div className="modal-safe-body px-5 py-4 space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input type="text" placeholder="Identificação (ex: Jogo 01)" value={betLabel} onChange={e => setBetLabel(e.target.value)} className="border border-slate-300 rounded-xl p-2 text-xs font-semibold" />
+                  <div className="flex gap-1.5">
+                    <input type="text" placeholder="Colar dezenas (ex: 05 12 23 34 45 58)" value={betPasteText} onChange={e => setBetPasteText(e.target.value)} className="flex-1 border border-slate-300 rounded-xl p-2 text-xs font-mono" />
+                    <button type="button" onClick={applyPasteNumbers} className="px-3 rounded-xl bg-slate-800 text-white text-xs font-bold cursor-pointer">Aplicar</button>
+                  </div>
                 </div>
-              </div>
 
-              <div className="grid grid-cols-10 gap-1.5">
-                {Array.from({ length: 60 }, (_, idx) => idx + 1).map(n => {
-                  const selected = betNumbers.includes(n);
-                  return (
-                    <button
-                      key={n}
-                      type="button"
-                      onClick={() => toggleBetNumber(n)}
-                      className={`h-8 rounded-lg text-xs font-bold tabular-nums transition cursor-pointer ${
-                        selected
-                          ? 'bg-emerald-600 text-white shadow-xs'
-                          : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-                      }`}
-                    >
-                      {formatDezena(n)}
-                    </button>
-                  );
-                })}
-              </div>
+                <div className="grid grid-cols-10 gap-1.5">
+                  {Array.from({ length: 60 }, (_, idx) => idx + 1).map(n => {
+                    const selected = betNumbers.includes(n);
+                    return (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => toggleBetNumber(n)}
+                        className={`h-8 rounded-lg text-xs font-bold tabular-nums transition cursor-pointer ${
+                          selected
+                            ? 'bg-emerald-600 text-white shadow-xs'
+                            : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        }`}
+                      >
+                        {formatDezena(n)}
+                      </button>
+                    );
+                  })}
+                </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs">
-                <span><strong>{betNumbers.length}</strong> dezena(s) selecionada(s)</span>
-                <span className="font-black text-emerald-900">
-                  Custo oficial Caixa: {currentBetCost > 0 ? formatBRL(currentBetCost) : 'Selecione 6 a 20 dezenas'}
-                </span>
-              </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs">
+                  <span><strong>{betNumbers.length}</strong> dezena(s) selecionada(s)</span>
+                  <span className="font-black text-emerald-900">
+                    Custo oficial Caixa: {currentBetCost > 0 ? formatBRL(currentBetCost) : 'Selecione 6 a 20 dezenas'}
+                  </span>
+                </div>
 
-              {activePool.participants.length > 0 && (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-slate-800">Participantes deste jogo ({betParticipantIds.length}/{activePool.participants.length})</span>
-                    <div className="flex gap-2">
-                      <button type="button" onClick={() => setBetParticipantIds(activePool.participants.map(p => p.id))} className="text-[11px] font-bold text-emerald-700 hover:underline cursor-pointer">Marcar todos</button>
-                      <button type="button" onClick={() => setBetParticipantIds([])} className="text-[11px] font-bold text-slate-500 hover:underline cursor-pointer">Limpar</button>
+                {activePool.participants.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-slate-800">Participantes deste jogo ({betParticipantIds.length}/{activePool.participants.length})</span>
+                      <div className="flex gap-2">
+                        <button type="button" onClick={() => setBetParticipantIds(activePool.participants.map(p => p.id))} className="text-[11px] font-bold text-emerald-700 hover:underline cursor-pointer">Marcar todos</button>
+                        <button type="button" onClick={() => setBetParticipantIds([])} className="text-[11px] font-bold text-slate-500 hover:underline cursor-pointer">Limpar</button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto border border-slate-200 rounded-xl p-2">
+                      {activePool.participants.map(p => {
+                        const checked = betParticipantIds.includes(p.id);
+                        return (
+                          <label key={p.id} className="flex items-center gap-2 text-xs p-1.5 rounded-lg hover:bg-slate-50 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setBetParticipantIds(prev => (checked ? prev.filter(id => id !== p.id) : [...prev, p.id]))
+                              }
+                            />
+                            <span className="font-semibold text-slate-800 truncate">{p.displayName}</span>
+                            <span className="text-[10px] text-slate-500 ml-auto">{p.quotas}c</span>
+                          </label>
+                        );
+                      })}
                     </div>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto border border-slate-200 rounded-xl p-2">
-                    {activePool.participants.map(p => {
-                      const checked = betParticipantIds.includes(p.id);
-                      return (
-                        <label key={p.id} className="flex items-center gap-2 text-xs p-1.5 rounded-lg hover:bg-slate-50 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() =>
-                              setBetParticipantIds(prev => (checked ? prev.filter(id => id !== p.id) : [...prev, p.id]))
-                            }
-                          />
-                          <span className="font-semibold text-slate-800 truncate">{p.displayName}</span>
-                          <span className="text-[10px] text-slate-500 ml-auto">{p.quotas}c</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
+                )}
+              </div>
 
-              <div className="flex gap-2 pt-2">
+              <div className="modal-safe-footer px-5 py-3 border-t bg-white flex gap-2">
                 <button type="button" onClick={() => setShowAddBet(false)} className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Cancelar</button>
                 <button type="submit" className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer">Salvar Aposta</button>
               </div>
             </form>
-          </div>
+          </SafeModal>
         )}
 
         {/* MODAL DE CONFIRMAÇÃO */}
         {confirmDialog && (
-          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-[60] flex items-center justify-center p-4">
-            <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-2xl">
+          <SafeModal maxWidthClass="max-w-sm" zIndexClass="z-[60]" onBackdropClick={() => setConfirmDialog(null)}>
+            <div className="modal-safe-body p-5 space-y-2">
               <h3 className="font-black text-slate-900 text-sm">{confirmDialog.title}</h3>
               <p className="text-xs text-slate-600">{confirmDialog.message}</p>
-              <div className="flex gap-2 justify-end">
-                <button type="button" onClick={() => setConfirmDialog(null)} className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Cancelar</button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await confirmDialog.onConfirm();
-                    setConfirmDialog(null);
-                  }}
-                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black cursor-pointer"
-                >
-                  Confirmar
-                </button>
-              </div>
             </div>
-          </div>
+            <div className="modal-safe-footer px-5 py-3 border-t bg-white flex gap-2 justify-end">
+              <button type="button" onClick={() => setConfirmDialog(null)} className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Cancelar</button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await confirmDialog.onConfirm();
+                  setConfirmDialog(null);
+                }}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black cursor-pointer"
+              >
+                Confirmar
+              </button>
+            </div>
+          </SafeModal>
         )}
       </div>
     );
@@ -1310,89 +1316,91 @@ export default function SpecialPoolsManager() {
 
       {/* MODAL: CRIAR BOLÃO ESPECIAL */}
       {showCreateModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-          <form onSubmit={handleCreatePool} className="bg-white rounded-2xl max-w-md w-full p-5 space-y-3 shadow-2xl">
-            <div className="flex justify-between items-center border-b pb-2">
-              <h3 className="font-black text-slate-900 text-sm flex items-center gap-1.5">
-                <Sparkles size={16} className="text-amber-500" /> Abrir Novo Bolão Mega da Virada
+        <SafeModal maxWidthClass="max-w-md" onBackdropClick={() => setShowCreateModal(false)}>
+          <form onSubmit={handleCreatePool} className="flex flex-col flex-1 min-h-0">
+            <div className="px-5 pt-4 pb-3 border-b shrink-0 flex justify-between items-center">
+              <h3 className="font-black text-slate-900 text-sm flex items-center gap-1.5 pr-2">
+                <Sparkles size={16} className="text-amber-500 shrink-0" /> Abrir Novo Bolão Mega da Virada
               </h3>
-              <button type="button" onClick={() => setShowCreateModal(false)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer">✕</button>
+              <button type="button" onClick={() => setShowCreateModal(false)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer shrink-0">✕</button>
             </div>
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="block text-[10px] font-bold text-slate-700 mb-1">Ano do Evento *</label>
-                <input
-                  type="number"
-                  min={2020}
-                  max={2100}
-                  required
-                  value={newYear}
-                  onChange={e => {
-                    const y = Number(e.target.value) || currentYear;
-                    setNewYear(y);
-                    setNewTitle(`Mega da Virada ${y}`);
-                    setNewDrawDate(`${y}-12-31`);
-                  }}
-                  className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold"
-                />
+            <div className="modal-safe-body px-5 py-4 space-y-3">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-700 mb-1">Ano do Evento *</label>
+                  <input
+                    type="number"
+                    min={2020}
+                    max={2100}
+                    required
+                    value={newYear}
+                    onChange={e => {
+                      const y = Number(e.target.value) || currentYear;
+                      setNewYear(y);
+                      setNewTitle(`Mega da Virada ${y}`);
+                      setNewDrawDate(`${y}-12-31`);
+                    }}
+                    className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-700 mb-1">Valor da Cota (R$) *</label>
+                  <input type="text" required value={newQuotaValue} onChange={e => setNewQuotaValue(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
+                </div>
               </div>
               <div>
-                <label className="block text-[10px] font-bold text-slate-700 mb-1">Valor da Cota (R$) *</label>
-                <input type="text" required value={newQuotaValue} onChange={e => setNewQuotaValue(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
+                <label className="block text-[10px] font-bold text-slate-700 mb-1">Nome do Bolão *</label>
+                <input type="text" required value={newTitle} onChange={e => setNewTitle(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-semibold" />
               </div>
-            </div>
-            <div>
-              <label className="block text-[10px] font-bold text-slate-700 mb-1">Nome do Bolão *</label>
-              <input type="text" required value={newTitle} onChange={e => setNewTitle(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-semibold" />
-            </div>
-            <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-700 mb-1">Concurso (opcional)</label>
+                  <input type="number" placeholder="Ex: 2955" value={newContestNumber} onChange={e => setNewContestNumber(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs" />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-700 mb-1">Data do Sorteio</label>
+                  <input type="date" value={newDrawDate} onChange={e => setNewDrawDate(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs" />
+                </div>
+              </div>
               <div>
-                <label className="block text-[10px] font-bold text-slate-700 mb-1">Concurso (opcional)</label>
-                <input type="number" placeholder="Ex: 2955" value={newContestNumber} onChange={e => setNewContestNumber(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs" />
+                <label className="block text-[10px] font-bold text-slate-700 mb-1">Chave PIX do Evento</label>
+                <input type="text" value={newPixKey} onChange={e => setNewPixKey(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs" />
               </div>
               <div>
-                <label className="block text-[10px] font-bold text-slate-700 mb-1">Data do Sorteio</label>
-                <input type="date" value={newDrawDate} onChange={e => setNewDrawDate(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs" />
+                <label className="block text-[10px] font-bold text-slate-700 mb-1">Observações</label>
+                <textarea rows={2} value={newNotes} onChange={e => setNewNotes(e.target.value)} placeholder="Regras específicas deste evento..." className="w-full border border-slate-300 rounded-xl p-2 text-xs resize-none" />
               </div>
             </div>
-            <div>
-              <label className="block text-[10px] font-bold text-slate-700 mb-1">Chave PIX do Evento</label>
-              <input type="text" value={newPixKey} onChange={e => setNewPixKey(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs" />
-            </div>
-            <div>
-              <label className="block text-[10px] font-bold text-slate-700 mb-1">Observações</label>
-              <textarea rows={2} value={newNotes} onChange={e => setNewNotes(e.target.value)} placeholder="Regras específicas deste evento..." className="w-full border border-slate-300 rounded-xl p-2 text-xs resize-none" />
-            </div>
-            <div className="flex gap-2 pt-2">
+            <div className="modal-safe-footer px-5 py-3 border-t bg-white flex gap-2">
               <button type="button" onClick={() => setShowCreateModal(false)} className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Cancelar</button>
               <button type="submit" disabled={isCreating} className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer disabled:opacity-50">
                 {isCreating ? 'Criando...' : 'Criar Bolão Especial'}
               </button>
             </div>
           </form>
-        </div>
+        </SafeModal>
       )}
 
       {confirmDialog && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-[60] flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-2xl">
+        <SafeModal maxWidthClass="max-w-sm" zIndexClass="z-[60]" onBackdropClick={() => setConfirmDialog(null)}>
+          <div className="modal-safe-body p-5 space-y-2">
             <h3 className="font-black text-slate-900 text-sm">{confirmDialog.title}</h3>
             <p className="text-xs text-slate-600">{confirmDialog.message}</p>
-            <div className="flex gap-2 justify-end">
-              <button type="button" onClick={() => setConfirmDialog(null)} className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Cancelar</button>
-              <button
-                type="button"
-                onClick={async () => {
-                  await confirmDialog.onConfirm();
-                  setConfirmDialog(null);
-                }}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black cursor-pointer"
-              >
-                Confirmar
-              </button>
-            </div>
           </div>
-        </div>
+          <div className="modal-safe-footer px-5 py-3 border-t bg-white flex gap-2 justify-end">
+            <button type="button" onClick={() => setConfirmDialog(null)} className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Cancelar</button>
+            <button
+              type="button"
+              onClick={async () => {
+                await confirmDialog.onConfirm();
+                setConfirmDialog(null);
+              }}
+              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black cursor-pointer"
+            >
+              Confirmar
+            </button>
+          </div>
+        </SafeModal>
       )}
     </div>
   );
