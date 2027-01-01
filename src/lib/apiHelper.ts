@@ -140,6 +140,7 @@ export interface LotteryResultData {
   numbers: number[];
   accumulated: boolean;
   nextEstimatedPrize?: number;
+  nextDrawDate?: string;
   prize15Winners?: number;
   prize15Amount?: number;
   prize14Winners?: number;
@@ -277,12 +278,30 @@ export async function fetchLotteryResultDirectly(
             }
           }
 
+          const rawNextDate = data.dataProximoConcurso || data.data_proximo_concurso || data.nextDrawDate;
+          let nextDrawDate = '';
+          if (rawNextDate) {
+            const cleanNext = String(rawNextDate).trim().split('T')[0];
+            if (cleanNext.includes('-')) {
+              const p = cleanNext.split('-');
+              if (p.length === 3) {
+                nextDrawDate = p[0].length === 4 ? `${p[2].padStart(2, '0')}/${p[1].padStart(2, '0')}/${p[0]}` : `${p[0].padStart(2, '0')}/${p[1].padStart(2, '0')}/${p[2]}`;
+              }
+            } else if (cleanNext.includes('/')) {
+              const p = cleanNext.split('/');
+              if (p.length === 3) {
+                nextDrawDate = p[0].length === 4 ? `${p[2].padStart(2, '0')}/${p[1].padStart(2, '0')}/${p[0]}` : `${p[0].padStart(2, '0')}/${p[1].padStart(2, '0')}/${p[2]}`;
+              }
+            }
+          }
+
           const formatted: LotteryResultData = {
             contest: contestNum,
             date: drawDate,
             numbers,
             accumulated: !!(data.acumulado || data.acumulou),
             nextEstimatedPrize: Number(data.valorEstimadoProximoConcurso || data.valorEstimado || data.valorAcumuladoProximoConcurso) || 0,
+            ...(nextDrawDate ? { nextDrawDate } : {}),
             ...prizeFields,
             createdAt: new Date(),
             isManual: false

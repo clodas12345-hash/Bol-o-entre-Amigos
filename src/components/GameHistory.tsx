@@ -10,6 +10,7 @@ import { formatAnyDateBR } from '../lib/formatters';
 import EditGameModal from './EditGameModal';
 import TicketAndResultModal from './TicketAndResultModal';
 import ResultPdfBatchModal from './ResultPdfBatchModal';
+import { isDrawDay } from '../lib/drawCalendar';
 
 interface GameHistoryProps {
   games: any[];
@@ -101,7 +102,7 @@ export default function GameHistory({
   const [searchContestQuery, setSearchContestQuery] = useState('');
   const [selectedMonthFilter, setSelectedMonthFilter] = useState('all');
   const [selectedYearFilter, setSelectedYearFilter] = useState('all');
-  const [selectedPrizeFilter, setSelectedPrizeFilter] = useState<'all' | 'winning' | 'non_winning' | '15_hits' | '14_hits' | '13_hits'>('all');
+  const [selectedPrizeFilter, setSelectedPrizeFilter] = useState<'all' | 'winning' | 'non_winning' | '15_hits' | '14_hits' | '13_hits' | '6_hits' | '5_hits' | '4_hits'>('all');
   const [selectedNumbersFilter, setSelectedNumbersFilter] = useState<number[]>([]);
   const [selectedTicketModal, setSelectedTicketModal] = useState<{ game: any; initialTab: 'ticket' | 'result_pdf' } | null>(null);
   const [showResultPdfBatchModal, setShowResultPdfBatchModal] = useState(false);
@@ -230,9 +231,32 @@ export default function GameHistory({
         (contestNumber && maxOfficialContest > 0 && contestNumber < maxOfficialContest)
       );
 
-      const isPast = isPastDate || isPastMonthRef || isAlreadyDrawnContest;
-      const isToday = !isPast && dayTimestamp === today.getTime();
-      const isFuture = !isPast && dayTimestamp > today.getTime();
+      const isUpcomingUndrawnContest = Boolean(
+        contestNumber &&
+        maxOfficialContest > 0 &&
+        contestNumber > maxOfficialContest &&
+        !(targetResult && Array.isArray(targetResult.numbers) && targetResult.numbers.length > 0)
+      );
+
+      let isPast = isPastDate || isPastMonthRef || isAlreadyDrawnContest;
+      let isToday = !isPast && dayTimestamp === today.getTime();
+      let isFuture = !isPast && dayTimestamp > today.getTime();
+
+      if (isUpcomingUndrawnContest) {
+        isPast = false;
+        const modalityType = (game.lotteryType === 'megasena' || game.type === 'megasena' || game.poolId === 'default_megasena_pool' || isMegaSena)
+          ? 'megasena'
+          : 'lotofacil';
+        const isTodayDraw = isDrawDay(today, modalityType).isDraw;
+        const isImmediateNext = contestNumber === maxOfficialContest + 1;
+        if (dayTimestamp === today.getTime() || (isImmediateNext && isTodayDraw && dayTimestamp <= today.getTime())) {
+          isToday = true;
+          isFuture = false;
+        } else {
+          isToday = false;
+          isFuture = true;
+        }
+      }
 
       const resDrawn = Array.isArray(targetResult?.numbers)
         ? targetResult.numbers.map((n: any) => Number(n))
@@ -286,7 +310,7 @@ export default function GameHistory({
         dateStr
       };
     });
-  }, [games, savedResultsList]);
+  }, [games, savedResultsList, isMegaSena]);
 
   // Apenas os jogos arquivados (sorteio já realizado ou de datas/anos anteriores)
   const archivedGames = useMemo(() => {
@@ -410,6 +434,9 @@ export default function GameHistory({
       if (selectedPrizeFilter === '15_hits' && game.prizeInfo.hits !== 15) return false;
       if (selectedPrizeFilter === '14_hits' && game.prizeInfo.hits !== 14) return false;
       if (selectedPrizeFilter === '13_hits' && game.prizeInfo.hits !== 13) return false;
+      if (selectedPrizeFilter === '6_hits' && game.prizeInfo.hits !== 6) return false;
+      if (selectedPrizeFilter === '5_hits' && game.prizeInfo.hits !== 5) return false;
+      if (selectedPrizeFilter === '4_hits' && game.prizeInfo.hits !== 4) return false;
 
       return true;
     });
@@ -700,7 +727,7 @@ export default function GameHistory({
             <span className="absolute left-3 top-2.5 text-gray-400 text-xs">🔎</span>
             <input
               type="text"
-              placeholder="Buscar por Concurso (ex: 3785) ou Data (ex: 20/09)..."
+              placeholder={isMegaSena ? 'Buscar por Concurso (ex: 3100) ou Data (ex: 01/01)...' : 'Buscar por Concurso (ex: 3785) ou Data (ex: 20/09)...'}
               value={searchContestQuery}
               onChange={(e) => setSearchContestQuery(e.target.value)}
               className="w-full pl-8 pr-3 py-2 bg-white border border-gray-300 rounded-xl text-xs font-semibold focus:outline-purple-600"
@@ -765,9 +792,19 @@ export default function GameHistory({
                 <option value="all">Todas as Apostas</option>
                 <option value="winning">🎉 Apenas Premiadas</option>
                 <option value="non_winning">Apenas Sem Prêmio</option>
-                <option value="15_hits">⭐ 15 Acertos</option>
-                <option value="14_hits">🏆 14 Acertos</option>
-                <option value="13_hits">🎯 13 Acertos</option>
+                {isMegaSena ? (
+                  <>
+                    <option value="6_hits">🏆 Sena (6 Acertos)</option>
+                    <option value="5_hits">⭐ Quina (5 Acertos)</option>
+                    <option value="4_hits">🎯 Quadra (4 Acertos)</option>
+                  </>
+                ) : (
+                  <>
+                    <option value="15_hits">⭐ 15 Acertos</option>
+                    <option value="14_hits">🏆 14 Acertos</option>
+                    <option value="13_hits">🎯 13 Acertos</option>
+                  </>
+                )}
               </select>
             </div>
           </div>
@@ -818,7 +855,7 @@ export default function GameHistory({
           </div>
 
           <div className="flex flex-wrap gap-1">
-            {Array.from({ length: 25 }, (_, i) => i + 1).map(num => {
+            {Array.from({ length: isMegaSena ? 60 : 25 }, (_, i) => i + 1).map(num => {
               const isSelected = selectedNumbersFilter.includes(num);
               return (
                 <button

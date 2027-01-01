@@ -162,6 +162,37 @@ export function isNationalHoliday(date: Date): HolidayInfo {
   return { isHoliday: false };
 }
 
+export interface SpecialDrawOverride {
+  lotteryType: 'lotofacil' | 'megasena';
+  contestNumber?: number;
+  drawHour: number;
+  label: string;
+}
+
+/**
+ * Exceções oficiais confirmadas no Calendário da Caixa Econômica Federal
+ * (ex.: Mega da Virada 2026 #3100 transferida para 01/01/2027 às 11h00)
+ */
+export const SPECIAL_CAIXA_DRAW_DATES: Record<string, SpecialDrawOverride> = {
+  '2027-01-01': {
+    lotteryType: 'megasena',
+    contestNumber: 3100,
+    drawHour: 11,
+    label: 'Sorteio Especial Mega da Virada #3100 (11h00)'
+  }
+};
+
+export function getSpecialDrawOverride(
+  date: Date,
+  lotteryType?: 'lotofacil' | 'megasena'
+): SpecialDrawOverride | null {
+  const dateKey = formatDateToYYYYMMDD(date);
+  const special = SPECIAL_CAIXA_DRAW_DATES[dateKey];
+  if (!special) return null;
+  if (lotteryType && special.lotteryType !== lotteryType) return null;
+  return special;
+}
+
 /**
  * Checa se determinado dia é um dia válido para realização de sorteio da loteria especificada
  * Regras Oficiais da Caixa Econômica Federal (conforme site das Loterias Caixa):
@@ -176,6 +207,21 @@ export function isDrawDay(
   const dayOfWeek = date.getDay(); // 0 = Domingo, 6 = Sábado
   const dateKey = formatDateToYYYYMMDD(date);
   const blockedMap = customBlockedDates ?? getStoredCustomBlockedDates();
+
+  // 0. Bloqueio manual explícito tem prioridade máxima
+  if (blockedMap && blockedMap[dateKey]) {
+    return {
+      isDraw: false,
+      reason: blockedMap[dateKey] || 'Dia sem sorteio (bloqueio manual)',
+      isCustomBlocked: true
+    };
+  }
+
+  // 0.1. Exceções especiais oficiais da Caixa (ex.: Mega da Virada #3100 em 01/01/2027 às 11h)
+  const specialDraw = getSpecialDrawOverride(date, lotteryType);
+  if (specialDraw) {
+    return { isDraw: true, reason: specialDraw.label };
+  }
 
   // 1. Sábado não possui sorteio regular nesta agenda
   if (dayOfWeek === 6) {
@@ -201,15 +247,6 @@ export function isDrawDay(
       isDraw: false,
       reason: `Feriado Nacional: ${holiday.name}`,
       isHoliday: true
-    };
-  }
-
-  // 4. Checagem de dia extra sem sorteio cadastrado pelo administrador
-  if (blockedMap && blockedMap[dateKey]) {
-    return {
-      isDraw: false,
-      reason: blockedMap[dateKey] || 'Dia sem sorteio (bloqueio manual)',
-      isCustomBlocked: true
     };
   }
 
@@ -408,7 +445,7 @@ export function generateTenDayDrawPlan(params: {
     if (check.isDraw) {
       const contestNumber = baseContest + drawIdx;
       const monthRef = `${String(curr.getMonth() + 1).padStart(2, '0')}/${curr.getFullYear()}`;
-      const drawTime = getDrawTimeTextForDate(curr);
+      const drawTime = getDrawTimeTextForDate(curr, lotteryType);
 
       const matchedGames = existingGames.filter((g: any) => {
         const gContest = extractGameContestNum(g);
@@ -565,7 +602,7 @@ export function calculateNextTenDaysForecast(params: {
     if (check.isDraw) {
       const contestNumber = baseContest + drawIdx;
       const monthRef = `${String(curr.getMonth() + 1).padStart(2, '0')}/${curr.getFullYear()}`;
-      const drawTime = getDrawTimeTextForDate(curr);
+      const drawTime = getDrawTimeTextForDate(curr, lotteryType);
 
       const matchedGames = existingGames.filter((g: any) => {
         const gContest = extractGameContestNum(g);
@@ -650,18 +687,21 @@ export function calculateNextTenDaysForecast(params: {
 
 /**
  * Retorna a hora oficial de início do sorteio da Caixa para a data informada:
+ * - Sorteios especiais (ex.: Mega da Virada em 01/01/2027): 11h
  * - Domingo: a partir das 11h
  * - Segunda a Sexta: a partir das 21h
  */
-export function getDrawHourForDate(date: Date): number {
+export function getDrawHourForDate(date: Date, lotteryType?: 'lotofacil' | 'megasena'): number {
+  const special = getSpecialDrawOverride(date, lotteryType);
+  if (special) return special.drawHour;
   return date.getDay() === 0 ? 11 : 21;
 }
 
 /**
- * Formata o horário oficial de sorteio da Caixa para exibição ('11h00' aos domingos, '21h00' nos demais dias)
+ * Formata o horário oficial de sorteio da Caixa para exibição ('11h00' aos domingos/especiais, '21h00' nos demais dias)
  */
-export function getDrawTimeTextForDate(date: Date): string {
-  return date.getDay() === 0 ? '11h00' : '21h00';
+export function getDrawTimeTextForDate(date: Date, lotteryType?: 'lotofacil' | 'megasena'): string {
+  return getDrawHourForDate(date, lotteryType) === 11 ? '11h00' : '21h00';
 }
 
 /**
@@ -672,7 +712,7 @@ export function getGoogleCalendarByDay(lotteryType: 'lotofacil' | 'megasena' = '
 }
 
 /**
- * Calcula e ajusta o 'Concurso Vigente' de forma inteligente considerando horário (21h seg-sex / 11h dom),
+ * Calcula e ajusta o 'Concurso Vigente' de forma inteligente considerando horário (21h seg-sex / 11h dom/especiais),
  * sábados sem sorteio e feriados nacionais.
  */
 export function getAdjustedActiveContestInfo(

@@ -386,6 +386,7 @@ interface LotofacilContestData {
   numbers: number[];
   accumulated: boolean;
   nextEstimatedPrize?: number;
+  nextDrawDate?: string;
   prize15Winners?: number;
   prize15Amount?: number;
   prize14Winners?: number;
@@ -405,6 +406,7 @@ interface MegaSenaContestData {
   numbers: number[];
   accumulated: boolean;
   nextEstimatedPrize?: number;
+  nextDrawDate?: string;
   prize6Winners?: number;
   prize6Amount?: number;
   prize5Winners?: number;
@@ -478,6 +480,9 @@ async function fetchLotofacilFromCaixaApi(contestNumber?: number | string): Prom
         }
       }
 
+      const rawNextDate = data.dataProximoConcurso || data.data_proximo_concurso;
+      const nextDrawDate = rawNextDate ? parseCaixaDate(rawNextDate) : '';
+
       console.log(`[Caixa API] Lotofácil #${contestNum} obtida com sucesso de: ${url}`);
       return {
         contest: contestNum,
@@ -485,6 +490,7 @@ async function fetchLotofacilFromCaixaApi(contestNumber?: number | string): Prom
         numbers,
         accumulated: !!(data.acumulado || data.acumulou),
         nextEstimatedPrize: Number(data.valorEstimadoProximoConcurso || data.valorEstimado) || 0,
+        ...(nextDrawDate ? { nextDrawDate } : {}),
         prize15Winners,
         prize15Amount,
         prize14Winners,
@@ -553,6 +559,9 @@ async function fetchMegaSenaFromCaixaApi(contestNumber?: number | string): Promi
         }
       }
 
+      const rawNextDate = data.dataProximoConcurso || data.data_proximo_concurso;
+      const nextDrawDate = rawNextDate ? parseCaixaDate(rawNextDate) : '';
+
       console.log(`[Caixa API] Mega-Sena #${contestNum} obtida com sucesso de: ${url}`);
       return {
         contest: contestNum,
@@ -560,6 +569,7 @@ async function fetchMegaSenaFromCaixaApi(contestNumber?: number | string): Promi
         numbers,
         accumulated: !!(data.acumulado || data.acumulou),
         nextEstimatedPrize: Number(data.valorEstimadoProximoConcurso || data.valorEstimado) || 0,
+        ...(nextDrawDate ? { nextDrawDate } : {}),
         prize6Winners,
         prize6Amount,
         prize5Winners,

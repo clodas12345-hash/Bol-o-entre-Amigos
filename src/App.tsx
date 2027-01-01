@@ -722,7 +722,7 @@ function Layout({ children, user, userData, isAdmin, onSignOut, onUpdateUserData
 
   useEffect(() => {
     let cancelled = false;
-    const q = query(collection(db, resultsCollection), orderBy('createdAt', 'desc'), limit(1));
+    const q = query(collection(db, resultsCollection), orderBy('contest', 'desc'), limit(1));
     const unsub = onSnapshot(q, (snapshot) => {
       if (cancelled) return;
       if (!snapshot.empty) {

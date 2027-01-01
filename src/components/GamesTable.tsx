@@ -167,19 +167,40 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
 
   // Calcula o próximo sorteio e mantém o jogo/sorteio do dia ativo até o último minuto do dia (23:59:59)
   useEffect(() => {
+    const parseBRDateOnly = (val?: string | null): Date | null => {
+      if (!val) return null;
+      const clean = String(val).trim().split('T')[0];
+      if (clean.includes('/')) {
+        const [d, m, y] = clean.split('/').map(Number);
+        if (d > 0 && m > 0 && y > 2000) return new Date(y, m - 1, d, 0, 0, 0, 0);
+      } else if (clean.includes('-')) {
+        const [y, m, d] = clean.split('-').map(Number);
+        if (d > 0 && m > 0 && y > 2000) return new Date(y, m - 1, d, 0, 0, 0, 0);
+      }
+      return null;
+    };
+
     const calculateNextDraw = () => {
       const now = new Date();
       const todayKey = formatDateBR(now);
       setCurrentDayStr(prev => (prev !== todayKey ? todayKey : prev));
+
+      const todayMid = new Date(now);
+      todayMid.setHours(0, 0, 0, 0);
 
       const currentHour = now.getHours();
       const currentMinute = now.getMinutes();
 
       const lotteryType = (activePool?.lotteryType === 'megasena' ? 'megasena' : 'lotofacil') as 'lotofacil' | 'megasena';
 
+      const apiNextDate = parseBRDateOnly(latestResult?.nextDrawDate);
+      const apiNextMatchesToday = Boolean(apiNextDate && apiNextDate.getTime() === todayMid.getTime());
+      const apiNextIsFuture = Boolean(apiNextDate && apiNextDate.getTime() > todayMid.getTime());
+
       const todayDrawCheck = isDrawDay(now, lotteryType);
-      const todayDrawHour = getDrawHourForDate(now);
-      const todayDrawTimeText = getDrawTimeTextForDate(now);
+      const isDrawToday = todayDrawCheck.isDraw || apiNextMatchesToday;
+      const todayDrawHour = getDrawHourForDate(now, lotteryType);
+      const todayDrawTimeText = getDrawTimeTextForDate(now, lotteryType);
 
       let targetDate = new Date(now);
       targetDate.setHours(todayDrawHour, 0, 0, 0);
@@ -192,7 +213,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
 
       const dayNames = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'];
 
-      if (todayDrawCheck.isDraw) {
+      if (isDrawToday) {
         // Mantém como sorteio de hoje até o último minuto do dia (23h59m59s), só mudando na virada do dia (00h00)
         isToday = true;
         if (isBeforeDrawTime) {
@@ -218,13 +239,15 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
         }
       } else {
         const nextDraw = getNextDrawDate(now, lotteryType);
-        targetDate = new Date(nextDraw.date);
-        const nextHour = getDrawHourForDate(targetDate);
+        targetDate = apiNextIsFuture && apiNextDate && apiNextDate.getTime() < nextDraw.date.getTime()
+          ? new Date(apiNextDate)
+          : new Date(nextDraw.date);
+        const nextHour = getDrawHourForDate(targetDate, lotteryType);
         targetDate.setHours(nextHour, 0, 0, 0);
         statusBadge = `${dayNames[targetDate.getDay()]} (${formatDateBR(targetDate)})`;
       }
 
-      const targetTimeText = getDrawTimeTextForDate(targetDate);
+      const targetTimeText = getDrawTimeTextForDate(targetDate, lotteryType);
       const diffMs = targetDate.getTime() - now.getTime();
       const totalHours = Math.floor(diffMs / (1000 * 60 * 60));
       const totalMinutes = Math.floor((diffMs % (1000 * 60 * 60)) / (1000 * 60));
@@ -232,7 +255,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
       setNextDrawInfo({
         text: isToday ? `Hoje às ${targetTimeText}` : `${statusBadge} às ${targetTimeText}`,
         isToday,
-        timeLeft: totalHours > 0 ? `Faltam ${totalHours}h ${totalMinutes}m` : `Faltam ${totalMinutes}m`,
+        timeLeft: totalHours > 0 ? `Faltam ${totalHours}h ${totalMinutes}m` : `Faltam ${Math.max(0, totalMinutes)}m`,
         statusBadge
       });
     };
@@ -240,7 +263,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     calculateNextDraw();
     const interval = setInterval(calculateNextDraw, 15000);
     return () => clearInterval(interval);
-  }, [activePool?.lotteryType]);
+  }, [activePool?.lotteryType, latestResult?.nextDrawDate]);
 
   const handleRequestPushPermission = async () => {
     try {
@@ -262,7 +285,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
   const handleAddToGoogleCalendar = () => {
     const lotteryType = (isMegaSena ? 'megasena' : 'lotofacil') as 'lotofacil' | 'megasena';
     const nextDraw = getNextDrawDate(new Date(), lotteryType);
-    const drawHour = getDrawHourForDate(nextDraw.date);
+    const drawHour = getDrawHourForDate(nextDraw.date, lotteryType);
     const year = nextDraw.date.getFullYear();
     const month = String(nextDraw.date.getMonth() + 1).padStart(2, '0');
     const day = String(nextDraw.date.getDate()).padStart(2, '0');
@@ -688,10 +711,32 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
       (contestNumber && maxOfficialContest > 0 && contestNumber < maxOfficialContest)
     );
 
-    const isPast = isPastDate || isPastMonthRef || isAlreadyDrawnContest;
-    const isToday = !isPast && dayTimestamp === today.getTime();
-    const isTomorrow = !isPast && dayTimestamp === tomorrow.getTime();
-    const isFuture = !isPast && dayTimestamp > today.getTime();
+    const isUpcomingUndrawnContest = Boolean(
+      contestNumber &&
+      maxOfficialContest > 0 &&
+      contestNumber > maxOfficialContest &&
+      !(targetResult && Array.isArray(targetResult.numbers) && targetResult.numbers.length > 0)
+    );
+
+    let isPast = isPastDate || isPastMonthRef || isAlreadyDrawnContest;
+    let isToday = !isPast && dayTimestamp === today.getTime();
+    let isTomorrow = !isPast && dayTimestamp === tomorrow.getTime();
+    let isFuture = !isPast && dayTimestamp > today.getTime();
+
+    if (isUpcomingUndrawnContest) {
+      isPast = false;
+      const isTodayDraw = isDrawDay(today, currentLotteryType).isDraw;
+      const isImmediateNext = contestNumber === maxOfficialContest + 1;
+      if (dayTimestamp === today.getTime() || (isImmediateNext && isTodayDraw && dayTimestamp <= today.getTime())) {
+        isToday = true;
+        isTomorrow = false;
+        isFuture = false;
+      } else {
+        isToday = false;
+        isFuture = true;
+      }
+    }
+
     // Arquivamento automático: jogos cuja data de sorteio já passou, são de anos anteriores ou concursos já sorteados vão para o Histórico!
     const isActive = isToday || isFuture;
     const dateStr = formatDateBR(gDate);
@@ -1739,7 +1784,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
           </div>
         </div>
 
-        {/* Barra de Ações: Apenas Faixas de Premiação */}
+        {/* Barra de Ações: Faixas de Premiação, Atualizar e Correção Manual */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -1755,12 +1800,28 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
               <span>🏆</span> {showPrizeTable ? 'Ocultar Faixas' : 'Faixas de Premiação'}
             </button>
 
-            {latestResult?.isManual && (
+            <button
+              type="button"
+              onClick={handleFetchLatestCaixa}
+              disabled={isUpdatingResult}
+              className="bg-white/15 hover:bg-white/25 text-white text-xs font-bold px-2.5 py-1.5 rounded-lg transition flex items-center gap-1 cursor-pointer border border-white/15 disabled:opacity-50"
+              title="Buscar resultado oficial mais recente na Caixa"
+            >
+              <span className={isUpdatingResult ? 'animate-spin inline-block' : ''}>🔄</span>
+              <span>{isUpdatingResult ? 'Atualizando...' : 'Atualizar'}</span>
+            </button>
+
+            {(canEditOfficialResult || isAdminOrCounselor || latestResult?.isManual) && (
               <button
                 type="button"
-                onClick={() => setShowManualResultModal(true)}
+                onClick={() => {
+                  if (!manualContest && latestResult?.contest) {
+                    setManualContest(String(Number(latestResult.contest) + 1));
+                  }
+                  setShowManualResultModal(true);
+                }}
                 className="bg-white/10 hover:bg-white/20 text-white text-xs font-bold px-2.5 py-1.5 rounded-lg transition flex items-center gap-1 cursor-pointer border border-white/15"
-                title="Corrigir resultado manualmente"
+                title="Informar ou corrigir resultado manualmente"
               >
                 <span>⚙️</span> Corrigir
               </button>
@@ -2632,7 +2693,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
                 <input
                   type="number"
                   required
-                  placeholder="Ex: 3786"
+                  placeholder={isMegaSena ? 'Ex: 3100' : 'Ex: 3786'}
                   className="w-full bg-gray-50 border-2 border-gray-100 rounded-xl px-4 py-3 font-bold text-gray-800 focus:border-purple-500 focus:outline-none transition"
                   value={manualContest}
                   onChange={(e) => setManualContest(e.target.value)}
