@@ -456,9 +456,18 @@ public class DailyPrizeCheckReceiver extends BroadcastReceiver {
             JSONObject v = values.optJSONObject(j);
             if (v == null) continue;
             if (v.has("integerValue")) {
-                gameNums.add(Integer.parseInt(v.getString("integerValue")));
+                String intStr = v.optString("integerValue", "").trim();
+                if (!intStr.isEmpty()) {
+                    try {
+                        gameNums.add(Integer.parseInt(intStr));
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
             } else if (v.has("doubleValue")) {
-                gameNums.add((int) v.getDouble("doubleValue"));
+                double dVal = v.optDouble("doubleValue", Double.NaN);
+                if (!Double.isNaN(dVal)) {
+                    gameNums.add((int) dVal);
+                }
             }
         }
         return gameNums;
