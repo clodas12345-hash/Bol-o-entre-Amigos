@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { BrowserRouter, Routes, Route, Link, useNavigate, useLocation, Navigate } from 'react-router-dom';
 import { onAuthStateChanged, signOut, User, GoogleAuthProvider, signInWithPopup } from 'firebase/auth';
-import { auth, db } from './lib/firebase';
+import { auth, db, isPreviewDbDisconnected } from './lib/firebase';
 import { doc, getDoc, collection, getDocs, setDoc, updateDoc, query, where, deleteDoc, onSnapshot, orderBy, limit, addDoc, serverTimestamp } from 'firebase/firestore';
 
 import PaymentModal from './components/PaymentModal';
@@ -1953,6 +1953,12 @@ export default function App() {
           <PendingRequestsProvider>
             <UploadProvider>
               <BrowserRouter>
+              {isPreviewDbDisconnected && (
+                <div className="bg-amber-950 text-amber-100 border-b border-amber-700/70 px-3 py-2 text-center text-xs font-semibold flex items-center justify-center gap-2 z-[9999] relative">
+                  <span>🔌</span>
+                  <span>Preview desconectado do banco oficial — nenhuma leitura ou gravação será feita até você pedir para reconectar.</span>
+                </div>
+              )}
               <Layout user={activeUser} userData={activeUserData} isAdmin={isUserAdmin} onSignOut={handleSignOut} onUpdateUserData={setUserData}>
               <Routes>
               <Route path="/upload-receipt" element={<PublicReceiptUpload />} />

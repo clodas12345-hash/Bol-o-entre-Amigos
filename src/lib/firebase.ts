@@ -7,6 +7,7 @@ import {
   memoryLocalCache,
   getFirestore,
   getDocFromServer,
+  disableNetwork,
   doc
 } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
@@ -16,8 +17,33 @@ import { logSystemError } from './systemErrorLogger';
 
 export const isServer = typeof window === 'undefined';
 export const isNativeApk = !isServer && Capacitor.isNativePlatform();
-// Preview Web agora conectado diretamente ao Cloud Firestore oficial
-export const isAIStudioPreview = false;
+
+// Trava persistente solicitada pelo usuário (01/01/2027):
+// manter o Preview DESCONECTADO do banco oficial até pedido explícito para religar.
+export const PREVIEW_DB_DISCONNECTED = true;
+
+const isPreviewHost =
+  !isServer &&
+  !isNativeApk &&
+  (
+    window.location.hostname.includes('ais-dev-') ||
+    window.location.hostname.includes('ais-pre-') ||
+    window.location.hostname.includes('aistudio.google.com') ||
+    window.location.hostname === 'localhost' ||
+    window.location.hostname === '127.0.0.1'
+  );
+
+const isPreviewServer =
+  isServer &&
+  !process.env.RENDER &&
+  Boolean(
+    process.env.APP_URL?.includes('ais-dev-') ||
+    process.env.APP_URL?.includes('ais-pre-') ||
+    process.env.NODE_ENV !== 'production'
+  );
+
+export const isAIStudioPreview = isPreviewHost;
+export const isPreviewDbDisconnected = PREVIEW_DB_DISCONNECTED && (isPreviewHost || isPreviewServer);
 
 export enum OperationType {
   CREATE = 'create',
@@ -78,6 +104,13 @@ try {
 } catch (err) {
   console.warn('Firestore initialized with fallback:', err);
   dbInstance = databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+}
+
+if (isPreviewDbDisconnected) {
+  void disableNetwork(dbInstance).catch((err) => {
+    console.warn('[Preview] Falha ao desabilitar rede do Firestore:', err);
+  });
+  console.warn('[Preview] Banco de dados oficial DESCONECTADO (trava ativa até pedido do usuário).');
 }
 
 export const db = dbInstance;
@@ -144,6 +177,6 @@ async function testConnection() {
   }
 }
 
-if (!isServer) {
+if (!isServer && !isPreviewDbDisconnected) {
   void testConnection();
 }
