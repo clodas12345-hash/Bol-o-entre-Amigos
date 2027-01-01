@@ -78,7 +78,20 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          set +e
+          ./gradlew assembleDebug --no-daemon > /tmp/gradle-build.log 2>&1
+          EXIT_CODE=$?
+          cat /tmp/gradle-build.log
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo ""
+            echo "========================================"
+            echo "=== RESUMO EXATO DO ERRO (COPIE/PRINT) ==="
+            echo "========================================"
+            grep -E "FAILURE:|> Task .*FAILED|What went wrong:|Caused by:|error:|Error:|Exception" /tmp/gradle-build.log | tail -n 25
+            echo "--- Linhas do erro principal ---"
+            awk '/FAILURE: Build failed/{flag=1} /BUILD FAILED/{flag=0} flag' /tmp/gradle-build.log | head -n 30
+            exit $EXIT_CODE
+          fi
 
       - name: Verificar Fingerprint da Assinatura do APK
         continue-on-error: true
