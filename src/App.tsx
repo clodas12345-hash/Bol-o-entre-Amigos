@@ -1029,6 +1029,32 @@ function Layout({ children, user, userData, isAdmin, onSignOut, onUpdateUserData
                   </Link>
                 );
               })}
+              {(permissionsIsAdmin || isAdmin || userData?.role === 'counselor' || can('games_official_result_edit')) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    try {
+                      sessionStorage.setItem('bolao_open_manual_checker', '1');
+                    } catch {}
+                    if (location.pathname !== '/') {
+                      navigate('/');
+                    }
+                    setTimeout(() => {
+                      window.dispatchEvent(new Event('bolao_open_manual_checker'));
+                    }, 50);
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-xl text-xs font-black bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/30 transition flex items-center justify-between cursor-pointer"
+                >
+                  <span className="flex items-center gap-2">
+                    <span>🎯</span>
+                    <span>Conferência Manual ao Vivo</span>
+                  </span>
+                  <span className="text-[10px] bg-amber-400 text-gray-950 px-2 py-0.5 rounded-full font-black">
+                    Abrir
+                  </span>
+                </button>
+              )}
               <button
                 onClick={() => {
                   setMobileMenuOpen(false);

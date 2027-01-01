@@ -150,6 +150,25 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
   const [manualScope, setManualScope] = useState<'contest' | 'all'>('contest');
   const [jumpContestInput, setJumpContestInput] = useState('');
 
+  useEffect(() => {
+    const openChecker = () => {
+      try {
+        sessionStorage.removeItem('bolao_open_manual_checker');
+      } catch {}
+      setManualContest(prev => prev || (latestResult?.contest ? String(Number(latestResult.contest) + 1) : ''));
+      setShowManualResultModal(true);
+    };
+
+    try {
+      if (sessionStorage.getItem('bolao_open_manual_checker') === '1') {
+        openChecker();
+      }
+    } catch {}
+
+    window.addEventListener('bolao_open_manual_checker', openChecker);
+    return () => window.removeEventListener('bolao_open_manual_checker', openChecker);
+  }, [latestResult?.contest]);
+
   const [nextDrawInfo, setNextDrawInfo] = useState<{
     text: string;
     isToday: boolean;
@@ -1832,10 +1851,10 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
                   }
                   setShowManualResultModal(true);
                 }}
-                className="bg-white/10 hover:bg-white/20 text-white text-xs font-bold px-2.5 py-1.5 rounded-lg transition flex items-center gap-1 cursor-pointer border border-white/15"
+                className="bg-amber-400/20 hover:bg-amber-400/30 text-amber-100 text-xs font-black px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer border border-amber-300/40 shadow-2xs"
                 title="Conferência manual ao vivo ou correção de resultado"
               >
-                <span>⚙️</span> Resultado Manual
+                <span>🎯</span> Conferência Manual
               </button>
             )}
           </div>
