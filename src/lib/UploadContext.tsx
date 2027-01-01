@@ -310,6 +310,111 @@ const extractSignaturesAndRecentHashes = (
   return { signatures, recentHashes: Array.from(recentHashesMap.values()) };
 };
 
+/**
+ * Normaliza as dezenas ordenadas em chave canônica (ex: "1-2-3-5-6-...").
+ */
+export const normalizeGameNumbersKey = (nums: number[]): string => {
+  if (!Array.isArray(nums)) return '';
+  return Array.from(
+    new Set(
+      nums
+        .map((n) => Number(n))
+        .filter((n) => Number.isFinite(n) && n > 0)
+    )
+  )
+    .sort((a, b) => a - b)
+    .join('-');
+};
+
+/**
+ * Gera um ID determinístico válido nas regras do Firestore (^[a-zA-Z0-9_-]+$, <= 128 chars)
+ * para impedir que envios simultâneos ou retentativas criem dois documentos para o mesmo jogo.
+ */
+export const buildGameDocId = (
+  lotteryType: 'lotofacil' | 'megasena',
+  poolId: string | undefined,
+  contestNum: number,
+  numbersKey: string
+): string | null => {
+  const cleanKey = String(numbersKey || '').replace(/[^0-9-]/g, '');
+  if (!cleanKey || contestNum <= 0) return null;
+  const lt = lotteryType === 'megasena' ? 'ms' : 'lf';
+  const isSpecial = Boolean(poolId && String(poolId).startsWith('special_'));
+  const safePool = isSpecial
+    ? `_${String(poolId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)}`
+    : '';
+  const candidate = `g_${lt}${safePool}_${contestNum}_${cleanKey}`;
+  if (candidate.length > 0 && candidate.length <= 128 && /^[a-zA-Z0-9_-]+$/.test(candidate)) {
+    return candidate;
+  }
+  return null;
+};
+
+/**
+ * Consulta no Firestore APENAS os concursos (ou combinações) envolvidos no salvamento.
+ * Rápido (~150ms vs baixar toda a coleção com imagens base64) e FAIL-CLOSED:
+ * se a consulta falhar ou der timeout, lança erro para impedir gravação duplicada às cegas.
+ */
+export const fetchExistingGameSignaturesForContests = async (
+  contestNumbers: number[],
+  poolId?: string,
+  lotteryType?: 'lotofacil' | 'megasena',
+  fallbackNumbersKeys: string[] = []
+): Promise<Set<string>> => {
+  const filterDoc = (data: any) => {
+    const docType: 'lotofacil' | 'megasena' =
+      data.lotteryType === 'megasena' || data.type === 'megasena' ? 'megasena' : 'lotofacil';
+    if (lotteryType && docType !== lotteryType) return false;
+    const isSpecialPool = Boolean(poolId && poolId.startsWith('special_'));
+    const isDocSpecialPool = Boolean(data.poolId && String(data.poolId).startsWith('special_'));
+    if (isSpecialPool || isDocSpecialPool) {
+      return data.poolId === poolId;
+    }
+    return true;
+  };
+
+  const uniqueContests = Array.from(
+    new Set(contestNumbers.map((c) => Number(c)).filter((c) => Number.isInteger(c) && c > 0))
+  );
+  const uniqueKeys = Array.from(
+    new Set(fallbackNumbersKeys.map((k) => String(k || '').trim()).filter(Boolean))
+  );
+
+  const matchedDocs: any[] = [];
+  const CHUNK_SIZE = 30; // limite do operador `in` no Firestore
+
+  for (let i = 0; i < uniqueContests.length; i += CHUNK_SIZE) {
+    const chunk = uniqueContests.slice(i, i + CHUNK_SIZE);
+    const q = query(collection(db, 'games'), where('contestNumber', 'in', chunk));
+    const snap = await withTimeout(
+      getDocs(q),
+      FIRESTORE_READ_TIMEOUT_MS,
+      `verificação anti-duplicata (concursos ${chunk[0]}..${chunk[chunk.length - 1]})`
+    );
+    snap.docs.forEach((d) => {
+      if (filterDoc(d.data())) matchedDocs.push(d);
+    });
+  }
+
+  // Fallback para jogos sem número de concurso ("Concurso Futuro")
+  if (uniqueKeys.length > 0) {
+    for (let i = 0; i < uniqueKeys.length; i += CHUNK_SIZE) {
+      const chunk = uniqueKeys.slice(i, i + CHUNK_SIZE);
+      const q = query(collection(db, 'games'), where('numbersKey', 'in', chunk));
+      const snap = await withTimeout(
+        getDocs(q),
+        FIRESTORE_READ_TIMEOUT_MS,
+        'verificação anti-duplicata por dezenas'
+      );
+      snap.docs.forEach((d) => {
+        if (filterDoc(d.data())) matchedDocs.push(d);
+      });
+    }
+  }
+
+  return extractSignaturesAndRecentHashes(matchedDocs).signatures;
+};
+
 export const getExistingSignatures = async (
   poolId?: string,
   lotteryType?: 'lotofacil' | 'megasena'
@@ -324,15 +429,10 @@ export const getExistingSignatures = async (
     }
     return true;
   };
-  try {
-    const q = query(collection(db, 'games'), limit(10000));
-    const snap = await withTimeout(getDocs(q), FIRESTORE_READ_TIMEOUT_MS, 'leitura de assinaturas');
-    const filteredDocs = snap.docs.filter(d => filterDoc(d.data()));
-    return extractSignaturesAndRecentHashes(filteredDocs).signatures;
-  } catch (err) {
-    console.warn('Aviso: Não foi possível obter histórico de duplicatas prévio:', err);
-    return new Set<string>();
-  }
+  const q = query(collection(db, 'games'), limit(10000));
+  const snap = await withTimeout(getDocs(q), FIRESTORE_READ_TIMEOUT_MS, 'leitura de assinaturas');
+  const filteredDocs = snap.docs.filter(d => filterDoc(d.data()));
+  return extractSignaturesAndRecentHashes(filteredDocs).signatures;
 };
 
 export const formatErrorMessage = (rawMsg: string, status?: number): string => {
@@ -355,6 +455,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
 
   const processedReceiptsRef = useRef<Map<string, ProcessedReceiptRecord>>(new Map());
   const inFlightHashesRef = useRef<Set<string>>(new Set());
+  const inFlightGameSigsRef = useRef<Set<string>>(new Set());
   const signaturesCacheRef = useRef<Map<string, Set<string>>>(new Map());
   const preparedImagesRef = useRef<Map<string, { base64: string; mimeType: string; fileHash: string; compressedHash: string; fileTimestamp: number }>>(new Map());
   const autoRemoveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -477,11 +578,11 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       signaturesCacheRef.current.set(cacheKey, signatures);
       return signatures;
     } catch (err) {
-      console.warn('[UploadQueue] Aviso: Não foi possível carregar contexto de duplicidades do banco:', err);
+      // Nunca armazena cache vazio em caso de falha/timeout: a verificação dirigida
+      // obrigatória antes da gravação garante bloqueio real de duplicatas.
+      console.warn('[UploadQueue] Aviso: Pré-carregamento global de hashes indisponível (verificação dirigida será obrigatória antes de salvar):', err);
       syncProcessedStoreFromRecords([]);
-      const empty = signaturesCacheRef.current.get(cacheKey) ?? new Set<string>();
-      signaturesCacheRef.current.set(cacheKey, empty);
-      return empty;
+      return signaturesCacheRef.current.get(cacheKey) ?? new Set<string>();
     }
   }, [syncProcessedStoreFromRecords]);
 
@@ -834,37 +935,113 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       const isTeim = Boolean(rawIsTeim && Number.isInteger(rawTeimCount) && validTeimosinhaCounts.includes(rawTeimCount));
       const teimCount = isTeim ? rawTeimCount : 1;
 
-      for (let i = 0; i < validGames.length; i++) {
-        const gameNums = validGames[i];
-        const numbersKey = gameNums.join('-');
-        const unitTotal = prices[gameNums.length] || (isMegaSena ? 6.0 : 3.5);
-        const gameLabel = validGames.length > 1 ? ` (Jogo ${i + 1})` : '';
+      // Verificação anti-duplicata dirigida diretamente no Firestore (FAIL-CLOSED):
+      // garante que mesmo após timeout/erro no pré-cache ou envio em outro aparelho,
+      // nenhuma aposta já existente seja gravada novamente.
+      const targetContestNums: number[] = [];
+      const fallbackNumbersKeys: string[] = [];
+      if (isTeim && startContestNum > 0) {
+        let seqStartDate = new Date(parsedDate);
+        if (isNaN(seqStartDate.getTime())) seqStartDate = new Date();
+        const previewSeq = getValidDrawSequence(seqStartDate, teimCount, isMegaSena ? 'megasena' : 'lotofacil');
+        for (let k = 0; k < previewSeq.length; k++) {
+          targetContestNums.push(startContestNum + k);
+        }
+      } else if (startContestNum > 0) {
+        targetContestNums.push(startContestNum);
+      } else {
+        validGames.forEach((g: number[]) => fallbackNumbersKeys.push(normalizeGameNumbersKey(g)));
+      }
 
-        if (isTeim && startContestNum > 0) {
-          let startDate = new Date(parsedDate);
-          if (isNaN(startDate.getTime())) startDate = new Date();
-          const sequence = getValidDrawSequence(startDate, teimCount, isMegaSena ? 'megasena' : 'lotofacil');
+      const liveSigs = await fetchExistingGameSignaturesForContests(
+        targetContestNums,
+        effectivePoolId,
+        currentLotteryType,
+        fallbackNumbersKeys
+      );
+      liveSigs.forEach((s) => existingSigs.add(s));
 
-          for (let k = 0; k < sequence.length; k++) {
-            const seqItem = sequence[k];
-            const currentContestNum = startContestNum + k;
-            const dateStr = formatDateToYYYYMMDD(seqItem.date);
-            const dupCheck = await checkGameDuplicateInFirestore(currentContestNum, numbersKey, gameNums, existingSigs, dateStr);
+      const reservedGameSigs: string[] = [];
+      try {
+        for (let i = 0; i < validGames.length; i++) {
+          const gameNums = validGames[i];
+          const numbersKey = normalizeGameNumbersKey(gameNums);
+          const unitTotal = prices[gameNums.length] || (isMegaSena ? 6.0 : 3.5);
+          const gameLabel = validGames.length > 1 ? ` (Jogo ${i + 1})` : '';
 
-            if (dupCheck.isDuplicate) {
+          if (isTeim && startContestNum > 0) {
+            let startDate = new Date(parsedDate);
+            if (isNaN(startDate.getTime())) startDate = new Date();
+            const sequence = getValidDrawSequence(startDate, teimCount, isMegaSena ? 'megasena' : 'lotofacil');
+
+            for (let k = 0; k < sequence.length; k++) {
+              const seqItem = sequence[k];
+              const currentContestNum = startContestNum + k;
+              const dateStr = formatDateToYYYYMMDD(seqItem.date);
+              const sig = `contest::${currentContestNum}::${numbersKey}`;
+              const lockSig = `${currentLotteryType}::${effectivePoolId}::${sig}`;
+              const dupCheck = await checkGameDuplicateInFirestore(currentContestNum, numbersKey, gameNums, existingSigs, dateStr);
+
+              if (dupCheck.isDuplicate || inFlightGameSigsRef.current.has(lockSig)) {
+                duplicateCount++;
+              } else {
+                const payload = {
+                  poolId: effectivePoolId,
+                  lotteryType: currentLotteryType,
+                  numbers: gameNums,
+                  numbersKey,
+                  contest: `Concurso #${currentContestNum}${gameLabel} (Teimosinha ${k + 1}/${teimCount})`,
+                  contestNumber: currentContestNum,
+                  month: formatDateToMonthRef(seqItem.date),
+                  cost: unitTotal,
+                  date: Timestamp.fromDate(seqItem.date),
+                  receiptURL: compressed.base64,
+                  receiptHash: effectiveReceiptHash,
+                  receiptCompressedHash: prepared.compressedHash,
+                  receiptFileName: item.name,
+                  receiptTimestamp: prepared.fileTimestamp,
+                  processedAt: Date.now(),
+                  createdAt: serverTimestamp(),
+                };
+
+                const deterministicId = buildGameDocId(currentLotteryType, effectivePoolId, currentContestNum, numbersKey);
+                const newGameRef = deterministicId ? doc(db, 'games', deterministicId) : doc(collection(db, 'games'));
+                batch.set(newGameRef, payload);
+                batchCount++;
+                if (batchCount >= 450) {
+                  await withTimeout(batch.commit(), FIRESTORE_WRITE_TIMEOUT_MS, 'gravação de apostas no Firestore');
+                  batch = writeBatch(db);
+                  batchCount = 0;
+                }
+
+                savedCount++;
+                existingSigs.add(sig);
+                inFlightGameSigsRef.current.add(lockSig);
+                reservedGameSigs.push(lockSig);
+                newSigsToAdd.push(sig);
+              }
+            }
+          } else {
+            const contestLabel = startContestNum > 0 ? `Concurso #${startContestNum}${gameLabel}` : `Concurso Futuro${gameLabel}`;
+            const nextDraw = getNextDrawDate(parsedDate, isMegaSena ? 'megasena' : 'lotofacil');
+            const dateStr = formatDateToYYYYMMDD(nextDraw.date);
+            const sig = startContestNum > 0 ? `contest::${startContestNum}::${numbersKey}` : `date::${dateStr}::${numbersKey}`;
+            const lockSig = `${currentLotteryType}::${effectivePoolId}::${sig}`;
+            const dupCheck = await checkGameDuplicateInFirestore(startContestNum, numbersKey, gameNums, existingSigs, dateStr);
+
+            if (dupCheck.isDuplicate || inFlightGameSigsRef.current.has(lockSig)) {
               duplicateCount++;
             } else {
-              const sig = `contest::${currentContestNum}::${numbersKey}`;
               const payload = {
                 poolId: effectivePoolId,
                 lotteryType: currentLotteryType,
                 numbers: gameNums,
                 numbersKey,
-                contest: `Concurso #${currentContestNum}${gameLabel} (Teimosinha ${k + 1}/${teimCount})`,
-                contestNumber: currentContestNum,
-                month: formatDateToMonthRef(seqItem.date),
-                cost: unitTotal,
-                date: Timestamp.fromDate(seqItem.date),
+                contest: contestLabel,
+                contestNumber: startContestNum > 0 ? startContestNum : null,
+                month: currentMonth,
+                cost: isTeim ? unitTotal * teimCount : unitTotal,
+                date: Timestamp.fromDate(parsedDate),
                 receiptURL: compressed.base64,
                 receiptHash: effectiveReceiptHash,
                 receiptCompressedHash: prepared.compressedHash,
@@ -874,7 +1051,8 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
                 createdAt: serverTimestamp(),
               };
 
-              const newGameRef = doc(collection(db, 'games'));
+              const deterministicId = buildGameDocId(currentLotteryType, effectivePoolId, startContestNum, numbersKey);
+              const newGameRef = deterministicId ? doc(db, 'games', deterministicId) : doc(collection(db, 'games'));
               batch.set(newGameRef, payload);
               batchCount++;
               if (batchCount >= 450) {
@@ -885,56 +1063,20 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
 
               savedCount++;
               existingSigs.add(sig);
+              inFlightGameSigsRef.current.add(lockSig);
+              reservedGameSigs.push(lockSig);
               newSigsToAdd.push(sig);
             }
           }
-        } else {
-          const contestLabel = startContestNum > 0 ? `Concurso #${startContestNum}${gameLabel}` : `Concurso Futuro${gameLabel}`;
-          const nextDraw = getNextDrawDate(parsedDate, isMegaSena ? 'megasena' : 'lotofacil');
-          const dateStr = formatDateToYYYYMMDD(nextDraw.date);
-          const dupCheck = await checkGameDuplicateInFirestore(startContestNum, numbersKey, gameNums, existingSigs, dateStr);
-
-          if (dupCheck.isDuplicate) {
-            duplicateCount++;
-          } else {
-            const sig = startContestNum > 0 ? `contest::${startContestNum}::${numbersKey}` : `date::${dateStr}::${numbersKey}`;
-            const payload = {
-              poolId: effectivePoolId,
-              lotteryType: currentLotteryType,
-              numbers: gameNums,
-              numbersKey,
-              contest: contestLabel,
-              contestNumber: startContestNum > 0 ? startContestNum : null,
-              month: currentMonth,
-              cost: isTeim ? unitTotal * teimCount : unitTotal,
-              date: Timestamp.fromDate(parsedDate),
-              receiptURL: compressed.base64,
-              receiptHash: effectiveReceiptHash,
-              receiptCompressedHash: prepared.compressedHash,
-              receiptFileName: item.name,
-              receiptTimestamp: prepared.fileTimestamp,
-              processedAt: Date.now(),
-              createdAt: serverTimestamp(),
-            };
-
-            const newGameRef = doc(collection(db, 'games'));
-            batch.set(newGameRef, payload);
-            batchCount++;
-            if (batchCount >= 450) {
-              await withTimeout(batch.commit(), FIRESTORE_WRITE_TIMEOUT_MS, 'gravação de apostas no Firestore');
-              batch = writeBatch(db);
-              batchCount = 0;
-            }
-
-            savedCount++;
-            existingSigs.add(sig);
-            newSigsToAdd.push(sig);
-          }
         }
-      }
 
-      if (batchCount > 0) {
-        await withTimeout(batch.commit(), FIRESTORE_WRITE_TIMEOUT_MS, 'gravação de apostas no Firestore');
+        if (batchCount > 0) {
+          await withTimeout(batch.commit(), FIRESTORE_WRITE_TIMEOUT_MS, 'gravação de apostas no Firestore');
+        }
+      } finally {
+        for (const lockSig of reservedGameSigs) {
+          inFlightGameSigsRef.current.delete(lockSig);
+        }
       }
 
       // Garante que as assinaturas salvas também reflitam no cache de duplicatas da modalidade/bolão

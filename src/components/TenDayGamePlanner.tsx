@@ -6,7 +6,12 @@ import { useData } from '../lib/DataContext';
 import { useToast } from './NotificationManager';
 import { LOTOFACIL_PRICES, MEGASENA_PRICES, LOTOFACIL_STATS, MEGASENA_STATS } from '../lib/prizes';
 import { PRIME_NUMBERS, FRAME_NUMBERS } from './StatsThermometer';
-import { checkGameDuplicateInFirestore, getExistingSignatures } from '../lib/UploadContext';
+import {
+  checkGameDuplicateInFirestore,
+  fetchExistingGameSignaturesForContests,
+  buildGameDocId,
+  normalizeGameNumbersKey
+} from '../lib/UploadContext';
 import { triggerNewContestNotification } from '../lib/autoNotificationService';
 import {
   CustomBlockedDatesMap,
@@ -325,8 +330,12 @@ export default function TenDayGamePlanner({
     setIsSavingBatch(true);
     try {
       const targetPoolId = activePool?.id || (isMegaSena ? 'default_megasena_pool' : 'default_lotofacil_pool');
-      const existingSigs = await getExistingSignatures(targetPoolId, lotteryType);
-      const numbersKey = [...selectedNumbers].sort((a, b) => a - b).join('-');
+      const numbersKey = normalizeGameNumbersKey(selectedNumbers);
+      const existingSigs = await fetchExistingGameSignaturesForContests(
+        targetBatchDays.map(d => d.contestNumber),
+        targetPoolId,
+        lotteryType
+      );
       const batch = writeBatch(db);
       let savedCount = 0;
       let duplicateCount = 0;
@@ -358,7 +367,8 @@ export default function TenDayGamePlanner({
           receiptURL: null,
           createdAt: serverTimestamp()
         };
-        const docRef = doc(collection(db, 'games'));
+        const deterministicId = buildGameDocId(lotteryType, targetPoolId, day.contestNumber, numbersKey);
+        const docRef = deterministicId ? doc(db, 'games', deterministicId) : doc(collection(db, 'games'));
         batch.set(docRef, payload);
         savedCount++;
       }

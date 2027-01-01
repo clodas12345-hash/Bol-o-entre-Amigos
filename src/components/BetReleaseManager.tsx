@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { collection, query, where, onSnapshot, addDoc, updateDoc, doc, getDocs, deleteDoc, orderBy, serverTimestamp, Timestamp } from 'firebase/firestore';
+import { collection, query, where, onSnapshot, addDoc, setDoc, updateDoc, doc, getDocs, deleteDoc, orderBy, serverTimestamp, Timestamp } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { usePool } from '../lib/PoolContext';
 import { useToast } from './NotificationManager';
+import { buildGameDocId, fetchExistingGameSignaturesForContests, normalizeGameNumbersKey } from '../lib/UploadContext';
 import { format } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { 
@@ -147,24 +148,50 @@ export default function BetReleaseManager() {
       const release = releases.find(r => r.id === sub.releaseId);
       if (!release) throw new Error('Liberação não encontrada.');
 
-      // 1. Create games in 'games' collection
-      const gamePromises = sub.bets.map((nums: number[]) => {
-        const sorted = [...nums].sort((a, b) => a - b);
-        const numbersKey = sorted.join('-');
-        
-        return addDoc(collection(db, 'games'), {
+      const releaseContestNum = Number(release.contestNumber || String(release.title || '').match(/#(\d+)/)?.[1] || 0);
+      const targetPool = pools.find(p => p.id === release.poolId);
+      const lotteryType: 'lotofacil' | 'megasena' = targetPool?.lotteryType === 'megasena' ? 'megasena' : 'lotofacil';
+      const candidateKeys = sub.bets.map((nums: number[]) => normalizeGameNumbersKey(nums)).filter(Boolean);
+      const existingSigs = releaseContestNum > 0
+        ? await fetchExistingGameSignaturesForContests([releaseContestNum], release.poolId, lotteryType)
+        : await fetchExistingGameSignaturesForContests([], release.poolId, lotteryType, candidateKeys);
+      const seenInSub = new Set<string>();
+
+      // 1. Create unique games in 'games' collection
+      let savedCount = 0;
+      let duplicateCount = 0;
+      const gamePromises: Promise<any>[] = [];
+      for (const nums of sub.bets as number[][]) {
+        const sorted = Array.from(new Set(nums.map(Number))).sort((a, b) => a - b);
+        const numbersKey = normalizeGameNumbersKey(sorted);
+        const sig = releaseContestNum > 0 ? `contest::${releaseContestNum}::${numbersKey}` : numbersKey;
+        if (!numbersKey || seenInSub.has(sig) || existingSigs.has(sig)) {
+          duplicateCount++;
+          continue;
+        }
+        seenInSub.add(sig);
+        savedCount++;
+        const payload = {
           poolId: release.poolId,
+          lotteryType,
           numbers: sorted,
           numbersKey,
           memberId: sub.memberId,
           memberName: sub.memberName,
           contest: `Aposta Membro: ${release.title}`,
+          contestNumber: releaseContestNum > 0 ? releaseContestNum : null,
           date: Timestamp.now(),
           createdAt: serverTimestamp(),
           isValidated: true,
           submissionId: sub.id
-        });
-      });
+        };
+        const deterministicId = buildGameDocId(lotteryType, release.poolId, releaseContestNum, numbersKey);
+        gamePromises.push(
+          deterministicId
+            ? setDoc(doc(db, 'games', deterministicId), payload)
+            : addDoc(collection(db, 'games'), payload)
+        );
+      }
 
       await Promise.all(gamePromises);
 
@@ -174,7 +201,12 @@ export default function BetReleaseManager() {
         validatedAt: serverTimestamp()
       });
 
-      addToast(`Apostas de ${sub.memberName} validadas com sucesso!`, 'success');
+      addToast(
+        duplicateCount > 0
+          ? `${savedCount} aposta(s) validada(s) (${duplicateCount} duplicada(s) ignorada(s)).`
+          : `Apostas de ${sub.memberName} validadas com sucesso!`,
+        'success'
+      );
     } catch (err) {
       console.error('Error validating submission:', err);
       addToast('Erro ao validar apostas.', 'error');

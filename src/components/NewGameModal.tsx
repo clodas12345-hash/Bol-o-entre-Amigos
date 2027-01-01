@@ -10,7 +10,13 @@ import { LOTOFACIL_PRICES, MEGASENA_PRICES, LOTOFACIL_STATS, MEGASENA_STATS } fr
 import { PRIME_NUMBERS, FRAME_NUMBERS } from './StatsThermometer';
 import { ACCEPT_PDF_AND_ANY_IMAGE } from '../lib/imageUtils';
 import ResultPdfUploadPanel from './ResultPdfUploadPanel';
-import { useUpload, checkGameDuplicateInFirestore, getExistingSignatures } from '../lib/UploadContext';
+import {
+  useUpload,
+  checkGameDuplicateInFirestore,
+  fetchExistingGameSignaturesForContests,
+  buildGameDocId,
+  normalizeGameNumbersKey
+} from '../lib/UploadContext';
 import { triggerNewContestNotification } from '../lib/autoNotificationService';
 import { getValidDrawSequence, getNextDrawDate, formatDateToYYYYMMDD, isDrawDay, getDrawTimeTextForDate, getDayNameBR } from '../lib/drawCalendar';
 
@@ -247,8 +253,6 @@ export default function NewGameModal({
     setSubmitError(null);
     try {
       const targetPoolId = selectedPoolId || activePool?.id || (isMegaSena ? 'default_megasena_pool' : 'default_lotofacil_pool');
-      const existingSigs = await getExistingSignatures(targetPoolId, currentLotteryType);
-
       const receiptURL = null;
       let parsedDate = parseDateSafely(gameDate);
       const startContestNum = parseInt(contest.trim(), 10) || 0;
@@ -269,9 +273,25 @@ export default function NewGameModal({
         : (monthRef.trim() || formatDateToMonthRef(parsedDate));
 
       const unitTotal = prices[selectedNumbers.length] || (isMegaSena ? 6.00 : 3.50);
-      const numbersKey = [...selectedNumbers].sort((a, b) => a - b).join('-');
+      const numbersKey = normalizeGameNumbersKey(selectedNumbers);
 
-      const gamesToSave: any[] = [];
+      const targetContests: number[] = [];
+      if (isTeimosinha && startContestNum > 0) {
+        let seqStart = new Date(parsedDate);
+        if (isNaN(seqStart.getTime())) seqStart = new Date();
+        const previewSeq = getValidDrawSequence(seqStart, teimosinhaCount, isMegaSena ? 'megasena' : 'lotofacil');
+        for (let i = 0; i < previewSeq.length; i++) targetContests.push(startContestNum + i);
+      } else if (startContestNum > 0) {
+        targetContests.push(startContestNum);
+      }
+      const existingSigs = await fetchExistingGameSignaturesForContests(
+        targetContests,
+        targetPoolId,
+        currentLotteryType,
+        startContestNum > 0 ? [] : [numbersKey]
+      );
+
+      const gamesToSave: Array<{ docId: string | null; payload: any }> = [];
       let savedCount = 0;
       let duplicateCount = 0;
 
@@ -301,17 +321,20 @@ export default function NewGameModal({
             existingSigs.add(sig);
             savedCount++;
             gamesToSave.push({
-              poolId: targetPoolId,
-              lotteryType: currentLotteryType,
-              numbers: selectedNumbers,
-              numbersKey,
-              contest: `Concurso #${currentContestNum} (Teimosinha ${i + 1}/${teimosinhaCount})`,
-              contestNumber: currentContestNum,
-              month: formatDateToMonthRef(seqItem.date),
-              cost: unitTotal,
-              date: Timestamp.fromDate(seqItem.date),
-              receiptURL,
-              createdAt: serverTimestamp(),
+              docId: buildGameDocId(currentLotteryType, targetPoolId, currentContestNum, numbersKey),
+              payload: {
+                poolId: targetPoolId,
+                lotteryType: currentLotteryType,
+                numbers: selectedNumbers,
+                numbersKey,
+                contest: `Concurso #${currentContestNum} (Teimosinha ${i + 1}/${teimosinhaCount})`,
+                contestNumber: currentContestNum,
+                month: formatDateToMonthRef(seqItem.date),
+                cost: unitTotal,
+                date: Timestamp.fromDate(seqItem.date),
+                receiptURL,
+                createdAt: serverTimestamp(),
+              }
             });
           }
         }
@@ -337,26 +360,29 @@ export default function NewGameModal({
           existingSigs.add(sig);
           savedCount++;
           gamesToSave.push({
-            poolId: targetPoolId,
-            lotteryType: currentLotteryType,
-            numbers: selectedNumbers,
-            numbersKey,
-            contest: contestLabel,
-            contestNumber: startContestNum > 0 ? startContestNum : null,
-            month: resolvedMonthRef,
-            cost: isTeimosinha ? unitTotal * teimosinhaCount : unitTotal,
-            date: Timestamp.fromDate(parsedDate),
-            receiptURL,
-            createdAt: serverTimestamp(),
+            docId: buildGameDocId(currentLotteryType, targetPoolId, startContestNum, numbersKey),
+            payload: {
+              poolId: targetPoolId,
+              lotteryType: currentLotteryType,
+              numbers: selectedNumbers,
+              numbersKey,
+              contest: contestLabel,
+              contestNumber: startContestNum > 0 ? startContestNum : null,
+              month: resolvedMonthRef,
+              cost: isTeimosinha ? unitTotal * teimosinhaCount : unitTotal,
+              date: Timestamp.fromDate(parsedDate),
+              receiptURL,
+              createdAt: serverTimestamp(),
+            }
           });
         }
       }
 
       if (gamesToSave.length > 0) {
         const batch = writeBatch(db);
-        gamesToSave.forEach(gamePayload => {
-          const docRef = doc(collection(db, 'games'));
-          batch.set(docRef, gamePayload);
+        gamesToSave.forEach(({ docId, payload }) => {
+          const docRef = docId ? doc(db, 'games', docId) : doc(collection(db, 'games'));
+          batch.set(docRef, payload);
         });
         await batch.commit();
 

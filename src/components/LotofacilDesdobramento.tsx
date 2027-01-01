@@ -7,7 +7,12 @@ import { DESDOBRAMENTOS_CATALOG, DesdobramentoScheme, sortNumbers } from '../lib
 import { LOTOFACIL_STATS, getGoldenBalancedNumbers, getTopHotNumbers } from '../lib/lotofacilStats';
 import { usePool } from '../lib/PoolContext';
 import { validateGameSchema } from '../lib/formatters';
-import { checkGameDuplicateInFirestore, getExistingSignatures } from '../lib/UploadContext';
+import {
+  checkGameDuplicateInFirestore,
+  fetchExistingGameSignaturesForContests,
+  buildGameDocId,
+  normalizeGameNumbersKey
+} from '../lib/UploadContext';
 
 interface LotofacilDesdobramentoProps {
   onClose?: () => void;
@@ -124,14 +129,20 @@ export default function LotofacilDesdobramento({ onClose, onGamesSaved }: Lotofa
     try {
       const contestVal = contestNumber.trim() ? Number(contestNumber.trim()) : 0;
       const poolId = activePool?.id || 'default_lotofacil_pool';
-      const existingSigs = await getExistingSignatures(poolId);
+      const fallbackKeys = contestVal > 0 ? [] : generatedGames.map((g) => normalizeGameNumbersKey(g));
+      const existingSigs = await fetchExistingGameSignaturesForContests(
+        contestVal > 0 ? [contestVal] : [],
+        poolId,
+        'lotofacil',
+        fallbackKeys
+      );
       const d = new Date();
       const currentMonth = `${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
 
       let savedCount = 0;
       let duplicateCount = 0;
 
-      const batch = writeBatch(db);
+      let batch = writeBatch(db);
       let batchCount = 0;
 
       for (let i = 0; i < generatedGames.length; i++) {
@@ -143,7 +154,7 @@ export default function LotofacilDesdobramento({ onClose, onGamesSaved }: Lotofa
           return;
         }
 
-        const numbersKey = gameNums.join('-');
+        const numbersKey = normalizeGameNumbersKey(gameNums);
         const dupCheck = await checkGameDuplicateInFirestore(
           contestVal,
           numbersKey,
@@ -156,9 +167,11 @@ export default function LotofacilDesdobramento({ onClose, onGamesSaved }: Lotofa
           continue;
         }
 
-        const newGameRef = doc(collection(db, 'games'));
+        const deterministicId = buildGameDocId('lotofacil', poolId, contestVal, numbersKey);
+        const newGameRef = deterministicId ? doc(db, 'games', deterministicId) : doc(collection(db, 'games'));
         batch.set(newGameRef, {
           poolId,
+          lotteryType: 'lotofacil',
           numbers: gameNums,
           numbersKey,
           contest: contestVal > 0 ? `Concurso #${contestVal} (Desdobramento ${i + 1}/${generatedGames.length})` : `Desdobramento: ${selectedScheme.name} (Jogo ${i + 1}/${generatedGames.length})`,
@@ -172,12 +185,13 @@ export default function LotofacilDesdobramento({ onClose, onGamesSaved }: Lotofa
           schemeId: selectedScheme.id,
         });
 
-        existingSigs.add(`contest::${contestVal}::${numbersKey}`);
+        existingSigs.add(contestVal > 0 ? `contest::${contestVal}::${numbersKey}` : `date::::${numbersKey}`);
         savedCount++;
         batchCount++;
 
         if (batchCount >= 450) {
           await batch.commit();
+          batch = writeBatch(db);
           batchCount = 0;
         }
       }
