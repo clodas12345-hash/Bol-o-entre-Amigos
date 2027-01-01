@@ -34,6 +34,8 @@ import { CalendarClock, CalendarCheck, CalendarX, Plus, X } from 'lucide-react';
 import { useData } from '../lib/DataContext';
 import TenDayGamePlanner from './TenDayGamePlanner';
 import TicketAndResultModal from './TicketAndResultModal';
+import SafeModal from './SafeModal';
+import LiveManualChecker, { LiveCheckerTicket } from './LiveManualChecker';
 
 interface GamesTableProps {
   onOpenNewGame?: () => void;
@@ -145,6 +147,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
   });
   const [manualContest, setManualContest] = useState('');
   const [manualNumbers, setManualNumbers] = useState<number[]>([]);
+  const [manualScope, setManualScope] = useState<'contest' | 'all'>('contest');
   const [jumpContestInput, setJumpContestInput] = useState('');
 
   const [nextDrawInfo, setNextDrawInfo] = useState<{
@@ -309,11 +312,13 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
 
   const handleManualResultSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (manualNumbers.length !== (isMegaSena ? 6 : 15)) {
-      addToast(`Selecione exatamente ${isMegaSena ? 6 : 15} números para o concurso.`, 'error');
+    const expectedCount = isMegaSena ? 6 : 15;
+    if (manualNumbers.length !== expectedCount) {
+      addToast(`Selecione exatamente ${expectedCount} números para o concurso.`, 'error');
       return;
     }
-    if (!manualContest) {
+    const contestNum = Number(manualContest) || 0;
+    if (!contestNum) {
       addToast('Informe o número do concurso.', 'error');
       return;
     }
@@ -321,7 +326,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     setIsUpdatingResult(true);
     try {
       const formattedData = {
-        contest: Number(manualContest) || 0,
+        contest: contestNum,
         date: formatDateBR(new Date()),
         numbers: [...manualNumbers].sort((a, b) => a - b),
         accumulated: false,
@@ -329,11 +334,27 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
         isManual: true
       };
 
-      await addDoc(collection(db, resultsCollection), formattedData);
-      setLatestResult(formattedData);
-      addToast(`Resultado do Concurso ${manualContest} corrigido manualmente com sucesso!`, 'success');
+      if (!isAIStudioPreview) {
+        await setDoc(doc(db, resultsCollection, String(contestNum)), {
+          ...formattedData,
+          updatedAt: new Date()
+        }, { merge: true });
+      }
+      try {
+        localStorage.setItem(
+          isMegaSena ? 'bolao_cache_megasena_latest_result' : 'bolao_cache_latest_result',
+          JSON.stringify(formattedData)
+        );
+      } catch {}
+      window.dispatchEvent(
+        new CustomEvent(isMegaSena ? 'bolao_mega_result_synced' : 'bolao_lottery_result_synced', {
+          detail: formattedData
+        })
+      );
 
-      // Trigger automatic result published notification if applicable
+      setLatestResult(formattedData);
+      addToast(`Resultado do Concurso #${contestNum} salvo e conferido com sucesso!`, 'success');
+
       if (formattedData.contest > 0) {
         triggerResultNotification(formattedData.contest);
       }
@@ -344,18 +365,9 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     } catch (err) {
       console.error(err);
       if (isQuotaError(err)) setIsQuotaExceeded(true);
-      addToast('Erro ao salvar correção manual.', 'error');
+      addToast('Erro ao salvar resultado manual.', 'error');
     } finally {
       setIsUpdatingResult(false);
-    }
-  };
-
-  const toggleManualNumber = (n: number) => {
-    if (manualNumbers.includes(n)) {
-      setManualNumbers(manualNumbers.filter(num => num !== n));
-    } else {
-      if (manualNumbers.length >= (isMegaSena ? 6 : 15)) return;
-      setManualNumbers([...manualNumbers, n]);
     }
   };
 
@@ -1821,9 +1833,9 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
                   setShowManualResultModal(true);
                 }}
                 className="bg-white/10 hover:bg-white/20 text-white text-xs font-bold px-2.5 py-1.5 rounded-lg transition flex items-center gap-1 cursor-pointer border border-white/15"
-                title="Informar ou corrigir resultado manualmente"
+                title="Conferência manual ao vivo ou correção de resultado"
               >
-                <span>⚙️</span> Corrigir
+                <span>⚙️</span> Resultado Manual
               </button>
             )}
           </div>
@@ -2673,76 +2685,139 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
   </div>
 
 
-      {/* Modal de Correção Manual de Resultado */}
-      {showManualResultModal && (
-        <div className="fixed inset-0 bg-black/80 flex items-center justify-center p-4 z-[60] backdrop-blur-sm">
-          <div className="bg-white rounded-3xl w-full max-w-md overflow-hidden shadow-2xl animate-in fade-in zoom-in-95 duration-200">
-            <div className="bg-purple-700 p-5 text-white flex justify-between items-center">
+      {/* Modal de Conferência Manual ao Vivo & Correção de Resultado */}
+      {showManualResultModal && (() => {
+        const targetContestNum = Number(manualContest) || 0;
+        const contestMatchedGames = targetContestNum > 0
+          ? uniqueGames.filter(g => extractContestNumber(g.contestNumber || g.contest) === targetContestNum)
+          : [];
+        const effectiveScope =
+          manualScope === 'contest' && contestMatchedGames.length > 0 ? 'contest' : 'all';
+        const scopedGames = effectiveScope === 'contest' ? contestMatchedGames : uniqueGames;
+        const checkerTickets: LiveCheckerTicket[] = scopedGames.map((g: any, index: number) => {
+          const cNum = extractContestNumber(g.contestNumber || g.contest);
+          const nums = Array.isArray(g.numbers) ? g.numbers.map((n: any) => Number(n)).sort((a: number, b: number) => a - b) : [];
+          return {
+            id: String(g.id || `game_${index}`),
+            label: g.label || g.name || `Volante #${index + 1}`,
+            contestLabel: cNum ? `Concurso #${cNum}` : undefined,
+            subtitle: g.date ? `Data: ${formatAnyDateBR(g.date)}` : undefined,
+            numbers: nums
+          };
+        });
+
+        return (
+          <SafeModal
+            maxWidthClass="max-w-lg"
+            zIndexClass="z-[60]"
+            backdropClass="bg-black/80 backdrop-blur-sm"
+            panelClassName="bg-white rounded-3xl shadow-2xl overflow-hidden flex flex-col animate-in fade-in zoom-in-95 duration-200"
+            onBackdropClick={() => setShowManualResultModal(false)}
+          >
+            <div className={`${isMegaSena ? 'bg-emerald-800' : 'bg-purple-700'} px-5 py-4 text-white flex justify-between items-center shrink-0`}>
               <div>
-                <h3 className="font-black text-lg">Corrigir Resultado</h3>
-                <p className="text-[10px] text-purple-100 uppercase font-bold tracking-widest">Entrada Manual de Dados</p>
-              </div>
-              <button onClick={() => setShowManualResultModal(false)} className="text-white/70 hover:text-white transition cursor-pointer">
-                <span className="text-2xl">✕</span>
-              </button>
-            </div>
-            
-            <form onSubmit={handleManualResultSubmit} className="p-6 space-y-6">
-              <div className="space-y-2">
-                <label className="text-xs font-black text-gray-500 uppercase">Número do Concurso</label>
-                <input
-                  type="number"
-                  required
-                  placeholder={isMegaSena ? 'Ex: 3100' : 'Ex: 3786'}
-                  className="w-full bg-gray-50 border-2 border-gray-100 rounded-xl px-4 py-3 font-bold text-gray-800 focus:border-purple-500 focus:outline-none transition"
-                  value={manualContest}
-                  onChange={(e) => setManualContest(e.target.value)}
-                />
-              </div>
-
-              <div className="space-y-3">
-                <div className="flex justify-between items-end">
-                  <label className="text-xs font-black text-gray-500 uppercase">Selecione as {isMegaSena ? 6 : 15} Dezenas</label>
-                  <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${manualNumbers.length === (isMegaSena ? 6 : 15) ? 'bg-emerald-100 text-emerald-700' : 'bg-gray-100 text-gray-500'}`}>
-                    {manualNumbers.length}/{isMegaSena ? 6 : 15}
-                  </span>
-                </div>
-                
-                <div className={`grid ${isMegaSena ? 'grid-cols-6' : 'grid-cols-5'} gap-1.5`}>
-                  {Array.from({ length: stats.totalNumbers }, (_, i) => i + 1).map(n => (
-                    <button
-                      key={n}
-                      type="button"
-                      onClick={() => toggleManualNumber(n)}
-                      className={`h-10 rounded-lg font-black text-xs transition-all cursor-pointer ${
-                        manualNumbers.includes(n)
-                          ? (isMegaSena ? 'bg-emerald-600 text-white shadow-md' : 'bg-purple-600 text-white shadow-md')
-                          : 'bg-gray-50 text-gray-400 hover:bg-gray-100'
-                      }`}
-                    >
-                      {String(n).padStart(2, '0')}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="bg-amber-50 border border-amber-100 p-3 rounded-xl">
-                <p className="text-[10px] text-amber-800 leading-relaxed italic">
-                  * Use esta opção apenas se a busca automática falhar ou trouxer dados errados. Isso corrige a conferência de todos os jogos do bolão.
+                <h3 className="font-black text-base sm:text-lg">Conferência Manual ao Vivo</h3>
+                <p className="text-[10px] text-white/80 uppercase font-bold tracking-widest">
+                  {isMegaSena ? 'Mega-Sena (6 dezenas)' : 'Lotofácil (15 dezenas)'} • Filtra volantes em tempo real
                 </p>
               </div>
-
               <button
-                type="submit"
-                disabled={manualNumbers.length !== (isMegaSena ? 6 : 15) || !manualContest || isUpdatingResult}
-                className="w-full bg-purple-700 hover:bg-purple-800 text-white font-black py-4 rounded-2xl shadow-lg transition active:scale-95 disabled:opacity-50 disabled:active:scale-100 cursor-pointer"
+                type="button"
+                onClick={() => setShowManualResultModal(false)}
+                className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center transition cursor-pointer font-bold"
               >
-                {isUpdatingResult ? 'Salvando...' : 'Confirmar Correção'}
+                ✕
               </button>
+            </div>
+
+            <form onSubmit={handleManualResultSubmit} className="flex-1 min-h-0 flex flex-col">
+              <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-5 space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-black text-gray-600 uppercase block">
+                      Número do Concurso
+                    </label>
+                    <input
+                      type="number"
+                      required
+                      placeholder={isMegaSena ? 'Ex: 3100' : 'Ex: 3786'}
+                      className="w-full bg-gray-50 border-2 border-gray-200 rounded-xl px-3.5 py-2 font-bold text-sm text-gray-800 focus:border-emerald-600 focus:outline-none transition"
+                      value={manualContest}
+                      onChange={(e) => setManualContest(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-black text-gray-600 uppercase block">
+                      Volantes na Conferência
+                    </label>
+                    <div className="flex bg-gray-100 p-1 rounded-xl gap-1">
+                      <button
+                        type="button"
+                        disabled={contestMatchedGames.length === 0}
+                        onClick={() => setManualScope('contest')}
+                        className={`flex-1 py-1.5 px-2 rounded-lg text-[11px] font-bold transition cursor-pointer disabled:opacity-40 ${
+                          effectiveScope === 'contest'
+                            ? 'bg-white text-gray-900 shadow-xs'
+                            : 'text-gray-600 hover:text-gray-900'
+                        }`}
+                      >
+                        Concurso ({contestMatchedGames.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setManualScope('all')}
+                        className={`flex-1 py-1.5 px-2 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                          effectiveScope === 'all'
+                            ? 'bg-white text-gray-900 shadow-xs'
+                            : 'text-gray-600 hover:text-gray-900'
+                        }`}
+                      >
+                        Todos ({uniqueGames.length})
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <LiveManualChecker
+                  numbers={manualNumbers}
+                  onChangeNumbers={setManualNumbers}
+                  maxSelectable={isMegaSena ? 6 : 15}
+                  maxNumber={stats.totalNumbers}
+                  isMegaSena={isMegaSena}
+                  tickets={checkerTickets}
+                  emptyScopeMessage="Nenhum volante cadastrado nesta modalidade para conferir."
+                />
+
+                <div className="bg-amber-50 border border-amber-200 p-2.5 rounded-xl">
+                  <p className="text-[10px] text-amber-900 leading-relaxed">
+                    Ao completar as {isMegaSena ? 6 : 15} dezenas e clicar em <strong>Confirmar e Salvar</strong>, o resultado oficial fica salvo para todo o grupo.
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-3.5 sm:p-4 border-t border-gray-200 bg-gray-50 flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowManualResultModal(false)}
+                  className="px-4 py-3 bg-gray-200 hover:bg-gray-300 text-gray-800 font-bold text-xs rounded-xl transition cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={manualNumbers.length !== (isMegaSena ? 6 : 15) || !manualContest || isUpdatingResult}
+                  className={`flex-1 ${isMegaSena ? 'bg-emerald-700 hover:bg-emerald-800' : 'bg-purple-700 hover:bg-purple-800'} text-white font-black text-xs sm:text-sm py-3 rounded-xl shadow-md transition active:scale-95 disabled:opacity-45 disabled:active:scale-100 cursor-pointer`}
+                >
+                  {isUpdatingResult
+                    ? 'Salvando...'
+                    : `Confirmar e Salvar (${manualNumbers.length}/${isMegaSena ? 6 : 15})`}
+                </button>
+              </div>
             </form>
-          </div>
-        </div>
-      )}
+          </SafeModal>
+        );
+      })()}
       {/* Modal de Impressão de Volantes */}
       {showFlyerModal && (
         <LottoFlyerGenerator

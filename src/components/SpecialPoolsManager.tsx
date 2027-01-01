@@ -22,6 +22,7 @@ import { useData } from '../lib/DataContext';
 import { usePermissions } from '../lib/PermissionsContext';
 import { useToast } from './NotificationManager';
 import SafeModal from './SafeModal';
+import LiveManualChecker, { LiveCheckerTicket } from './LiveManualChecker';
 import { formatPhoneDisplay, normalizeBrazilianPhoneDigits } from '../lib/formatters';
 import { fetchLotteryResultDirectly } from '../lib/apiHelper';
 import { MEGASENA_PRICES } from '../lib/prizes';
@@ -840,7 +841,7 @@ export default function SpecialPoolsManager() {
                   <div className="flex gap-1.5">
                     <input
                       type="number"
-                      placeholder="Ex: 2955"
+                      placeholder="Ex: 3100"
                       value={resContest}
                       onChange={e => setResContest(e.target.value)}
                       className="w-full border border-slate-300 rounded-lg p-2 text-xs bg-white"
@@ -866,6 +867,36 @@ export default function SpecialPoolsManager() {
                   />
                 </div>
               </div>
+
+              <LiveManualChecker
+                numbers={Array.from(
+                  new Set(
+                    resDrawnText
+                      .split(/[\s,;.\-]+/)
+                      .map(s => Number(s.trim()))
+                      .filter(n => Number.isInteger(n) && n >= 1 && n <= 60)
+                  )
+                )}
+                onChangeNumbers={nums => setResDrawnText(nums.map(n => formatDezena(n)).join(' '))}
+                maxSelectable={6}
+                maxNumber={60}
+                isMegaSena={true}
+                tickets={activePool.bets.map((b): LiveCheckerTicket => {
+                  const joinedNames = activePool.participants
+                    .filter(p => b.participantIds.length === 0 || b.participantIds.includes(p.id))
+                    .map(p => p.displayName)
+                    .filter(Boolean)
+                    .join(', ');
+                  return {
+                    id: b.id,
+                    label: b.label || 'Aposta',
+                    contestLabel: `${b.numbers.length} dezenas`,
+                    subtitle: joinedNames ? `Participantes: ${joinedNames}` : undefined,
+                    numbers: b.numbers
+                  };
+                })}
+                emptyScopeMessage="Nenhuma aposta registrada neste bolão especial ainda."
+              />
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <div>
