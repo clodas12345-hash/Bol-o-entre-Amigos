@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo } from 'react';
 import { collection, getDocs, getDoc, setDoc, doc, updateDoc, deleteDoc, addDoc, serverTimestamp, onSnapshot, query, where } from 'firebase/firestore';
-import { auth, db, isQuotaError, isNativeApk } from '../lib/firebase';
+import { auth, db, isQuotaError } from '../lib/firebase';
 import { useToast } from './NotificationManager';
 import { formatFirstAndLastName, getWhatsAppCobrarUrl, formatPhoneDisplay, normalizeBrazilianPhoneDigits, calculatePendingMonths, isMemberActiveInMonth } from '../lib/formatters';
 import {
@@ -14,12 +14,6 @@ import {
   isPrincipalLotofacilPoolCheck,
   normalizeRole
 } from '../lib/participantUtils';
-import {
-  getPreviewSandboxMembers,
-  setPreviewSandboxMembers,
-  getPreviewSandboxPayments,
-  setPreviewSandboxPayments
-} from '../lib/previewSandbox';
 import { useNavigate, useLocation, Navigate } from 'react-router-dom';
 import { usePool } from '../lib/PoolContext';
 import { useResponsiveLayout } from '../lib/formatters';
@@ -92,21 +86,19 @@ export default function MembersList() {
   const navigate = useNavigate();
   const location = useLocation();
   const { members: syncMembers, payments } = useData();
-  const [localMembers, setLocalMembersState] = useState<any[]>(() => (isNativeApk ? getLocalMembers() : []));
+  const [localMembers, setLocalMembersState] = useState<any[]>(() => getLocalMembers());
   const [rejectedIds, setRejectedIds] = useState<string[]>(getRejectedJoinIds);
 
   const members = useMemo(() => {
     const combined = [...syncMembers];
-    if (isNativeApk) {
-      localMembers.forEach(loc => {
-        const alreadyExists = combined.some(
-          c => c.id === loc.id || (loc.phone && c.phone && phonesMatch(c.phone, loc.phone))
-        );
-        if (!alreadyExists) {
-          combined.push(loc);
-        }
-      });
-    }
+    localMembers.forEach(loc => {
+      const alreadyExists = combined.some(
+        c => c.id === loc.id || (loc.phone && c.phone && phonesMatch(c.phone, loc.phone))
+      );
+      if (!alreadyExists) {
+        combined.push(loc);
+      }
+    });
     return combined.filter(m => {
       if (m.rejected === true || m.status === 'recusado') return false;
       const ids = [m.id, m.userDocId, m.memberDocId].filter(Boolean).map(String);
@@ -265,30 +257,6 @@ export default function MembersList() {
       }
     }
 
-    if (!isNativeApk) {
-      const next = getPreviewSandboxMembers().map((m: any) =>
-        m.id === editingMember.id
-          ? {
-              ...m,
-              displayName: editName.trim(),
-              name: editName.trim(),
-              phone: normalizedPhone,
-              ...(isPrincipalLotofacilPool ? { quotas: Math.max(1, quotasVal) } : {}),
-              poolQuotas: nextPoolQuotas,
-              role: normalizeRole(editRole),
-              notes: editNotes.trim() || null,
-              updatedAt: new Date().toISOString()
-            }
-          : m
-      );
-      setPreviewSandboxMembers(next);
-      addToast(`Cadastro de "${editName.trim()}" atualizado!`, 'success');
-      setEditingMember(null);
-      setIsSavingEdit(false);
-      fetchMembers();
-      return;
-    }
-
     if (editingMember.isLocalOnly) {
       try {
         const local = getLocalMembers();
@@ -385,24 +353,6 @@ export default function MembersList() {
     if (nextVal === current) return;
     const nextPoolQuotas = { ...(member.poolQuotas || {}), [activePoolId]: nextVal };
 
-    if (!isNativeApk) {
-      setPreviewSandboxMembers(
-        getPreviewSandboxMembers().map((m: any) =>
-          m.id === member.id
-            ? {
-                ...m,
-                ...(isPrincipalLotofacilPool ? { quotas: nextVal } : {}),
-                poolQuotas: nextPoolQuotas,
-                updatedAt: new Date().toISOString()
-              }
-            : m
-        )
-      );
-      addToast(`${formatFirstAndLastName(member.displayName || 'Participante')} agora possui ${nextVal} cota(s) neste bolão.`, 'info');
-      fetchMembers();
-      return;
-    }
-
     if (member.isLocalOnly) {
       try {
         const local = getLocalMembers();
@@ -473,61 +423,6 @@ export default function MembersList() {
     const nextLastPaid = (!currentPoolPayState.lastPaidMonth || newVal >= curVal)
       ? targetMonthKey
       : currentPoolPayState.lastPaidMonth;
-
-    if (!isNativeApk) {
-      const nowIso = new Date().toISOString();
-      setPreviewSandboxMembers(
-        getPreviewSandboxMembers().map((m: any) =>
-          m.id === member.id
-            ? {
-                ...m,
-                ...(isPrincipalLotofacilPool ? { paymentStatus: newStatus, lastPaidMonth: newStatus === 'Pago' ? nextLastPaid : '' } : {}),
-                poolPaymentStatus: {
-                  ...(m.poolPaymentStatus || {}),
-                  [activePoolId]: {
-                    paymentStatus: newStatus,
-                    lastPaidMonth: newStatus === 'Pago' ? nextLastPaid : '',
-                    updatedAt: nowIso
-                  }
-                }
-              }
-            : m
-        )
-      );
-      if (newStatus === 'Pago') {
-        setPreviewSandboxPayments([
-          {
-            id: `preview_pay_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            userId: member.uid || member.id,
-            memberName: member.displayName || member.name || 'Participante',
-            phone: member.phone || '',
-            poolId: activePoolId,
-            lotteryType: activeLotteryType,
-            quotas,
-            amount: quotas * poolQuotaUnitValue,
-            month: targetMonthKey,
-            isLatePayment: isLatePreviousMonth,
-            createdAt: nowIso,
-            homologatedBy: auth.currentUser?.email || 'Administrador'
-          },
-          ...getPreviewSandboxPayments()
-        ]);
-      } else {
-        setPreviewSandboxPayments(
-          getPreviewSandboxPayments().filter((p: any) => {
-            const samePool = p.poolId ? p.poolId === activePoolId : (isPrincipalLotofacilPool && (!p.lotteryType || p.lotteryType === 'lotofacil'));
-            const sameUser = p.userId === member.id || p.userId === member.uid || (memberPhoneClean && phonesMatch(p.phone, memberPhoneClean));
-            return !(samePool && sameUser && p.month === targetMonthKey);
-          })
-        );
-      }
-      addToast(newStatus === 'Pago' ? `Pagamento de ${targetMonthKey} registrado!` : `Pagamento de ${targetMonthKey} desfeito.`, newStatus === 'Pago' ? 'success' : 'info');
-      fetchMembers();
-      if (newStatus === 'Pago') {
-        setThankYouModalData({ member, confirmedMonth: targetMonthKey, quotas, amount: quotas * poolQuotaUnitValue });
-      }
-      return;
-    }
 
     if (member.isLocalOnly) {
       try {
@@ -781,53 +676,6 @@ export default function MembersList() {
       const newVal = (newY || 0) * 12 + (newM || 0);
       const nextLastPaid = (!currentPoolPayState.lastPaidMonth || newVal >= curVal) ? lastMonth : currentPoolPayState.lastPaidMonth;
 
-      if (!isNativeApk) {
-        const nowIso = new Date().toISOString();
-        setPreviewSandboxMembers(
-          getPreviewSandboxMembers().map((m: any) =>
-            m.id === member.id
-              ? {
-                  ...m,
-                  ...(isPrincipalLotofacilPool ? { paymentStatus: 'Pago', lastPaidMonth: nextLastPaid } : {}),
-                  poolPaymentStatus: {
-                    ...(m.poolPaymentStatus || {}),
-                    [activePoolId]: { paymentStatus: 'Pago', lastPaidMonth: nextLastPaid, updatedAt: nowIso }
-                  }
-                }
-              : m
-          )
-        );
-        const existingPays = getPreviewSandboxPayments();
-        const addedPays: any[] = [];
-        for (const m of sortedMonths) {
-          const exists = existingPays.some((p: any) => {
-            const samePool = p.poolId ? p.poolId === activePoolId : isPrincipalLotofacilPool;
-            const sameUser = p.userId === member.id || p.userId === member.uid || (memberPhoneClean && phonesMatch(p.phone, memberPhoneClean));
-            return samePool && sameUser && p.month === m;
-          });
-          if (!exists) {
-            addedPays.push({
-              id: `preview_pay_${Date.now()}_${m.replace('/', '-')}_${Math.random().toString(36).slice(2, 5)}`,
-              userId: member.uid || member.id,
-              memberName: member.displayName || member.name || 'Participante',
-              phone: member.phone || '',
-              poolId: activePoolId,
-              lotteryType: activeLotteryType,
-              quotas,
-              amount: quotas * poolQuotaUnitValue,
-              month: m,
-              createdAt: nowIso,
-              homologatedBy: auth.currentUser?.email || 'Administrador'
-            });
-          }
-        }
-        if (addedPays.length) setPreviewSandboxPayments([...addedPays, ...existingPays]);
-        addToast(`Quitação de ${sortedMonths.length} mês(es) (${sortedMonths.join(', ')}) registrada!`, 'success');
-        fetchMembers();
-        setThankYouModalData({ member, confirmedMonth: sortedMonths.join(', '), quotas, amount: quotas * poolQuotaUnitValue * sortedMonths.length });
-        return;
-      }
-
       const updatePayload: any = {
         [`poolPaymentStatus.${activePoolId}`]: {
           paymentStatus: 'Pago',
@@ -926,15 +774,6 @@ export default function MembersList() {
       return;
     }
     const nextApproved = !member.approved;
-    if (!isNativeApk) {
-      setPreviewSandboxMembers(
-        getPreviewSandboxMembers().map((m: any) => (m.id === member.id ? { ...m, approved: nextApproved } : m))
-      );
-      addToast(nextApproved ? 'Membro aprovado com sucesso!' : 'Aprovação removida.', 'info');
-      fetchMembers();
-      return;
-    }
-
     if (member.isLocalOnly) {
       try {
         const local = getLocalMembers();
@@ -971,24 +810,6 @@ export default function MembersList() {
 
     if (!isAdmin) {
       addToast('Apenas administradores podem aprovar solicitações de cota.', 'error');
-      return;
-    }
-
-    if (!isNativeApk) {
-      setPreviewSandboxMembers(
-        getPreviewSandboxMembers().map((m: any) => {
-          if (m.id !== member.id) return m;
-          const nextPoolReqs = { ...(m.poolQuotaRequests || {}), [activePoolId]: null };
-          return {
-            ...m,
-            ...(isPrincipalLotofacilPool ? { quotas: newQuotasAmount, quotaRequest: null } : {}),
-            poolQuotas: { ...(m.poolQuotas || {}), [activePoolId]: newQuotasAmount },
-            poolQuotaRequests: nextPoolReqs
-          };
-        })
-      );
-      addToast(`Alteração de cotas de "${member.displayName}" para ${newQuotasAmount} cota(s) aprovada!`, 'success');
-      fetchMembers();
       return;
     }
 
@@ -1030,22 +851,6 @@ export default function MembersList() {
   };
 
   const handleRejectQuotaRequest = async (member: any) => {
-    if (!isNativeApk) {
-      setPreviewSandboxMembers(
-        getPreviewSandboxMembers().map((m: any) => {
-          if (m.id !== member.id) return m;
-          return {
-            ...m,
-            ...(isPrincipalLotofacilPool ? { quotaRequest: null } : {}),
-            poolQuotaRequests: { ...(m.poolQuotaRequests || {}), [activePoolId]: null }
-          };
-        })
-      );
-      addToast(`Solicitação de alteração de cotas recusada.`, 'info');
-      fetchMembers();
-      return;
-    }
-
     if (member.isLocalOnly) {
       try {
         const local = getLocalMembers();
@@ -1113,13 +918,6 @@ export default function MembersList() {
 
     window.dispatchEvent(new Event('bolao-members-updated'));
 
-    if (!isNativeApk) {
-      setPreviewSandboxMembers(getPreviewSandboxMembers().filter((m: any) => !idsToReject.includes(String(m.id))));
-      addToast(`Solicitação de "${member.displayName || 'Participante'}" recusada e excluída!`, 'success');
-      fetchMembers();
-      return;
-    }
-
     if (member.isLocalOnly) {
       addToast(`Solicitação de "${member.displayName || 'Participante'}" recusada e excluída!`, 'success');
       fetchMembers();
@@ -1165,19 +963,6 @@ export default function MembersList() {
 
     const now = new Date();
     const currentMonthStr = `${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
-
-    if (!isNativeApk) {
-      setPreviewSandboxMembers(
-        getPreviewSandboxMembers().map((m: any) =>
-          m.id === member.id
-            ? { ...m, active: false, status: 'inativo', archived: true, removedMonth: currentMonthStr }
-            : m
-        )
-      );
-      addToast(`Membro "${member.displayName || member.name}" desativado. Histórico mantido!`, 'info');
-      fetchMembers();
-      return;
-    }
 
     if (member.isLocalOnly) {
       try {
@@ -1227,19 +1012,6 @@ export default function MembersList() {
   const reactivateMember = async (member: any) => {
     if (!isAdmin) {
       addToast('Apenas administradores podem reativar membros.', 'error');
-      return;
-    }
-
-    if (!isNativeApk) {
-      setPreviewSandboxMembers(
-        getPreviewSandboxMembers().map((m: any) =>
-          m.id === member.id
-            ? { ...m, active: true, status: 'ativo', archived: false, removedMonth: null }
-            : m
-        )
-      );
-      addToast(`Membro "${member.displayName || member.name}" reativado!`, 'success');
-      fetchMembers();
       return;
     }
 
@@ -1302,60 +1074,6 @@ export default function MembersList() {
       lastPaidMonth: newPaymentStatus === 'Pago' ? monthKey : '',
       updatedAt: nowIso
     };
-
-    if (!isNativeApk) {
-      const id = `preview_member_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const newMember = {
-        id,
-        uid: id,
-        displayName: newDisplayName.trim(),
-        name: newDisplayName.trim(),
-        phone: normalizedPhone,
-        quotas: isPrincipalLotofacilPool ? Math.max(1, quotasVal) : 0,
-        poolQuotas: { [activePoolId]: quotasVal },
-        poolPaymentStatus: { [activePoolId]: poolPayEntry },
-        role: roleClean,
-        notes: newNotes.trim() || null,
-        paymentStatus: isPrincipalLotofacilPool ? newPaymentStatus : 'Pendente',
-        lastPaidMonth: isPrincipalLotofacilPool && newPaymentStatus === 'Pago' ? monthKey : '',
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        approved: true,
-        active: true,
-        status: 'ativo',
-        collectionName: 'members'
-      };
-      setPreviewSandboxMembers([...getPreviewSandboxMembers(), newMember]);
-      if (newPaymentStatus === 'Pago' && quotasVal > 0) {
-        setPreviewSandboxPayments([
-          {
-            id: `preview_pay_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            userId: id,
-            memberName: newMember.displayName,
-            phone: normalizedPhone,
-            poolId: activePoolId,
-            lotteryType: activeLotteryType,
-            quotas: quotasVal,
-            amount: quotasVal * poolQuotaUnitValue,
-            month: monthKey,
-            createdAt: nowIso,
-            homologatedBy: auth.currentUser?.email || 'Administrador'
-          },
-          ...getPreviewSandboxPayments()
-        ]);
-      }
-      addToast(`Participante cadastrado como ${roleClean === 'counselor' ? 'Conselheiro' : 'Membro'} com ${quotasVal} cota(s)!`, 'success');
-      setNewDisplayName('');
-      setNewPhone('');
-      setNewQuotas(1);
-      setNewRole('participant');
-      setNewNotes('');
-      setNewPaymentStatus('Pendente');
-      setShowAddForm(false);
-      setIsSubmitting(false);
-      fetchMembers();
-      return;
-    }
 
     // Gera ID determinístico antes da gravação para impedir duplicidade nuvem + dispositivo em timeout
     const newDocRef = doc(collection(db, 'members'));
@@ -2549,9 +2267,7 @@ export default function MembersList() {
                                             const chargePath = isPrincipalLotofacilPool
                                               ? `charge_history.${monthKey}.d${day}`
                                               : `charge_history.${activePoolId}.${monthKey}.d${day}`;
-                                            if (isNativeApk) {
-                                              await updateLinkedMemberDocs(db, member, { [chargePath]: true });
-                                            }
+                                            await updateLinkedMemberDocs(db, member, { [chargePath]: true });
                                             addToast(`Cobrança do dia ${day} (${monthKey}) enviada!`, 'success');
                                           } catch (err) {
                                             console.error('Erro ao registrar cobrança:', err);
@@ -2749,9 +2465,7 @@ export default function MembersList() {
                                                     const chargePath = isPrincipalLotofacilPool
                                                       ? `charge_history.${monthKey}.d${day}`
                                                       : `charge_history.${activePoolId}.${monthKey}.d${day}`;
-                                                    if (isNativeApk) {
-                                                      await updateLinkedMemberDocs(db, member, { [chargePath]: true });
-                                                    }
+                                                    await updateLinkedMemberDocs(db, member, { [chargePath]: true });
                                                     addToast(`Cobrança do dia ${day} (${monthKey}) enviada!`, 'success');
                                                   } catch (err) {
                                                     console.error('Erro ao registrar cobrança:', err);

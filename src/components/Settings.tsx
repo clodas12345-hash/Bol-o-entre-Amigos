@@ -22,7 +22,8 @@ import {
   getNotificationPermissionStatus,
   NotificationStatusDetails,
   getLastNotificationError,
-  scheduleUpcomingDrawAlerts
+  scheduleAllUpcomingDrawAlerts,
+  syncTodayDrawForegroundAlerts
 } from '../lib/notifications';
 import { Capacitor } from '@capacitor/core';
 
@@ -100,14 +101,18 @@ export default function Settings() {
 
     try {
       if (patch.pushEnabled === true) {
+        localStorage.removeItem('bolao_user_explicitly_disabled_push');
         const res = await requestNotificationPermissionWithDetails();
         setNotifDetails(res);
         if (res.granted) {
           await requestIgnoreBatteryOptimization();
         }
+      } else if (patch.pushEnabled === false) {
+        localStorage.setItem('bolao_user_explicitly_disabled_push', '1');
       }
 
-      await scheduleUpcomingDrawAlerts(isMegaSena ? 'megasena' : 'lotofacil', activeUid);
+      await scheduleAllUpcomingDrawAlerts(activeUid);
+      syncTodayDrawForegroundAlerts(activeUid);
 
       if (activeUid) {
         try {

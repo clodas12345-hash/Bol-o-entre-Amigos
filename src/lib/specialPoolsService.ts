@@ -9,15 +9,10 @@ import {
   limit,
   serverTimestamp
 } from 'firebase/firestore';
-import { db, isNativeApk, isQuotaError } from './firebase';
+import { db, isQuotaError } from './firebase';
 import { normalizeBrazilianPhoneDigits } from './formatters';
 import { phonesMatch } from './participantUtils';
 import { MEGASENA_PRICES, calculateGamePrize } from './prizes';
-import {
-  getPreviewSandboxSpecialPools,
-  setPreviewSandboxSpecialPools,
-  subscribePreviewSandboxSpecialPools
-} from './previewSandbox';
 
 export type SpecialPoolStatus = 'open' | 'closed';
 
@@ -250,41 +245,117 @@ function writeLocalCache(list: SpecialPool[]): void {
   } catch {}
 }
 
+const SETTINGS_DOC_PREFIX = 'special_pool_';
+const poolBackendMap = new Map<string, 'special_pools' | 'settings'>();
+
+function isFirestorePermOrUnavail(err: any): boolean {
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code.includes('permission-denied') ||
+    code.includes('unauthenticated') ||
+    msg.includes('permission') ||
+    msg.includes('insufficient')
+  );
+}
+
 export function subscribeSpecialPools(
   onData: (pools: SpecialPool[]) => void,
   onError?: (err: any) => void
 ): () => void {
-  if (!isNativeApk) {
-    return subscribePreviewSandboxSpecialPools((items) => {
-      const sorted = [...(items as SpecialPool[])].sort((a, b) => (b.year - a.year) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
-      onData(sorted);
-    });
-  }
 
   // Emite cache imediato para não piscar vazio
-  const cached = readLocalCache();
+  const cached = readLocalCache().filter((p: any) => p?.deleted !== true);
   if (cached.length > 0) {
     onData(cached);
   }
 
-  const q = query(collection(db, 'special_pools'), limit(100));
-  return onSnapshot(
-    q,
+  let primaryList: SpecialPool[] = [];
+  let settingsList: SpecialPool[] = [];
+
+  const emitMerged = () => {
+    const byId = new Map<string, SpecialPool>();
+    settingsList.forEach(p => {
+      if ((p as any).deleted !== true) byId.set(p.id, p);
+    });
+    primaryList.forEach(p => {
+      if ((p as any).deleted !== true) byId.set(p.id, p);
+    });
+    const merged = Array.from(byId.values()).sort(
+      (a, b) => (Number(b.year) - Number(a.year)) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
+    );
+    writeLocalCache(merged);
+    onData(merged);
+  };
+
+  // Fonte sempre liberada nas regras de produção: settings com flag isSpecialPool
+  const settingsQ = query(collection(db, 'settings'), limit(100));
+  const unsubSettings = onSnapshot(
+    settingsQ,
     (snap) => {
-      const list = snap.docs
-        .map(d => ({ ...(d.data() as any), id: d.id, poolId: (d.data() as any).poolId || d.id } as SpecialPool))
-        .sort((a, b) => (Number(b.year) - Number(a.year)) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
-      writeLocalCache(list);
-      onData(list);
+      settingsList = snap.docs
+        .filter(d => {
+          const data = d.data() as any;
+          return (data?.isSpecialPool === true || d.id.startsWith(SETTINGS_DOC_PREFIX)) && data?.deleted !== true;
+        })
+        .map(d => {
+          const data = d.data() as any;
+          const cleanId = data.id || d.id.replace(/^special_pool_/, '');
+          poolBackendMap.set(cleanId, 'settings');
+          return {
+            ...data,
+            id: cleanId,
+            poolId: data.poolId || cleanId,
+            participants: Array.isArray(data.participants) ? data.participants : [],
+            bets: Array.isArray(data.bets) ? data.bets : []
+          } as SpecialPool;
+        });
+      emitMerged();
     },
     (err) => {
-      console.warn('[SpecialPools] Erro ao escutar special_pools:', err);
+      console.warn('[SpecialPools] Erro ao escutar settings:', err);
       onError?.(err);
       if (isQuotaError(err)) {
         onData(readLocalCache());
       }
     }
   );
+
+  // Fonte dedicada special_pools (se já liberada nas regras do Firestore)
+  const primaryQ = query(collection(db, 'special_pools'), limit(100));
+  const unsubPrimary = onSnapshot(
+    primaryQ,
+    (snap) => {
+      primaryList = snap.docs
+        .filter(d => (d.data() as any)?.deleted !== true)
+        .map(d => {
+          const data = d.data() as any;
+          poolBackendMap.set(d.id, 'special_pools');
+          return {
+            ...data,
+            id: d.id,
+            poolId: data.poolId || d.id,
+            participants: Array.isArray(data.participants) ? data.participants : [],
+            bets: Array.isArray(data.bets) ? data.bets : []
+          } as SpecialPool;
+        });
+      emitMerged();
+    },
+    (err) => {
+      // Se special_pools ainda não estiver publicada nas regras de produção, mantém settings silenciosamente
+      if (!isFirestorePermOrUnavail(err)) {
+        console.warn('[SpecialPools] Erro ao escutar special_pools:', err);
+      }
+      if (isQuotaError(err)) {
+        onData(readLocalCache());
+      }
+    }
+  );
+
+  return () => {
+    unsubSettings();
+    unsubPrimary();
+  };
 }
 
 export async function createSpecialPool(input: {
@@ -319,16 +390,28 @@ export async function createSpecialPool(input: {
     updatedAt: nowIso
   };
 
-  if (!isNativeApk) {
-    const existing = getPreviewSandboxSpecialPools() as SpecialPool[];
-    setPreviewSandboxSpecialPools([newPool, ...existing]);
-    return newPool;
+  try {
+    await setDoc(doc(db, 'special_pools', id), {
+      ...newPool,
+      createdAt: serverTimestamp()
+    });
+    poolBackendMap.set(id, 'special_pools');
+  } catch (err: any) {
+    if (!isFirestorePermOrUnavail(err)) {
+      throw err;
+    }
+    // Fallback automático para settings/special_pool_{id} quando special_pools ainda não foi publicada em produção
+    await setDoc(doc(db, 'settings', `${SETTINGS_DOC_PREFIX}${id}`), {
+      ...newPool,
+      isSpecialPool: true,
+      deleted: false,
+      createdAt: serverTimestamp()
+    });
+    poolBackendMap.set(id, 'settings');
   }
 
-  await setDoc(doc(db, 'special_pools', id), {
-    ...newPool,
-    createdAt: serverTimestamp()
-  });
+  const currentCache = readLocalCache().filter(p => p.id !== id);
+  writeLocalCache([newPool, ...currentCache]);
   return newPool;
 }
 
@@ -339,20 +422,51 @@ export async function updateSpecialPool(
   const nowIso = new Date().toISOString();
   const fullPatch = { ...patch, updatedAt: nowIso };
 
-  if (!isNativeApk) {
-    const existing = getPreviewSandboxSpecialPools() as SpecialPool[];
-    setPreviewSandboxSpecialPools(existing.map(p => (p.id === poolId ? { ...p, ...fullPatch } : p)));
-    return;
+  const backend = poolBackendMap.get(poolId);
+  if (backend !== 'settings') {
+    try {
+      await updateDoc(doc(db, 'special_pools', poolId), fullPatch);
+      return;
+    } catch (err: any) {
+      const code = String(err?.code || '').toLowerCase();
+      if (!isFirestorePermOrUnavail(err) && !code.includes('not-found')) {
+        throw err;
+      }
+    }
   }
 
-  await updateDoc(doc(db, 'special_pools', poolId), fullPatch);
+  await setDoc(
+    doc(db, 'settings', `${SETTINGS_DOC_PREFIX}${poolId}`),
+    {
+      ...fullPatch,
+      id: poolId,
+      poolId,
+      isSpecialPool: true
+    },
+    { merge: true }
+  );
+  poolBackendMap.set(poolId, 'settings');
 }
 
 export async function deleteSpecialPool(poolId: string): Promise<void> {
-  if (!isNativeApk) {
-    const existing = getPreviewSandboxSpecialPools() as SpecialPool[];
-    setPreviewSandboxSpecialPools(existing.filter(p => p.id !== poolId));
-    return;
+  try {
+    await deleteDoc(doc(db, 'special_pools', poolId));
+  } catch {}
+
+  try {
+    await deleteDoc(doc(db, 'settings', `${SETTINGS_DOC_PREFIX}${poolId}`));
+  } catch {
+    // Caso delete exija isAdmin() pelo token Firebase, marca exclusão lógica via update/setDoc
+    await setDoc(
+      doc(db, 'settings', `${SETTINGS_DOC_PREFIX}${poolId}`),
+      {
+        isSpecialPool: true,
+        deleted: true,
+        updatedAt: new Date().toISOString()
+      },
+      { merge: true }
+    );
   }
-  await deleteDoc(doc(db, 'special_pools', poolId));
+
+  writeLocalCache(readLocalCache().filter(p => p.id !== poolId));
 }

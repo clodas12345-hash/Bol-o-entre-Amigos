@@ -1,8 +1,7 @@
 import React, { useState } from 'react';
 import { doc, updateDoc } from 'firebase/firestore';
-import { db, isNativeApk } from '../lib/firebase';
+import { db } from '../lib/firebase';
 import { updateLinkedMemberDocs } from '../lib/participantUtils';
-import { getPreviewSandboxMembers, setPreviewSandboxMembers } from '../lib/previewSandbox';
 import { useToast } from './NotificationManager';
 import bcrypt from 'bcryptjs';
 import { Eye, EyeOff } from 'lucide-react';
@@ -42,19 +41,6 @@ export default function SetPasswordModal({ userId, memberData, onClose, onSucces
 
       if (!targetId) {
         addToast('Erro: ID do usuário inválido.', 'error');
-        return;
-      }
-
-      if (!isNativeApk) {
-        const current = getPreviewSandboxMembers();
-        setPreviewSandboxMembers(
-          current.map((m: any) =>
-            m.id === targetId || m.uid === targetId ? { ...m, passwordHash, passwordSet: true } : m
-          )
-        );
-        window.dispatchEvent(new Event('bolao-members-updated'));
-        addToast('Senha definida com sucesso!', 'success');
-        onSuccess();
         return;
       }
 

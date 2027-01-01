@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, ReactNode } from 'react';
 import { doc, onSnapshot, setDoc } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
-import { auth, db, isNativeApk } from './firebase';
+import { auth, db } from './firebase';
 import {
   RoleType,
   PermissionKey,
@@ -127,12 +127,8 @@ export const PermissionsProvider: React.FC<{ children: ReactNode }> = ({ childre
     }
   };
 
-  // Escuta permissões do Firestore em tempo real no APK (Web Preview usa cache local)
+  // Escuta permissões do Firestore em tempo real
   useEffect(() => {
-    if (!isNativeApk) {
-      setLoading(false);
-      return;
-    }
 
     const unsub = onSnapshot(doc(db, 'settings', 'permissions'), (docSnap) => {
       if (docSnap.exists()) {

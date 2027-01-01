@@ -1,18 +1,10 @@
 import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
 import { collection, onSnapshot, query, orderBy, limit } from 'firebase/firestore';
-import { db, isQuotaError, isNativeApk } from './firebase';
+import { db, isQuotaError, handleFirestoreError, OperationType } from './firebase';
 import { usePool } from './PoolContext';
 import { usePermissions } from './PermissionsContext';
 import { useToast } from '../components/NotificationManager';
 import { fetchLotteryResultDirectly } from './apiHelper';
-import {
-  getPreviewSandboxGames,
-  subscribePreviewSandboxGames,
-  getPreviewSandboxMembers,
-  subscribePreviewSandboxMembers,
-  getPreviewSandboxPayments,
-  subscribePreviewSandboxPayments
-} from './previewSandbox';
 import { mergeParticipantsLists } from './participantUtils';
 
 export interface CollectionCapacity {
@@ -64,17 +56,6 @@ function getSortableTime(item: any): number {
 
 export function DataProvider({ children, userId }: { children: React.ReactNode; userId?: string }) {
   const [games, setGames] = useState<any[]>(() => {
-    if (!isNativeApk) {
-      try {
-        localStorage.removeItem('bolao_cache_games');
-        localStorage.removeItem('bolao_cache_members');
-        localStorage.removeItem('bolao_cache_results_lotofacil');
-        localStorage.removeItem('bolao_cache_results_megasena');
-        localStorage.removeItem('bolao_cache_payments');
-        localStorage.removeItem('bolao_cache_latest_result');
-      } catch {}
-      return getPreviewSandboxGames();
-    }
     try {
       const cached = localStorage.getItem('bolao_cache_games');
       return cached ? JSON.parse(cached) : [];
@@ -82,7 +63,6 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
   });
 
   const [members, setMembers] = useState<any[]>(() => {
-    if (!isNativeApk) return mergeParticipantsLists([], getPreviewSandboxMembers(), []);
     try {
       const cached = localStorage.getItem('bolao_cache_members');
       return cached ? JSON.parse(cached) : [];
@@ -90,7 +70,6 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
   });
 
   const [lotofacilResults, setLotofacilResults] = useState<any[]>(() => {
-    if (!isNativeApk) return [];
     try {
       const cached = localStorage.getItem('bolao_cache_results_lotofacil');
       return cached ? JSON.parse(cached) : [];
@@ -98,7 +77,6 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
   });
 
   const [megasenaResults, setMegasenaResults] = useState<any[]>(() => {
-    if (!isNativeApk) return [];
     try {
       const cached = localStorage.getItem('bolao_cache_results_megasena');
       return cached ? JSON.parse(cached) : [];
@@ -106,7 +84,6 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
   });
 
   const [payments, setPayments] = useState<any[]>(() => {
-    if (!isNativeApk) return getPreviewSandboxPayments();
     try {
       const cached = localStorage.getItem('bolao_cache_payments');
       return cached ? JSON.parse(cached) : [];
@@ -134,14 +111,6 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
 
   // 1. Monitoramento de JOGOS - LIMITE 10.000
   useEffect(() => {
-    if (!isNativeApk) {
-      setIsSyncing(false);
-      setGamesReady(true);
-      return subscribePreviewSandboxGames((list) => {
-        setGames(list);
-        setGamesReady(true);
-      });
-    }
     if (!userId) return;
 
     setIsSyncing(true);
@@ -156,7 +125,7 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
         localStorage.setItem('bolao_cache_games', JSON.stringify(list.slice(0, 2500)));
       } catch {}
     }, (err) => {
-      console.warn('[Sync] Erro ao sincronizar jogos:', err);
+      handleFirestoreError(err, OperationType.LIST, 'games');
       if (isQuotaError(err)) setIsQuotaExceeded(true);
       setGamesReady(true);
       setIsSyncing(false);
@@ -210,12 +179,6 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
       return filtered;
     };
 
-    if (!isNativeApk) {
-      return subscribePreviewSandboxMembers((previewList) => {
-        const merged = mergeParticipantsLists([], previewList, []);
-        setMembers(filterRejected(merged));
-      });
-    }
     if (!userId) return;
 
     let usersData: any[] = [];
@@ -245,6 +208,7 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
     }, (err) => {
       console.warn('[Sync] Erro no snapshot de users:', err);
       if (isQuotaError(err)) setIsQuotaExceeded(true);
+      handleFirestoreError(err, OperationType.LIST, 'users');
       updateCombined();
     });
 
@@ -254,6 +218,7 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
     }, (err) => {
       console.warn('[Sync] Erro no snapshot de members:', err);
       if (isQuotaError(err)) setIsQuotaExceeded(true);
+      handleFirestoreError(err, OperationType.LIST, 'members');
       updateCombined();
     });
 
@@ -265,38 +230,32 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
 
   // 3. Monitoramento de RESULTADOS (Lotofácil e Mega-Sena) - LIMITE 10.000
   useEffect(() => {
-    if (!isNativeApk) {
-      let active = true;
-      const upsertResult = (setter: React.Dispatch<React.SetStateAction<any[]>>, item: any) => {
-        if (!item || !Number(item.contest)) return;
-        setter((prev) => {
-          const filtered = prev.filter((r) => Number(r.contest) !== Number(item.contest));
-          return [item, ...filtered].sort((a, b) => Number(b.contest) - Number(a.contest));
-        });
-      };
+    const upsertResult = (setter: React.Dispatch<React.SetStateAction<any[]>>, item: any) => {
+      if (!item || !Number(item.contest)) return;
+      setter((prev) => {
+        const filtered = prev.filter((r) => Number(r.contest) !== Number(item.contest));
+        return [item, ...filtered].sort((a, b) => Number(b.contest) - Number(a.contest));
+      });
+    };
 
-      const onLotoSynced = (ev: Event) => upsertResult(setLotofacilResults, (ev as CustomEvent)?.detail);
-      const onMegaSynced = (ev: Event) => upsertResult(setMegasenaResults, (ev as CustomEvent)?.detail);
-      window.addEventListener('bolao_lottery_result_synced', onLotoSynced);
-      window.addEventListener('bolao_mega_result_synced', onMegaSynced);
+    const onLotoSynced = (ev: Event) => upsertResult(setLotofacilResults, (ev as CustomEvent)?.detail);
+    const onMegaSynced = (ev: Event) => upsertResult(setMegasenaResults, (ev as CustomEvent)?.detail);
+    window.addEventListener('bolao_lottery_result_synced', onLotoSynced);
+    window.addEventListener('bolao_mega_result_synced', onMegaSynced);
 
+    if (!userId) {
       Promise.all([
         fetchLotteryResultDirectly('lotofacil', 'latest').catch(() => null),
         fetchLotteryResultDirectly('megasena', 'latest').catch(() => null)
       ]).then(([loto, mega]) => {
-        if (!active) return;
         if (loto) upsertResult(setLotofacilResults, loto);
         if (mega) upsertResult(setMegasenaResults, mega);
       });
-
       return () => {
-        active = false;
         window.removeEventListener('bolao_lottery_result_synced', onLotoSynced);
         window.removeEventListener('bolao_mega_result_synced', onMegaSynced);
       };
     }
-
-    if (!userId) return;
 
     const qLoto = query(collection(db, 'lotofacil_results'), orderBy('contest', 'desc'), limit(MAX_STORAGE_LIMIT));
     const unsubLoto = onSnapshot(qLoto, (snap) => {
@@ -311,6 +270,7 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
     }, (err) => {
       console.warn('[Sync] Erro no snapshot lotofacil_results:', err);
       if (isQuotaError(err)) setIsQuotaExceeded(true);
+      handleFirestoreError(err, OperationType.LIST, 'lotofacil_results');
     });
 
     const qMega = query(collection(db, 'megasena_results'), orderBy('contest', 'desc'), limit(MAX_STORAGE_LIMIT));
@@ -323,9 +283,12 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
     }, (err) => {
       console.warn('[Sync] Erro no snapshot megasena_results:', err);
       if (isQuotaError(err)) setIsQuotaExceeded(true);
+      handleFirestoreError(err, OperationType.LIST, 'megasena_results');
     });
 
     return () => {
+      window.removeEventListener('bolao_lottery_result_synced', onLotoSynced);
+      window.removeEventListener('bolao_mega_result_synced', onMegaSynced);
       unsubLoto();
       unsubMega();
     };
@@ -333,12 +296,6 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
 
   // 4. Monitoramento de PAGAMENTOS (sem orderBy rígido para não ocultar docs legados sem createdAt)
   useEffect(() => {
-    if (!isNativeApk) {
-      return subscribePreviewSandboxPayments((list) => {
-        const sorted = [...list].sort((a, b) => getSortableTime(b) - getSortableTime(a));
-        setPayments(sorted);
-      });
-    }
     if (!userId) return;
 
     const qPayments = query(collection(db, 'payments'), limit(MAX_STORAGE_LIMIT));
@@ -352,6 +309,7 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
     }, (err) => {
       console.warn('[Sync] Erro ao sincronizar pagamentos:', err);
       if (isQuotaError(err)) setIsQuotaExceeded(true);
+      handleFirestoreError(err, OperationType.LIST, 'payments');
     });
 
     return () => unsubPayments();

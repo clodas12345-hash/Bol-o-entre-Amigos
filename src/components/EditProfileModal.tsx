@@ -1,11 +1,10 @@
 import React, { useState } from 'react';
 import { updateProfile } from 'firebase/auth';
-import { auth, db, isNativeApk } from '../lib/firebase';
+import { auth, db } from '../lib/firebase';
 import { useToast } from './NotificationManager';
 import { formatPhoneDisplay, normalizeBrazilianPhoneDigits } from '../lib/formatters';
 import { updateLinkedMemberDocs, normalizeRole, getPoolQuotas, isPrincipalLotofacilPoolCheck } from '../lib/participantUtils';
 import { usePool } from '../lib/PoolContext';
-import { getPreviewSandboxMembers, setPreviewSandboxMembers } from '../lib/previewSandbox';
 
 interface EditProfileModalProps {
   user: any;
@@ -80,28 +79,7 @@ export default function EditProfileModal({ user, userData, onClose, onSaved }: E
       }
 
       // 2. Atualiza apenas os documentos REAIS vinculados (sem setDoc cego que cria fantasma)
-      if (!isNativeApk && userId) {
-        const current = getPreviewSandboxMembers();
-        const next = current.map((m: any) =>
-          m.id === userId || m.uid === userId
-            ? {
-                ...m,
-                displayName: displayName.trim(),
-                name: displayName.trim(),
-                phone: cleanPhone,
-                notes: notes.trim(),
-                updatedAt: nowIso,
-                ...(isAdmin
-                  ? {
-                      ...(isPrincipalLotofacilPool ? { quotas: Math.max(1, Number(quotas) || 1) } : {}),
-                      poolQuotas: { ...(m.poolQuotas || {}), [activePoolId]: Math.max(isPrincipalLotofacilPool ? 1 : 0, Number(quotas) || 0) }
-                    }
-                  : {})
-              }
-            : m
-        );
-        setPreviewSandboxMembers(next);
-      } else if (userId && !String(userId).startsWith('admin_phone_')) {
+      if (userId && !String(userId).startsWith('admin_phone_')) {
         const targetMember = {
           ...userData,
           id: userData?.id || userId,

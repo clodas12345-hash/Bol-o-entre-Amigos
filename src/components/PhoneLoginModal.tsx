@@ -1,9 +1,8 @@
 import { useState } from 'react';
 import { collection, getDocs, doc, setDoc, serverTimestamp } from 'firebase/firestore';
-import { db, isNativeApk } from '../lib/firebase';
+import { db } from '../lib/firebase';
 import { normalizeBrazilianPhoneDigits } from '../lib/formatters';
 import { isAdminPhoneExact, phonesMatch, pickBestLoginMember } from '../lib/participantUtils';
-import { getPreviewSandboxMembers, setPreviewSandboxMembers } from '../lib/previewSandbox';
 import { useToast } from './NotificationManager';
 import bcrypt from 'bcryptjs';
 import { Eye, EyeOff } from 'lucide-react';
@@ -80,69 +79,59 @@ export default function PhoneLoginModal({ onPhoneLoginSuccess, onClose, isInline
           let usersReadFailed = false;
           let membersReadFailed = false;
 
-          if (isNativeApk) {
-            const [usersRes, membersRes] = await Promise.all([
-              getDocs(collection(db, 'users')).catch((err) => {
-                console.warn('[PhoneLogin] Falha ao ler users:', err);
-                usersReadFailed = true;
-                return null;
-              }),
-              getDocs(collection(db, 'members')).catch((err) => {
-                console.warn('[PhoneLogin] Falha ao ler members:', err);
-                membersReadFailed = true;
-                return null;
-              })
-            ]);
+          const [usersRes, membersRes] = await Promise.all([
+            getDocs(collection(db, 'users')).catch((err) => {
+              console.warn('[PhoneLogin] Falha ao ler users:', err);
+              usersReadFailed = true;
+              return null;
+            }),
+            getDocs(collection(db, 'members')).catch((err) => {
+              console.warn('[PhoneLogin] Falha ao ler members:', err);
+              membersReadFailed = true;
+              return null;
+            })
+          ]);
 
-            if (usersRes?.docs) {
-              usersRes.docs.forEach(d => {
-                const data = d.data();
-                if (phonesMatch(data.phone, cleanPhone)) {
-                  candidates.push({ id: d.id, collectionName: 'users', ...data });
-                }
-              });
-            }
-
-            if (membersRes?.docs) {
-              membersRes.docs.forEach(d => {
-                const data = d.data();
-                if (phonesMatch(data.phone, cleanPhone)) {
-                  candidates.push({ id: d.id, collectionName: 'members', ...data });
-                }
-              });
-            }
-
-            // Busca também no cache local
-            try {
-              const localSaved = localStorage.getItem('bolao_local_members');
-              if (localSaved) {
-                const parsed = JSON.parse(localSaved);
-                if (Array.isArray(parsed)) {
-                  parsed.forEach((m: any) => {
-                    if (phonesMatch(m.phone, cleanPhone)) {
-                      candidates.push({ ...m });
-                    }
-                  });
-                }
-              }
-            } catch (err) {
-              console.warn('Error reading local members in login:', err);
-            }
-
-            // Se AMBAS as leituras no Firestore falharam e não achou no cache local, NÃO induz recadastro duplicado!
-            if (usersReadFailed && membersReadFailed && candidates.length === 0) {
-              addToast('Sem conexão com o servidor para validar seu telefone. Tente novamente em instantes.', 'error');
-              setLoading(false);
-              return;
-            }
-          } else {
-            // Web Preview sandbox
-            const previewMembers = getPreviewSandboxMembers();
-            previewMembers.forEach((m: any) => {
-              if (phonesMatch(m.phone, cleanPhone)) {
-                candidates.push({ ...m });
+          if (usersRes?.docs) {
+            usersRes.docs.forEach(d => {
+              const data = d.data();
+              if (phonesMatch(data.phone, cleanPhone)) {
+                candidates.push({ id: d.id, collectionName: 'users', ...data });
               }
             });
+          }
+
+          if (membersRes?.docs) {
+            membersRes.docs.forEach(d => {
+              const data = d.data();
+              if (phonesMatch(data.phone, cleanPhone)) {
+                candidates.push({ id: d.id, collectionName: 'members', ...data });
+              }
+            });
+          }
+
+          // Busca também no cache local
+          try {
+            const localSaved = localStorage.getItem('bolao_local_members');
+            if (localSaved) {
+              const parsed = JSON.parse(localSaved);
+              if (Array.isArray(parsed)) {
+                parsed.forEach((m: any) => {
+                  if (phonesMatch(m.phone, cleanPhone)) {
+                    candidates.push({ ...m });
+                  }
+                });
+              }
+            }
+          } catch (err) {
+            console.warn('Error reading local members in login:', err);
+          }
+
+          // Se AMBAS as leituras no Firestore falharam e não achou no cache local, NÃO induz recadastro duplicado!
+          if (usersReadFailed && membersReadFailed && candidates.length === 0) {
+            addToast('Sem conexão com o servidor para validar seu telefone. Tente novamente em instantes.', 'error');
+            setLoading(false);
+            return;
           }
 
           matchedMember = pickBestLoginMember(candidates);
@@ -168,11 +157,11 @@ export default function PhoneLoginModal({ onPhoneLoginSuccess, onClose, isInline
         let docId = `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         let wasSavedLocally = false;
 
-        if (!isNativeApk) {
-          docId = `preview_member_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-          const newPreviewMember = {
-            id: docId,
-            uid: docId,
+        try {
+          // Gera ID determinístico antes do setDoc para evitar duplicidade em retry/timeout
+          const newRef = doc(collection(db, 'members'));
+          docId = newRef.id;
+          await setDoc(newRef, {
             displayName: newDisplayName.trim(),
             name: newDisplayName.trim(),
             phone: cleanPhone,
@@ -181,32 +170,11 @@ export default function PhoneLoginModal({ onPhoneLoginSuccess, onClose, isInline
             quotas: 1,
             poolQuotas: { default_lotofacil_pool: 1 },
             paymentStatus: 'Pendente',
-            createdAt: nowIso,
-            collectionName: 'members'
-          };
-          setPreviewSandboxMembers([...getPreviewSandboxMembers(), newPreviewMember]);
-          window.dispatchEvent(new Event('bolao-members-updated'));
-          addToast('Solicitação de cadastro registrada no ambiente de teste! Aguarde aprovação.', 'success');
-          matchedMember = newPreviewMember;
-        } else {
-          try {
-            // Gera ID determinístico antes do setDoc para evitar duplicidade em retry/timeout
-            const newRef = doc(collection(db, 'members'));
-            docId = newRef.id;
-            await setDoc(newRef, {
-              displayName: newDisplayName.trim(),
-              name: newDisplayName.trim(),
-              phone: cleanPhone,
-              approved: false,
-              role: 'participant',
-              quotas: 1,
-              poolQuotas: { default_lotofacil_pool: 1 },
-              paymentStatus: 'Pendente',
-              createdAt: serverTimestamp(),
-              updatedAt: nowIso
-            });
-            addToast('Solicitação de cadastro enviada com sucesso! Aguarde aprovação do administrador.', 'success');
-          } catch (dbErr) {
+            createdAt: serverTimestamp(),
+            updatedAt: nowIso
+          });
+          addToast('Solicitação de cadastro enviada com sucesso! Aguarde aprovação do administrador.', 'success');
+        } catch (dbErr) {
             console.warn('DB error, saving registration locally', dbErr);
             wasSavedLocally = true;
             const localMember = {
@@ -253,7 +221,6 @@ export default function PhoneLoginModal({ onPhoneLoginSuccess, onClose, isInline
             collectionName: 'members',
             isLocalOnly: wasSavedLocally
           };
-        }
       }
 
       if (matchedMember) {

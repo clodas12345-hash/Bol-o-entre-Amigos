@@ -155,7 +155,11 @@ export default function SpecialPoolsManager() {
     e.preventDefault();
     if (!canManage) return;
     const yr = Math.floor(Number(newYear) || currentYear);
-    const qVal = Math.max(0, Number(String(newQuotaValue).replace(',', '.')) || 0);
+    const rawQuota = String(newQuotaValue).trim();
+    const parsedQuota = rawQuota.includes(',')
+      ? Number(rawQuota.replace(/[^\d,]/g, '').replace(',', '.'))
+      : Number(rawQuota.replace(/[^\d.]/g, ''));
+    const qVal = Math.max(0, Number.isFinite(parsedQuota) ? parsedQuota : 0);
     if (qVal <= 0) {
       addToast('Informe um valor de cota maior que zero.', 'error');
       return;
@@ -176,9 +180,9 @@ export default function SpecialPoolsManager() {
       setShowCreateModal(false);
       setSelectedPoolId(created.id);
       setActiveTab('participants');
-    } catch (err) {
-      console.error(err);
-      addToast('Erro ao criar bolão especial.', 'error');
+    } catch (err: any) {
+      console.error('Erro ao criar bolão especial:', err);
+      addToast(`Erro ao criar bolão especial: ${err?.message || 'verifique sua conexão.'}`, 'error');
     } finally {
       setIsCreating(false);
     }

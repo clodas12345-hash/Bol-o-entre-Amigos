@@ -44,8 +44,10 @@ public class DailyPrizeCheckReceiver extends BroadcastReceiver {
     private static final String PROJECT_ID = "bolao-entre-amigos-78804";
     private static final String FIRESTORE_BASE = "https://firestore.googleapis.com/v1/projects/" + PROJECT_ID + "/databases/(default)/documents";
     private static final int ALARM_REQUEST_CODE = 215500;
+    private static final int ALARM_MORNING_REQUEST_CODE = 121500;
 
     public static void scheduleDaily2155Alarm(Context context) {
+        scheduleNextMorning1215Alarm(context);
         try {
             AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
             if (alarmManager == null) return;
@@ -85,9 +87,60 @@ public class DailyPrizeCheckReceiver extends BroadcastReceiver {
         }
     }
 
+    public static void scheduleNextMorning1215Alarm(Context context) {
+        try {
+            AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+            if (alarmManager == null) return;
+
+            Intent intent = new Intent(context, DailyPrizeCheckReceiver.class);
+            intent.setAction(context.getPackageName() + ".ACTION_MORNING_PRIZE_CHECK_1215");
+
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                flags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent pendingIntent = PendingIntent.getBroadcast(context, ALARM_MORNING_REQUEST_CODE, intent, flags);
+
+            Calendar cal = Calendar.getInstance();
+            cal.set(Calendar.HOUR_OF_DAY, 12);
+            cal.set(Calendar.MINUTE, 15);
+            cal.set(Calendar.SECOND, 0);
+            cal.set(Calendar.MILLISECOND, 0);
+
+            long nowMs = System.currentTimeMillis();
+            boolean found = false;
+            for (int i = 0; i < 14; i++) {
+                int dow = cal.get(Calendar.DAY_OF_WEEK);
+                int month = cal.get(Calendar.MONTH);
+                int dom = cal.get(Calendar.DAY_OF_MONTH);
+                boolean isSpecialMorning = (dow == Calendar.SUNDAY) || (month == Calendar.JANUARY && dom == 1);
+                if (isSpecialMorning && cal.getTimeInMillis() > nowMs) {
+                    found = true;
+                    break;
+                }
+                cal.add(Calendar.DAY_OF_MONTH, 1);
+            }
+            if (!found) return;
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                try {
+                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, cal.getTimeInMillis(), pendingIntent);
+                } catch (SecurityException se) {
+                    alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, cal.getTimeInMillis(), pendingIntent);
+                }
+            } else {
+                alarmManager.setExact(AlarmManager.RTC_WAKEUP, cal.getTimeInMillis(), pendingIntent);
+            }
+
+            Log.i(TAG, "Alarme especial/domingo das 12:15 agendado para: " + cal.getTime());
+        } catch (Exception e) {
+            Log.w(TAG, "Erro ao agendar alarme das 12:15: " + e.getMessage());
+        }
+    }
+
     @Override
     public void onReceive(Context context, Intent intent) {
-        // Reagenda imediatamente para o dia seguinte às 21:55
+        // Reagenda imediatamente os alarmes das 12:15 (domingos/01-01) e 21:55 (diário)
         scheduleDaily2155Alarm(context);
 
         String action = intent != null ? intent.getAction() : "";
@@ -133,7 +186,7 @@ public class DailyPrizeCheckReceiver extends BroadcastReceiver {
                 drawnSet.add(drawnArr.optInt(i));
             }
 
-            List<List<Integer>> gamesForContest = fetchGamesForContestFromFirestore(contest);
+            List<List<Integer>> gamesForContest = fetchGamesForContestFromFirestore(contest, lotteryType);
             if (gamesForContest.isEmpty()) return;
 
             int winningCount = 0;
@@ -284,64 +337,131 @@ public class DailyPrizeCheckReceiver extends BroadcastReceiver {
         return null;
     }
 
-    private List<List<Integer>> fetchGamesForContestFromFirestore(int contest) {
+    private List<List<Integer>> fetchGamesForContestFromFirestore(int contest, String lotteryType) {
         List<List<Integer>> result = new ArrayList<>();
-        HttpURLConnection conn = null;
-        try {
-            URL url = new URL(FIRESTORE_BASE + ":runQuery");
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(8000);
-            conn.setReadTimeout(8000);
-            conn.setRequestProperty("Content-Type", "application/json");
-            conn.setDoOutput(true);
+        String[] queries = new String[]{
+            "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"games\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"contestNumber\"},\"op\":\"EQUAL\",\"value\":{\"integerValue\":\"" + contest + "\"}}}}}",
+            "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"games\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"contestNumber\"},\"op\":\"EQUAL\",\"value\":{\"stringValue\":\"" + contest + "\"}}}}}"
+        };
 
-            String queryJson = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"games\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"contestNumber\"},\"op\":\"EQUAL\",\"value\":{\"integerValue\":\"" + contest + "\"}}}}}";
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(queryJson.getBytes("UTF-8"));
-            }
+        for (String queryJson : queries) {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(FIRESTORE_BASE + ":runQuery");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(8000);
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setDoOutput(true);
 
-            if (conn.getResponseCode() != 200) return result;
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(queryJson.getBytes("UTF-8"));
+                }
 
-            BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = reader.readLine()) != null) {
-                sb.append(line);
-            }
-            reader.close();
+                if (conn.getResponseCode() != 200) continue;
 
-            JSONArray arr = new JSONArray(sb.toString());
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject item = arr.optJSONObject(i);
-                if (item == null || !item.has("document")) continue;
-                JSONObject fields = item.getJSONObject("document").optJSONObject("fields");
-                if (fields == null || !fields.has("numbers")) continue;
-                JSONObject numbersField = fields.optJSONObject("numbers");
-                if (numbersField == null || !numbersField.has("arrayValue")) continue;
-                JSONArray values = numbersField.getJSONObject("arrayValue").optJSONArray("values");
-                if (values == null) continue;
+                BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    sb.append(line);
+                }
+                reader.close();
 
-                List<Integer> gameNums = new ArrayList<>();
-                for (int j = 0; j < values.length(); j++) {
-                    JSONObject v = values.optJSONObject(j);
-                    if (v == null) continue;
-                    if (v.has("integerValue")) {
-                        gameNums.add(Integer.parseInt(v.getString("integerValue")));
-                    } else if (v.has("doubleValue")) {
-                        gameNums.add((int) v.getDouble("doubleValue"));
+                JSONArray arr = new JSONArray(sb.toString());
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject item = arr.optJSONObject(i);
+                    if (item == null || !item.has("document")) continue;
+                    JSONObject fields = item.getJSONObject("document").optJSONObject("fields");
+                    if (fields == null || !fields.has("numbers")) continue;
+                    JSONObject numbersField = fields.optJSONObject("numbers");
+                    if (numbersField == null || !numbersField.has("arrayValue")) continue;
+                    JSONArray values = numbersField.getJSONObject("arrayValue").optJSONArray("values");
+                    if (values == null) continue;
+
+                    List<Integer> gameNums = extractIntListFromFirestoreArray(values);
+                    if (!gameNums.isEmpty()) {
+                        result.add(gameNums);
                     }
                 }
-                if (!gameNums.isEmpty()) {
-                    result.add(gameNums);
-                }
+                if (!result.isEmpty()) break;
+            } catch (Exception e) {
+                Log.w(TAG, "Erro ao consultar jogos no Firestore: " + e.getMessage());
+            } finally {
+                if (conn != null) conn.disconnect();
             }
-        } catch (Exception e) {
-            Log.w(TAG, "Erro ao consultar jogos no Firestore: " + e.getMessage());
-        } finally {
-            if (conn != null) conn.disconnect();
+        }
+
+        // Também verifica apostas de Bolões Especiais (Mega da Virada) salvos em settings
+        if ("megasena".equals(lotteryType)) {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(FIRESTORE_BASE + ":runQuery");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(8000);
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setDoOutput(true);
+
+                String specialQuery = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"settings\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"contestNumber\"},\"op\":\"EQUAL\",\"value\":{\"integerValue\":\"" + contest + "\"}}}}}";
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(specialQuery.getBytes("UTF-8"));
+                }
+
+                if (conn.getResponseCode() == 200) {
+                    BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+                    StringBuilder sb = new StringBuilder();
+                    String line;
+                    while ((line = reader.readLine()) != null) sb.append(line);
+                    reader.close();
+
+                    JSONArray arr = new JSONArray(sb.toString());
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject item = arr.optJSONObject(i);
+                        if (item == null || !item.has("document")) continue;
+                        JSONObject fields = item.getJSONObject("document").optJSONObject("fields");
+                        if (fields == null || !fields.has("bets")) continue;
+                        JSONObject betsObj = fields.optJSONObject("bets");
+                        if (betsObj == null || !betsObj.has("arrayValue")) continue;
+                        JSONArray betsArr = betsObj.getJSONObject("arrayValue").optJSONArray("values");
+                        if (betsArr == null) continue;
+                        for (int b = 0; b < betsArr.length(); b++) {
+                            JSONObject betVal = betsArr.optJSONObject(b);
+                            if (betVal == null || !betVal.has("mapValue")) continue;
+                            JSONObject betFields = betVal.getJSONObject("mapValue").optJSONObject("fields");
+                            if (betFields == null || !betFields.has("numbers")) continue;
+                            JSONArray numsVals = betFields.getJSONObject("numbers").optJSONObject("arrayValue") != null
+                                ? betFields.getJSONObject("numbers").getJSONObject("arrayValue").optJSONArray("values")
+                                : null;
+                            if (numsVals == null) continue;
+                            List<Integer> gameNums = extractIntListFromFirestoreArray(numsVals);
+                            if (!gameNums.isEmpty()) result.add(gameNums);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Erro ao consultar bolões especiais no Firestore: " + e.getMessage());
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
         }
         return result;
+    }
+
+    private List<Integer> extractIntListFromFirestoreArray(JSONArray values) {
+        List<Integer> gameNums = new ArrayList<>();
+        for (int j = 0; j < values.length(); j++) {
+            JSONObject v = values.optJSONObject(j);
+            if (v == null) continue;
+            if (v.has("integerValue")) {
+                gameNums.add(Integer.parseInt(v.getString("integerValue")));
+            } else if (v.has("doubleValue")) {
+                gameNums.add((int) v.getDouble("doubleValue"));
+            }
+        }
+        return gameNums;
     }
 
     private void writeNotificationToFirestoreIfNeeded(int contest, String title, String message) {

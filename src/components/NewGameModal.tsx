@@ -1,8 +1,7 @@
 import { useState, useEffect } from 'react';
 import { collection, doc, writeBatch, serverTimestamp, Timestamp } from 'firebase/firestore';
 import { Ticket, FileText, Upload, X, Dices, Sparkles, CheckCircle2 } from 'lucide-react';
-import { db, isQuotaError, isAIStudioPreview } from '../lib/firebase';
-import { addPreviewSandboxGames } from '../lib/previewSandbox';
+import { db, isQuotaError } from '../lib/firebase';
 import { useToast } from './NotificationManager';
 import { usePool } from '../lib/PoolContext';
 import { useData } from '../lib/DataContext';
@@ -354,16 +353,12 @@ export default function NewGameModal({
       }
 
       if (gamesToSave.length > 0) {
-        if (isAIStudioPreview) {
-          addPreviewSandboxGames(gamesToSave);
-        } else {
-          const batch = writeBatch(db);
-          gamesToSave.forEach(gamePayload => {
-            const docRef = doc(collection(db, 'games'));
-            batch.set(docRef, gamePayload);
-          });
-          await batch.commit();
-        }
+        const batch = writeBatch(db);
+        gamesToSave.forEach(gamePayload => {
+          const docRef = doc(collection(db, 'games'));
+          batch.set(docRef, gamePayload);
+        });
+        await batch.commit();
 
         if (duplicateCount > 0) {
           addToast(`${savedCount} aposta(s) salva(s)! (${duplicateCount} duplicata(s) ignorada(s)).`, 'success');
@@ -371,7 +366,7 @@ export default function NewGameModal({
           addToast('Aposta salva com sucesso no bolão!', 'success');
         }
 
-        if (startContestNum > 0 && !isAIStudioPreview) {
+        if (startContestNum > 0) {
           triggerNewContestNotification(startContestNum);
         }
       } else {

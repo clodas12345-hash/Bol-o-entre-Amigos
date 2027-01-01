@@ -1,7 +1,6 @@
 import { useState, useMemo, useEffect } from 'react';
 import { doc, deleteDoc, writeBatch } from 'firebase/firestore';
-import { db, isAIStudioPreview } from '../lib/firebase';
-import { deletePreviewSandboxGames } from '../lib/previewSandbox';
+import { db } from '../lib/firebase';
 import { calculateGamePrize, getCorrectGameCost } from '../lib/prizes';
 import { useToast } from './NotificationManager';
 import PrizeSplitModal from './PrizeSplitModal';
@@ -119,6 +118,8 @@ export default function GameHistory({
   const [isExecutingSweep, setIsExecutingSweep] = useState(false);
   const [expandedMonths, setExpandedMonths] = useState<Record<string, boolean>>({});
 
+  const [isCleaningDuplicates, setIsCleaningDuplicates] = useState(false);
+
   const handleConfirmDeleteGroup = async () => {
     if (!groupToDelete || !groupToDelete.games || groupToDelete.games.length === 0) {
       setGroupToDelete(null);
@@ -126,22 +127,24 @@ export default function GameHistory({
     }
 
     const currentGroup = groupToDelete;
-    const idsToRemove = new Set(currentGroup.games.map((g: any) => g.id));
+    const idsToRemove = new Set<string>();
+    currentGroup.games.forEach((g: any) => {
+      if (Array.isArray(g._duplicateIds) && g._duplicateIds.length > 0) {
+        g._duplicateIds.forEach((id: any) => {
+          if (id) idsToRemove.add(String(id));
+        });
+      } else if (g.id) {
+        idsToRemove.add(String(g.id));
+      }
+    });
     setGroupToDelete(null);
-
-    // Atualiza cache local imediatamente
-    if (isAIStudioPreview) {
-      deletePreviewSandboxGames(Array.from(idsToRemove, String));
-      addToast(`Todas as ${currentGroup.games.length} apostas do ${currentGroup.contestTitle} foram removidas do Preview.`, 'success');
-      return;
-    }
 
     try {
       const cached = localStorage.getItem('bolao_cache_games');
       if (cached) {
         const parsed = JSON.parse(cached);
         if (Array.isArray(parsed)) {
-          const updated = parsed.filter((g: any) => !idsToRemove.has(g.id));
+          const updated = parsed.filter((g: any) => !idsToRemove.has(String(g.id)));
           localStorage.setItem('bolao_cache_games', JSON.stringify(updated));
         }
       }
@@ -150,13 +153,13 @@ export default function GameHistory({
     addToast(`Excluindo ${currentGroup.contestTitle}...`, 'info');
 
     try {
-      const gamesList = currentGroup.games.filter((g: any) => g.id);
+      const allIdsList = Array.from(idsToRemove).filter(Boolean);
       const BATCH_SIZE = 450;
-      for (let i = 0; i < gamesList.length; i += BATCH_SIZE) {
-        const chunk = gamesList.slice(i, i + BATCH_SIZE);
+      for (let i = 0; i < allIdsList.length; i += BATCH_SIZE) {
+        const chunk = allIdsList.slice(i, i + BATCH_SIZE);
         const batch = writeBatch(db);
-        chunk.forEach((g: any) => {
-          batch.delete(doc(db, 'games', g.id));
+        chunk.forEach((id: string) => {
+          batch.delete(doc(db, 'games', id));
         });
         const timeoutPromise = new Promise((_, reject) =>
           setTimeout(() => reject(new Error('Timeout')), 3500)
@@ -176,6 +179,98 @@ export default function GameHistory({
     }
   };
 
+  // Deduplicação defensiva interna (preserva cópia mais completa com bilhete/PDF/prêmio e coleta extras duplicados para limpeza)
+  const { dedupedInputGames, extraDuplicateIdsToClean } = useMemo(() => {
+    const scoreRichness = (item: any) => {
+      let s = 0;
+      if (item.receiptURL) s += 100;
+      if (item.resultPdfUrl) s += 50;
+      if (item.contestNumber) s += 20;
+      if (Number(item.prizeAmount || item.customPrize || item.prize || 0) > 0) s += 15;
+      if (item.poolId === '0DRBnlkx90Mmksh4fBiW' || item.poolId === 'rogpErtXy1dZNMrgN97X') s += 10;
+      return s;
+    };
+
+    const map = new Map<string, any>();
+    const result: any[] = [];
+    const extras: string[] = [];
+
+    games.forEach(g => {
+      const cNum = extractContestNumber(g.contestNumber || g.contest);
+      const rawNums = Array.isArray(g.numbers)
+        ? g.numbers.map((n: any) => Number(n)).filter((n: number) => !isNaN(n)).sort((a: number, b: number) => a - b)
+        : [];
+      const numbersKey = rawNums.join('-');
+      const gIsMega =
+        g.lotteryType === 'megasena' ||
+        g.type === 'megasena' ||
+        g.poolId === 'default_megasena_pool' ||
+        isMegaSena ||
+        (rawNums.length > 0 && (rawNums.length <= 10 || rawNums.some(n => n > 25)));
+      const gType = gIsMega ? 'megasena' : 'lotofacil';
+      const fallbackDate = formatAnyDateBR(parseDateSafely(g.date, g.month, cNum));
+      const sig = numbersKey ? `${gType}::${cNum || fallbackDate}::${numbersKey}` : `id::${g.id}`;
+
+      const existing = map.get(sig);
+      if (existing) {
+        const dupIds = Array.isArray(g._duplicateIds) && g._duplicateIds.length > 0
+          ? g._duplicateIds.map(String)
+          : (g.id ? [String(g.id)] : []);
+        dupIds.forEach((id: string) => {
+          if (!existing._duplicateIds.includes(id)) {
+            existing._duplicateIds.push(id);
+          }
+        });
+        if (scoreRichness(g) > scoreRichness(existing)) {
+          if (existing.id) extras.push(String(existing.id));
+          const mergedIds = existing._duplicateIds;
+          const idx = result.indexOf(existing);
+          const upgraded = { ...g, _duplicateIds: mergedIds };
+          map.set(sig, upgraded);
+          if (idx >= 0) result[idx] = upgraded;
+        } else if (g.id) {
+          extras.push(String(g.id));
+        }
+        return;
+      }
+
+      const initialIds = Array.isArray(g._duplicateIds) && g._duplicateIds.length > 0
+        ? g._duplicateIds.map(String)
+        : (g.id ? [String(g.id)] : []);
+      if (initialIds.length > 1 && g.id) {
+        initialIds.filter((id: string) => id !== String(g.id)).forEach((id: string) => extras.push(id));
+      }
+      const entry = { ...g, _duplicateIds: initialIds };
+      map.set(sig, entry);
+      result.push(entry);
+    });
+
+    return {
+      dedupedInputGames: result,
+      extraDuplicateIdsToClean: Array.from(new Set(extras))
+    };
+  }, [games, isMegaSena]);
+
+  const handleCleanExactDuplicates = async () => {
+    if (extraDuplicateIdsToClean.length === 0) return;
+    setIsCleaningDuplicates(true);
+    try {
+      const BATCH_SIZE = 450;
+      for (let i = 0; i < extraDuplicateIdsToClean.length; i += BATCH_SIZE) {
+        const chunk = extraDuplicateIdsToClean.slice(i, i + BATCH_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach(id => batch.delete(doc(db, 'games', id)));
+        await batch.commit();
+      }
+      addToast(`🧹 ${extraDuplicateIdsToClean.length} jogo(s) duplicado(s) removido(s) com segurança!`, 'success');
+    } catch (err) {
+      console.error('Erro ao limpar duplicados:', err);
+      addToast('Erro ao remover jogos duplicados do banco.', 'error');
+    } finally {
+      setIsCleaningDuplicates(false);
+    }
+  };
+
   // Avaliação dos jogos e filtragem para ARQUIVAMENTO AUTOMÁTICO (datas passadas, meses anteriores ou concursos já sorteados)
   const processedGames = useMemo(() => {
     const today = new Date();
@@ -189,7 +284,7 @@ export default function GameHistory({
       return c > max ? c : max;
     }, 0);
 
-    return games.map(game => {
+    return dedupedInputGames.map(game => {
       const contestNumber = extractContestNumber(game.contestNumber || game.contest);
 
       // Encontra o resultado oficial gravado no histórico para este concurso
@@ -269,7 +364,12 @@ export default function GameHistory({
       const savedPrize = Number(game.prizeAmount || game.customPrize || game.prize || game.resultPdfPrizeAmount || 0);
       const savedHits = Number(game.hits || game.resultPdfHitsCount || 0);
 
-      const gameIsMega = game.lotteryType === 'megasena' || game.type === 'megasena' || game.poolId === 'default_megasena_pool' || isMegaSena;
+      const gameIsMega =
+        game.lotteryType === 'megasena' ||
+        game.type === 'megasena' ||
+        game.poolId === 'default_megasena_pool' ||
+        isMegaSena ||
+        (gameNumbers.length > 0 && (gameNumbers.length <= 10 || gameNumbers.some(n => n > 25)));
       const prizeInfo = targetResult && targetResult.numbers?.length > 0
         ? calculateGamePrize(gameNumbers, resDrawn, game.customPrize ?? (savedPrize > 0 ? savedPrize : undefined), targetResult)
         : (savedPrize > 0
@@ -295,6 +395,7 @@ export default function GameHistory({
 
       return {
         ...game,
+        gameIsMega,
         gDate,
         dayTimestamp,
         isToday,
@@ -310,7 +411,7 @@ export default function GameHistory({
         dateStr
       };
     });
-  }, [games, savedResultsList, isMegaSena]);
+  }, [dedupedInputGames, savedResultsList, isMegaSena]);
 
   // Apenas os jogos arquivados (sorteio já realizado ou de datas/anos anteriores)
   const archivedGames = useMemo(() => {
@@ -482,7 +583,7 @@ export default function GameHistory({
 
       const grp = map.get(key)!;
       grp.games.push(game);
-      const gameIsMega = game.lotteryType === 'megasena' || game.type === 'megasena' || game.poolId === 'default_megasena_pool' || isMegaSena;
+      const gameIsMega = Boolean(game.gameIsMega);
       grp.totalCost += getCorrectGameCost(game, gameIsMega);
       grp.totalPrize += Number(game.prizeInfo.prizeAmount) || 0;
       if (game.prizeInfo.isWinner) grp.winningGamesCount++;
@@ -549,18 +650,15 @@ export default function GameHistory({
         return;
       }
 
-      if (isAIStudioPreview) {
-        deletePreviewSandboxGames(gamesToDelete.map((g: any) => String(g.id)));
-      } else {
-        const BATCH_SIZE = 450;
-        for (let i = 0; i < gamesToDelete.length; i += BATCH_SIZE) {
-          const chunk = gamesToDelete.slice(i, i + BATCH_SIZE);
-          const batch = writeBatch(db);
-          chunk.forEach(g => {
-            batch.delete(doc(db, 'games', g.id));
-          });
-          await batch.commit();
-        }
+      const BATCH_SIZE = 450;
+      for (let i = 0; i < gamesToDelete.length; i += BATCH_SIZE) {
+        const chunk = gamesToDelete.slice(i, i + BATCH_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach(g => {
+          const ids = Array.isArray(g._duplicateIds) && g._duplicateIds.length > 0 ? g._duplicateIds : [g.id];
+          ids.filter(Boolean).forEach((id: string) => batch.delete(doc(db, 'games', String(id))));
+        });
+        await batch.commit();
       }
 
       addToast(`🧹 Varredura concluída com sucesso! Mantido apenas o Concurso #${targetNumber} e removidos ${groupsToRemove.length} concursos duplicados (${gamesToDelete.length} apostas excluídas).`, 'success');
@@ -810,6 +908,18 @@ export default function GameHistory({
           </div>
 
           <div className="flex items-center gap-1.5 flex-wrap w-full sm:w-auto">
+            {isAdminOrCounselor && extraDuplicateIdsToClean.length > 0 && (
+              <button
+                type="button"
+                onClick={handleCleanExactDuplicates}
+                disabled={isCleaningDuplicates}
+                className="flex-1 sm:flex-initial justify-center px-3 py-2 bg-amber-500 hover:bg-amber-600 text-gray-950 font-black text-xs rounded-xl transition shadow-xs cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                title="Remove cópias exatas duplicadas preservando os jogos com bilhete/PDF"
+              >
+                <span>🧹</span> {isCleaningDuplicates ? 'Limpando...' : `Limpar Duplicados (${extraDuplicateIdsToClean.length})`}
+              </button>
+            )}
+
             {duplicatedContestsCluster.length > 1 && (
               <button
                 type="button"
@@ -1132,11 +1242,9 @@ export default function GameHistory({
                                             Mês: {game.monthStr}
                                           </span>
                                         )}
-                                        {game.cost && (
-                                          <span className="text-xs text-gray-500">
-                                            • R$ {Number(game.cost).toFixed(2)}
-                                          </span>
-                                        )}
+                                        <span className="text-xs text-gray-500">
+                                          • R$ {getCorrectGameCost(game, Boolean(game.gameIsMega)).toFixed(2).replace('.', ',')}
+                                        </span>
                                       </div>
 
                                       <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">

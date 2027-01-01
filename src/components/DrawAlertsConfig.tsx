@@ -8,7 +8,10 @@ import { downloadOrShareFile } from '../lib/fileDownloadHelper';
 import { 
   requestNotificationPermission, 
   sendAppNotification, 
-  scheduleUpcomingDrawAlerts, 
+  scheduleAllUpcomingDrawAlerts,
+  syncTodayDrawForegroundAlerts,
+  getNotificationPermissionStatus,
+  saveUserNotificationPreferencesLocal,
   requestIgnoreBatteryOptimization,
   scheduleTestClosedAppAlarm,
   getPendingNativeAlarms
@@ -26,7 +29,7 @@ interface AlertPreferences {
 }
 
 const DEFAULT_PREFERENCES: AlertPreferences = {
-  pushEnabled: false,
+  pushEnabled: true,
   notifyAt1930: true,
   notifyAt2000: true,
   notifyAt2035: true,
@@ -56,6 +59,9 @@ export default function DrawAlertsConfig() {
       const saved = localStorage.getItem('bolao_draw_alerts_config');
       if (!saved) return DEFAULT_PREFERENCES;
       const parsed = JSON.parse(saved);
+      if (parsed.pushEnabled === false && localStorage.getItem('bolao_user_explicitly_disabled_push') !== '1') {
+        parsed.pushEnabled = true;
+      }
       if (Array.isArray(parsed.daysOfWeek) && !parsed.daysOfWeek.includes(0)) {
         parsed.daysOfWeek = Array.from(new Set([...parsed.daysOfWeek, 0])).filter((d: number) => d !== 6);
       }
@@ -112,14 +118,17 @@ export default function DrawAlertsConfig() {
     return () => unsub();
   }, [resultsCollection]);
 
-  // Checa permissão do navegador
+  // Checa permissão nativa (Android APK) e do navegador
   useEffect(() => {
-    if (typeof window !== 'undefined' && 'Notification' in window) {
-      setPermissionStatus(Notification.permission);
-      if (Notification.permission === 'granted' && !preferences.pushEnabled) {
+    let active = true;
+    getNotificationPermissionStatus().then((status) => {
+      if (!active) return;
+      setPermissionStatus(status.granted ? 'granted' : status.display === 'denied' ? 'denied' : 'default');
+      if (status.granted && !preferences.pushEnabled && localStorage.getItem('bolao_user_explicitly_disabled_push') !== '1') {
         setPreferences(prev => ({ ...prev, pushEnabled: true }));
       }
-    }
+    }).catch(() => {});
+    return () => { active = false; };
   }, []);
 
   // Carrega preferências salvas do Firestore
@@ -150,8 +159,8 @@ export default function DrawAlertsConfig() {
       const lotLabel = isMegaSena ? 'Mega-Sena' : 'Lotofácil';
 
       const todayDrawCheck = isDrawDay(now, lotteryType);
-      const todayDrawHour = getDrawHourForDate(now);
-      const todayTimeText = getDrawTimeTextForDate(now);
+      const todayDrawHour = getDrawHourForDate(now, lotteryType);
+      const todayTimeText = getDrawTimeTextForDate(now, lotteryType);
 
       let targetDate = new Date(now);
       targetDate.setHours(todayDrawHour, 0, 0, 0);
@@ -183,11 +192,11 @@ export default function DrawAlertsConfig() {
           lotteryType
         );
         targetDate = new Date(nextDraw.date);
-        targetDate.setHours(getDrawHourForDate(targetDate), 0, 0, 0);
+        targetDate.setHours(getDrawHourForDate(targetDate, lotteryType), 0, 0, 0);
         statusBadge = `${getDayNameBR(targetDate)}, ${formatDateBR(targetDate)}`;
       }
 
-      const targetTimeText = getDrawTimeTextForDate(targetDate);
+      const targetTimeText = getDrawTimeTextForDate(targetDate, lotteryType);
       const diffMs = targetDate.getTime() - now.getTime();
       const totalHours = Math.floor(diffMs / (1000 * 60 * 60));
       const totalMinutes = Math.floor((diffMs % (1000 * 60 * 60)) / (1000 * 60));
@@ -209,10 +218,16 @@ export default function DrawAlertsConfig() {
 
   const savePreferences = async (updated: AlertPreferences) => {
     setPreferences(updated);
-    localStorage.setItem('bolao_draw_alerts_config', JSON.stringify(updated));
+    if (updated.pushEnabled) {
+      localStorage.removeItem('bolao_user_explicitly_disabled_push');
+    } else {
+      localStorage.setItem('bolao_user_explicitly_disabled_push', '1');
+    }
+    saveUserNotificationPreferencesLocal(updated, currentUser?.uid);
 
     if (updated.pushEnabled) {
-      await scheduleUpcomingDrawAlerts(isMegaSena ? 'megasena' : 'lotofacil');
+      await scheduleAllUpcomingDrawAlerts(currentUser?.uid);
+      syncTodayDrawForegroundAlerts(currentUser?.uid);
     }
 
     if (currentUser) {
@@ -252,8 +267,9 @@ export default function DrawAlertsConfig() {
   };
 
   const handleTestNotification = async () => {
+    const lotteryType = isMegaSena ? 'megasena' : 'lotofacil';
     const lotLabel = isMegaSena ? 'Mega-Sena' : 'Lotofácil';
-    const timeText = getDrawTimeTextForDate(new Date());
+    const timeText = getDrawTimeTextForDate(new Date(), lotteryType);
     await sendAppNotification(`🍀 ${lotLabel}: Sorteio das ${timeText}!`, {
       body: 'O sorteio oficial está começando. Abra o aplicativo para conferir as dezenas premiadas!',
       id: Math.floor(Math.random() * 100000) + 1
@@ -272,9 +288,10 @@ export default function DrawAlertsConfig() {
     setIsCheckingNow(true);
     try {
       await runAutoPrizeCheck();
-      await scheduleUpcomingDrawAlerts(isMegaSena ? 'megasena' : 'lotofacil');
+      await scheduleAllUpcomingDrawAlerts(currentUser?.uid);
+      syncTodayDrawForegroundAlerts(currentUser?.uid);
       await refreshPendingAlarms();
-      addToast('✅ Conferência automática executada e alarmes nativos (incluindo 21h55) sincronizados!', 'success');
+      addToast('✅ Conferência automática executada e alarmes nativos (Lotofácil + Mega-Sena) sincronizados!', 'success');
     } catch {
       addToast('Erro ao executar conferência automática.', 'error');
     } finally {
@@ -287,7 +304,7 @@ export default function DrawAlertsConfig() {
     const lotteryType = isMegaSena ? 'megasena' : 'lotofacil';
     const lotLabel = isMegaSena ? 'Mega-Sena' : 'Lotofácil';
     const nextDraw = getNextDrawDate(new Date(), lotteryType);
-    const drawHour = getDrawHourForDate(nextDraw.date);
+    const drawHour = getDrawHourForDate(nextDraw.date, lotteryType);
     const year = nextDraw.date.getFullYear();
     const month = String(nextDraw.date.getMonth() + 1).padStart(2, '0');
     const day = String(nextDraw.date.getDate()).padStart(2, '0');
@@ -312,7 +329,7 @@ export default function DrawAlertsConfig() {
     const lotteryType = isMegaSena ? 'megasena' : 'lotofacil';
     const lotLabel = isMegaSena ? 'Mega-Sena' : 'Lotofácil';
     const nextDraw = getNextDrawDate(new Date(), lotteryType);
-    const drawHour = getDrawHourForDate(nextDraw.date);
+    const drawHour = getDrawHourForDate(nextDraw.date, lotteryType);
     const year = nextDraw.date.getFullYear();
     const month = String(nextDraw.date.getMonth() + 1).padStart(2, '0');
     const day = String(nextDraw.date.getDate()).padStart(2, '0');
@@ -355,7 +372,7 @@ export default function DrawAlertsConfig() {
     const lotteryType = isMegaSena ? 'megasena' : 'lotofacil';
     const lotLabel = isMegaSena ? 'MEGA-SENA' : 'LOTOFÁCIL';
     const nextDraw = getNextDrawDate(new Date(), lotteryType);
-    const timeText = getDrawTimeTextForDate(nextDraw.date);
+    const timeText = getDrawTimeTextForDate(nextDraw.date, lotteryType);
     const todayCheck = isDrawDay(new Date(), lotteryType);
     const whenLabel = todayCheck.isDraw ? 'hoje' : `${getDayNameBR(nextDraw.date)} (${nextDraw.dateFormatted})`;
 

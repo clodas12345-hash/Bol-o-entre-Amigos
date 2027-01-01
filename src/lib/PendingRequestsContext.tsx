@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, ReactNode } from 'react';
 import { collection, onSnapshot } from 'firebase/firestore';
-import { db, isNativeApk } from './firebase';
+import { db } from './firebase';
 import { usePool } from './PoolContext';
 import {
   mergeParticipantsLists,
@@ -8,7 +8,6 @@ import {
   getPoolPaymentState,
   isPrincipalLotofacilPoolCheck
 } from './participantUtils';
-import { subscribePreviewSandboxMembers } from './previewSandbox';
 
 export interface PendingMember {
   id: string;
@@ -57,7 +56,6 @@ export function PendingRequestsProvider({ children }: { children: ReactNode }) {
 
   const [usersList, setUsersList] = useState<PendingMember[]>([]);
   const [membersList, setMembersList] = useState<PendingMember[]>([]);
-  const [previewMembers, setPreviewMembers] = useState<PendingMember[]>([]);
   const [loading, setLoading] = useState(true);
   const [localVersion, setLocalVersion] = useState(0);
 
@@ -76,14 +74,6 @@ export function PendingRequestsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    if (!isNativeApk) {
-      setUsersList([]);
-      setMembersList([]);
-      setLoading(false);
-      return subscribePreviewSandboxMembers((list) => {
-        setPreviewMembers(list as PendingMember[]);
-      });
-    }
 
     let unsubUsers = () => {};
     let unsubMembers = () => {};
@@ -143,21 +133,17 @@ export function PendingRequestsProvider({ children }: { children: ReactNode }) {
     } catch {}
 
     let localList: any[] = [];
-    if (isNativeApk) {
-      try {
-        const localSaved = localStorage.getItem('bolao_local_members');
-        if (localSaved) {
-          const parsed = JSON.parse(localSaved);
-          if (Array.isArray(parsed)) localList = parsed;
-        }
-      } catch (err) {
-        console.warn('Erro ao ler bolao_local_members:', err);
+    try {
+      const localSaved = localStorage.getItem('bolao_local_members');
+      if (localSaved) {
+        const parsed = JSON.parse(localSaved);
+        if (Array.isArray(parsed)) localList = parsed;
       }
+    } catch (err) {
+      console.warn('Erro ao ler bolao_local_members:', err);
     }
 
-    const merged = isNativeApk
-      ? mergeParticipantsLists(usersList, membersList, localList)
-      : mergeParticipantsLists([], previewMembers, []);
+    const merged = mergeParticipantsLists(usersList, membersList, localList);
 
     return merged.filter((m: any) => {
       if (m.rejected === true || m.status === 'recusado') return false;
@@ -167,7 +153,7 @@ export function PendingRequestsProvider({ children }: { children: ReactNode }) {
       }
       return !ids.some(id => rejectedSet.has(id));
     }) as PendingMember[];
-  }, [usersList, membersList, previewMembers, localVersion]);
+  }, [usersList, membersList, localVersion]);
 
   const pendingJoinRequests = useMemo(() => {
     return allMembers.filter(

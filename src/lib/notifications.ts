@@ -1,7 +1,7 @@
 import { Capacitor } from '@capacitor/core';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { PushNotifications } from '@capacitor/push-notifications';
-import { getNextDrawDate, isDrawDay, formatDateBR } from './drawCalendar';
+import { getNextDrawDate, isDrawDay, formatDateBR, getDrawHourForDate, getSpecialDrawOverride } from './drawCalendar';
 
 let lastNotificationError: string | null = null;
 
@@ -285,6 +285,14 @@ export function getUserNotificationPreferences(uid?: string | null): UserNotific
       ...parsedLegacy,
       ...parsedSpecific
     };
+    // Evita que o estado inicial antigo (pushEnabled: false antes da permissão Web) bloqueie alertas quando a permissão nativa está ativa
+    if (
+      parsedSpecific.pushEnabled === undefined &&
+      parsedLegacy.pushEnabled === false &&
+      localStorage.getItem('bolao_user_explicitly_disabled_push') !== '1'
+    ) {
+      merged.pushEnabled = true;
+    }
     // Garante que a agenda oficial da Caixa (Segunda a Sexta + Domingo: 0..5) esteja devidamente configurada
     if (Array.isArray(merged.daysOfWeek) && !merged.daysOfWeek.includes(0)) {
       merged.daysOfWeek = Array.from(new Set([...merged.daysOfWeek, 0])).filter(d => d !== 6);
@@ -807,6 +815,8 @@ export async function getPendingNativeAlarms(): Promise<Array<{ id: number; titl
 
 /**
  * Agenda automaticamente no SO Android todos os alertas dos próximos sorteios
+ * usando faixas de ID separadas para Lotofácil (10000..399999) e Mega-Sena (400000..799999)
+ * e respeitando horários especiais (ex.: 11h00 nos domingos e Mega da Virada).
  */
 export async function scheduleUpcomingDrawAlerts(
   lotteryType: 'lotofacil' | 'megasena' = 'lotofacil',
@@ -815,16 +825,19 @@ export async function scheduleUpcomingDrawAlerts(
   if (!Capacitor.isNativePlatform()) return 0;
 
   let scheduledCount = 0;
+  const isMega = lotteryType === 'megasena';
+  const rangeMin = isMega ? 400000 : 10000;
+  const rangeMax = isMega ? 799999 : 399999;
 
   try {
     await ensureAndroidHighImportanceChannel();
 
-    // 1. Limpa agendamentos anteriores da faixa de sorteios (10000 a 799999) para evitar duplicatas
+    // 1. Limpa apenas agendamentos anteriores desta modalidade para não apagar a outra loteria
     try {
       const pending = await LocalNotifications.getPending();
       if (pending && pending.notifications.length > 0) {
         const idsToCancel = pending.notifications
-          .filter(n => n.id >= 10000 && n.id <= 799999)
+          .filter(n => n.id >= rangeMin && n.id <= rangeMax)
           .map(n => ({ id: n.id }));
         if (idsToCancel.length > 0) {
           await LocalNotifications.cancel({ notifications: idsToCancel });
@@ -846,28 +859,31 @@ export async function scheduleUpcomingDrawAlerts(
     for (let i = 0; i < 7; i++) {
       const nextDraw = getNextDrawDate(currentCheckDate, lotteryType);
       const drawDate = new Date(nextDraw.date);
+      const specialOverride = getSpecialDrawOverride(drawDate, lotteryType);
 
-      if (Array.isArray(prefs.daysOfWeek) && !prefs.daysOfWeek.includes(drawDate.getDay())) {
+      // Sorteios especiais oficiais da Caixa (ex: Mega da Virada 01/01) nunca são ignorados pelo filtro de dias da semana
+      if (!specialOverride && Array.isArray(prefs.daysOfWeek) && !prefs.daysOfWeek.includes(drawDate.getDay())) {
         currentCheckDate = new Date(drawDate);
         currentCheckDate.setDate(currentCheckDate.getDate() + 1);
         continue;
       }
 
-      const isSunday = drawDate.getDay() === 0;
+      const effectiveDrawHour = getDrawHourForDate(drawDate, lotteryType);
+      const isMorningDraw = effectiveDrawHour === 11;
 
-      // Horários oficiais da Caixa: Domingo às 11h00 | Segunda a Sexta às 21h00
-      const preHour = isSunday ? 10 : 20;
-      const preLabel = isSunday ? '10h30' : '20h30';
+      // Horários oficiais da Caixa: Domingo / Sorteios especiais às 11h00 | Seg–Sex regulares às 21h00
+      const preHour = isMorningDraw ? 10 : 20;
+      const preLabel = isMorningDraw ? '10h30' : '20h30';
 
-      const drawHour = isSunday ? 11 : 21;
-      const drawLabel = isSunday ? '11h00' : '21h00';
+      const drawHour = isMorningDraw ? 11 : 21;
+      const drawLabel = isMorningDraw ? '11h00' : '21h00';
 
-      const check1Hour = isSunday ? 11 : 21;
-      const check1Label = isSunday ? '11h35' : '21h35';
+      const check1Hour = isMorningDraw ? 11 : 21;
+      const check1Label = isMorningDraw ? '11h35' : '21h35';
 
-      const check2Hour = isSunday ? 12 : 21;
-      const check2Minute = isSunday ? 5 : 55;
-      const check2Label = isSunday ? '12h05' : '21h55';
+      const check2Hour = isMorningDraw ? 12 : 21;
+      const check2Minute = isMorningDraw ? 5 : 55;
+      const check2Label = isMorningDraw ? '12h05' : '21h55';
 
       // Alerta 1: 30 minutos antes do sorteio
       const datePre = new Date(drawDate);
@@ -885,17 +901,22 @@ export async function scheduleUpcomingDrawAlerts(
       const dateCheck2 = new Date(drawDate);
       dateCheck2.setHours(check2Hour, check2Minute, 0, 0);
 
-      // Alerta 5: Conferência definitiva de fechamento do concurso do dia (21h55 dias úteis / 12h35 domingo)
+      // Alerta 5: Conferência definitiva de fechamento do concurso do dia
       const dateFinal = new Date(drawDate);
-      if (isSunday) {
+      if (isMorningDraw) {
         dateFinal.setHours(12, 35, 0, 0);
       } else {
         dateFinal.setHours(22, 15, 0, 0);
       }
-      const finalLabel = isSunday ? '12h35' : '22h15';
+      const finalLabel = isMorningDraw ? '12h35' : '22h15';
 
-      const baseId = (i + 1) * 10000;
-      const lotName = lotteryType === 'megasena' ? 'Mega-Sena' : 'Lotofácil';
+      const modalityOffset = isMega ? 400000 : 0;
+      const baseId = modalityOffset + (i + 1) * 10000;
+      const lotName = specialOverride
+        ? 'Mega da Virada'
+        : isMega
+        ? 'Mega-Sena'
+        : 'Lotofácil';
 
       if (prefs.drawTimeAlerts !== false && prefs.notifyAt1930 !== false && datePre.getTime() > now.getTime()) {
         const res = await scheduleNativeNotificationAt(
@@ -903,7 +924,7 @@ export async function scheduleUpcomingDrawAlerts(
           `O sorteio oficial da ${lotName} começa às ${drawLabel}. Verifique suas apostas no app!`,
           datePre,
           baseId + 1930,
-          { autoCheckPrize: false, drawStage: preLabel }
+          { autoCheckPrize: false, drawStage: preLabel, lotteryType }
         );
         if (res) scheduledCount++;
       }
@@ -914,7 +935,7 @@ export async function scheduleUpcomingDrawAlerts(
           `O sorteio das ${drawLabel} está começando agora!`,
           dateDraw,
           baseId + 2000,
-          { autoCheckPrize: true, drawStage: drawLabel }
+          { autoCheckPrize: true, drawStage: drawLabel, lotteryType }
         );
         if (res) scheduledCount++;
       }
@@ -925,7 +946,7 @@ export async function scheduleUpcomingDrawAlerts(
           `Resultado das ${check1Label} liberado! Toque para conferir automaticamente se o jogo de hoje foi premiado!`,
           dateCheck1,
           baseId + 2035,
-          { autoCheckPrize: true, drawStage: check1Label }
+          { autoCheckPrize: true, drawStage: check1Label, lotteryType }
         );
         if (res) scheduledCount++;
       }
@@ -936,7 +957,7 @@ export async function scheduleUpcomingDrawAlerts(
           `Conferência oficial das ${check2Label} em andamento! Toque para ver o resultado das apostas.`,
           dateCheck2,
           baseId + 2105,
-          { autoCheckPrize: true, drawStage: check2Label }
+          { autoCheckPrize: true, drawStage: check2Label, lotteryType }
         );
         if (res) scheduledCount++;
       }
@@ -947,7 +968,7 @@ export async function scheduleUpcomingDrawAlerts(
           `Conferindo todas as apostas do dia na Caixa! Caso haja aposta premiada, todos os membros receberão a parabenização do prêmio.`,
           dateFinal,
           baseId + 2155,
-          { autoCheckPrize: true, drawStage: finalLabel }
+          { autoCheckPrize: true, drawStage: finalLabel, lotteryType }
         );
         if (res) scheduledCount++;
       }
@@ -960,6 +981,147 @@ export async function scheduleUpcomingDrawAlerts(
   }
 
   return scheduledCount;
+}
+
+/**
+ * Agenda simultaneamente os alertas nativos para Lotofácil E Mega-Sena,
+ * evitando que uma modalidade cancele os alertas da outra.
+ */
+export async function scheduleAllUpcomingDrawAlerts(uid?: string | null): Promise<number> {
+  const lotoCount = await scheduleUpcomingDrawAlerts('lotofacil', uid);
+  const megaCount = await scheduleUpcomingDrawAlerts('megasena', uid);
+  return lotoCount + megaCount;
+}
+
+let activeForegroundDrawTimers: ReturnType<typeof setTimeout>[] = [];
+
+/**
+ * Garante que os alertas do sorteio de HOJE também disparem com o app aberto (Web Preview / PWA / APK em primeiro plano)
+ * e faz catch-up seguro se o usuário abrir o app hoje após o horário de início sem ter recebido o alerta do dia.
+ */
+export function syncTodayDrawForegroundAlerts(uid?: string | null): void {
+  if (typeof window === 'undefined') return;
+
+  activeForegroundDrawTimers.forEach(t => clearTimeout(t));
+  activeForegroundDrawTimers = [];
+
+  const prefs = getUserNotificationPreferences(uid);
+  if (!prefs.pushEnabled) return;
+
+  const now = new Date();
+  const todayKey = formatDateBR(now);
+  const modalities: Array<'lotofacil' | 'megasena'> = ['lotofacil', 'megasena'];
+
+  for (const lotteryType of modalities) {
+    const todayCheck = isDrawDay(now, lotteryType);
+    if (!todayCheck.isDraw) continue;
+
+    const specialOverride = getSpecialDrawOverride(now, lotteryType);
+    if (!specialOverride && Array.isArray(prefs.daysOfWeek) && !prefs.daysOfWeek.includes(now.getDay())) {
+      continue;
+    }
+
+    const effectiveDrawHour = getDrawHourForDate(now, lotteryType);
+    const isMorningDraw = effectiveDrawHour === 11;
+    const lotName = specialOverride
+      ? 'Mega da Virada'
+      : lotteryType === 'megasena'
+      ? 'Mega-Sena'
+      : 'Lotofácil';
+
+    const drawLabel = isMorningDraw ? '11h00' : '21h00';
+    const check1Label = isMorningDraw ? '11h35' : '21h35';
+    const preLabel = isMorningDraw ? '10h30' : '20h30';
+
+    const stages: Array<{
+      key: string;
+      hour: number;
+      minute: number;
+      enabled: boolean;
+      category: NotificationCategory;
+      title: string;
+      body: string;
+      id: number;
+    }> = [
+      {
+        key: 'pre',
+        hour: isMorningDraw ? 10 : 20,
+        minute: 30,
+        enabled: prefs.drawTimeAlerts !== false && prefs.notifyAt1930 !== false,
+        category: 'draw_time',
+        title: `⏰ Faltam 30 minutos! (${lotName})`,
+        body: `O sorteio oficial da ${lotName} começa às ${drawLabel}. Confira seus jogos no app!`,
+        id: (lotteryType === 'megasena' ? 401930 : 101930)
+      },
+      {
+        key: 'draw',
+        hour: isMorningDraw ? 11 : 21,
+        minute: 0,
+        enabled: prefs.drawTimeAlerts !== false && prefs.notifyAt2000 !== false,
+        category: 'draw_time',
+        title: `🍀 Sorteio Hoje: ${lotName} (${drawLabel})!`,
+        body: specialOverride
+          ? `${specialOverride.label} — acompanhe a apuração e confira seus volantes no app!`
+          : `O sorteio oficial da ${lotName} das ${drawLabel} ocorre hoje. Toque para conferir!`,
+        id: (lotteryType === 'megasena' ? 402000 : 102000)
+      },
+      {
+        key: 'check1',
+        hour: isMorningDraw ? 11 : 21,
+        minute: 35,
+        enabled: prefs.officialResultsAlerts !== false && prefs.notifyAt2035 !== false,
+        category: 'official_result',
+        title: `🎉 Conferência do Dia (${lotName})`,
+        body: `Apuração das ${check1Label} da ${lotName}! Toque para conferir os números sorteados e seus volantes.`,
+        id: (lotteryType === 'megasena' ? 402035 : 102035)
+      }
+    ];
+
+    const sentPrefix = `bolao_fg_draw_notif_${todayKey}_${lotteryType}_`;
+    let catchUpStage: (typeof stages)[number] | null = null;
+
+    for (const stage of stages) {
+      if (!stage.enabled) continue;
+      if (localStorage.getItem(sentPrefix + stage.key)) continue;
+
+      const stageDate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), stage.hour, stage.minute, 0, 0);
+      const diffMs = stageDate.getTime() - now.getTime();
+
+      if (diffMs > 0) {
+        const timer = setTimeout(() => {
+          if (localStorage.getItem(sentPrefix + stage.key)) return;
+          localStorage.setItem(sentPrefix + stage.key, '1');
+          sendAppNotification(stage.title, {
+            body: stage.body,
+            id: stage.id,
+            category: stage.category,
+            uid,
+            targetPath: '/'
+          }).catch(() => {});
+        }, diffMs);
+        activeForegroundDrawTimers.push(timer);
+      } else {
+        // Já passou do horário hoje e ainda não foi disparado nesta data: guarda o estágio mais recente para catch-up único
+        catchUpStage = stage;
+      }
+    }
+
+    if (catchUpStage && !localStorage.getItem(sentPrefix + 'catchup')) {
+      const target = catchUpStage;
+      localStorage.setItem(sentPrefix + 'catchup', '1');
+      localStorage.setItem(sentPrefix + target.key, '1');
+      const timer = setTimeout(() => {
+        sendAppNotification(target.title, {
+          body: target.body,
+          id: target.id,
+          category: target.category,
+          uid,
+          targetPath: '/'
+        }).catch(() => {});
+      }, 1500);
+      activeForegroundDrawTimers.push(timer);
+    }
+  }
 }
 
 /**
@@ -1001,15 +1163,19 @@ export async function syncMissingGamesTwoHourReminders(
 ): Promise<void> {
   if (!Capacitor.isNativePlatform()) return;
 
+  const isMega = lotteryType === 'megasena';
+  const rangeMin = isMega ? 850000 : 800000;
+  const rangeMax = isMega ? 899999 : 849999;
+
   try {
     await ensureAndroidHighImportanceChannel();
 
-    // 1. Cancela agendamentos anteriores da faixa 800000..899999
+    // 1. Limpa apenas os agendamentos desta modalidade para não apagar a outra loteria
     try {
       const pending = await LocalNotifications.getPending();
       if (pending && pending.notifications.length > 0) {
         const idsToCancel = pending.notifications
-          .filter(n => n.id >= 800000 && n.id <= 899999)
+          .filter(n => n.id >= rangeMin && n.id <= rangeMax)
           .map(n => ({ id: n.id }));
         if (idsToCancel.length > 0) {
           await LocalNotifications.cancel({ notifications: idsToCancel });
@@ -1025,6 +1191,7 @@ export async function syncMissingGamesTwoHourReminders(
     const coveredSet = new Set(coveredDateStrings);
     const now = new Date();
     const hoursSlots = [8, 10, 12, 14, 16, 18, 20];
+    const lotLabel = isMega ? 'Mega-Sena' : 'Lotofácil';
 
     for (let dayOffset = 0; dayOffset <= 3; dayOffset++) {
       const targetDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset);
@@ -1037,13 +1204,13 @@ export async function syncMissingGamesTwoHourReminders(
       for (const hour of hoursSlots) {
         const alarmDate = new Date(targetDay.getFullYear(), targetDay.getMonth(), targetDay.getDate(), hour, 0, 0, 0);
         if (alarmDate.getTime() > now.getTime() + 30000) {
-          const notifId = 800000 + dayOffset * 100 + hour;
+          const notifId = rangeMin + dayOffset * 100 + hour;
           await scheduleNativeNotificationAt(
-            `⚠️ Lembrete: Jogos do Bolão Pendentes!`,
-            `Ainda não há apostas cadastradas para o sorteio de ${dayOffset === 0 ? 'hoje' : dayBR} (${dayBR}). Lembre-se de realizar e subir os jogos!`,
+            `⚠️ Lembrete (${lotLabel}): Jogos Pendentes!`,
+            `Ainda não há apostas cadastradas (${lotLabel}) para o sorteio de ${dayOffset === 0 ? 'hoje' : dayBR} (${dayBR}).`,
             alarmDate,
             notifId,
-            { missingGamesReminder: true }
+            { missingGamesReminder: true, lotteryType }
           );
         }
       }
@@ -1056,13 +1223,13 @@ export async function syncMissingGamesTwoHourReminders(
             relativeAlarm.getHours() >= 7 &&
             relativeAlarm.getHours() <= 21
           ) {
-            const relId = 850000 + step;
+            const relId = rangeMin + 40000 + step;
             await scheduleNativeNotificationAt(
-              `⚠️ Sem Jogos Cadastrados Hoje (${dayBR})!`,
-              `Lembrete a cada 2h: Precisa realizar e subir as apostas do bolão para o sorteio de hoje!`,
+              `⚠️ Sem Jogos (${lotLabel}) Hoje (${dayBR})!`,
+              `Lembrete a cada 2h: Precisa realizar e subir as apostas (${lotLabel}) para o sorteio de hoje!`,
               relativeAlarm,
               relId,
-              { missingGamesReminder: true }
+              { missingGamesReminder: true, lotteryType }
             );
           }
         }

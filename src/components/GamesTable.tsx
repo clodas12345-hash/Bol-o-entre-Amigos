@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { collection, onSnapshot, query, where, orderBy, limit, deleteDoc, doc, getDoc, getDocs, addDoc, setDoc, writeBatch, serverTimestamp } from 'firebase/firestore';
-import { db, isAIStudioPreview, isQuotaError } from '../lib/firebase';
-import { deletePreviewSandboxGames } from '../lib/previewSandbox';
+import { Capacitor } from '@capacitor/core';
+import { db, isQuotaError } from '../lib/firebase';
 import { useToast } from './NotificationManager';
 import { usePool } from '../lib/PoolContext';
 import { useResponsiveLayout, formatAnyDateBR, buildWhatsAppUrl } from '../lib/formatters';
@@ -353,12 +353,10 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
         isManual: true
       };
 
-      if (!isAIStudioPreview) {
-        await setDoc(doc(db, resultsCollection, String(contestNum)), {
-          ...formattedData,
-          updatedAt: new Date()
-        }, { merge: true });
-      }
+      await setDoc(doc(db, resultsCollection, String(contestNum)), {
+        ...formattedData,
+        updatedAt: new Date()
+      }, { merge: true });
       try {
         localStorage.setItem(
           isMegaSena ? 'bolao_cache_megasena_latest_result' : 'bolao_cache_latest_result',
@@ -528,12 +526,6 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     });
     setDeletingId(null);
 
-    if (isAIStudioPreview) {
-      deletePreviewSandboxGames(idsToDelete);
-      addToast('Aposta removida do Preview.', 'info');
-      return;
-    }
-
     try {
       const cached = localStorage.getItem('bolao_cache_games');
       if (cached) {
@@ -597,12 +589,6 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
       return next;
     });
 
-    if (isAIStudioPreview) {
-      deletePreviewSandboxGames(Array.from(idsToRemove));
-      addToast(`Todas as ${count} apostas do ${title} foram removidas do Preview.`, 'success');
-      return;
-    }
-
     // 3. Atualiza cache local imediatamente
     try {
       const cached = localStorage.getItem('bolao_cache_games');
@@ -650,12 +636,6 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     try {
       const archivedGames = games.filter(g => !isGameActiveOrToday(g) && g.id);
       if (archivedGames.length === 0) return;
-
-      if (isAIStudioPreview) {
-        deletePreviewSandboxGames(archivedGames.map((g: any) => String(g.id)));
-        addToast(`${archivedGames.length} apostas arquivadas foram removidas do Preview.`, 'success');
-        return;
-      }
 
       const BATCH_SIZE = 450;
       for (let i = 0; i < archivedGames.length; i += BATCH_SIZE) {
@@ -782,22 +762,45 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
   };
 
   // Deduplicação visual por concurso/data + dezenas (evita somar apostas repetidas entre pools diferentes)
-  // Mantém _duplicateIds para que a exclusão também remova cópias duplicadas no banco.
+  // Mantém _duplicateIds para que a exclusão também remova cópias duplicadas no banco, preservando o doc mais completo.
   const uniqueGames = useMemo(() => {
+    const scoreGameRichness = (item: any) => {
+      let s = 0;
+      if (item.receiptURL) s += 100;
+      if (item.resultPdfUrl) s += 50;
+      if (item.contestNumber) s += 20;
+      if (Number(item.prizeAmount || item.customPrize || item.prize || 0) > 0) s += 15;
+      if (item.poolId === '0DRBnlkx90Mmksh4fBiW' || item.poolId === 'rogpErtXy1dZNMrgN97X') s += 10;
+      return s;
+    };
+
     const map = new Map<string, any>();
     const result: any[] = [];
     games.forEach(g => {
       const cNum = extractContestNumber(g.contestNumber || g.contest);
       const dateInfo = getGameDateInfo(g);
-      const numbersKey = Array.isArray(g.numbers)
-        ? g.numbers.map((n: any) => Number(n)).sort((a: number, b: number) => a - b).join('-')
-        : '';
-      const gType = (g.lotteryType === 'megasena' || g.type === 'megasena' || g.poolId === 'default_megasena_pool') ? 'megasena' : 'lotofacil';
+      const rawNums = Array.isArray(g.numbers)
+        ? g.numbers.map((n: any) => Number(n)).filter((n: number) => !isNaN(n)).sort((a: number, b: number) => a - b)
+        : [];
+      const numbersKey = rawNums.join('-');
+      const gIsMega =
+        g.lotteryType === 'megasena' ||
+        g.type === 'megasena' ||
+        g.poolId === 'default_megasena_pool' ||
+        (rawNums.length > 0 && (rawNums.length <= 10 || rawNums.some(n => n > 25)));
+      const gType = gIsMega ? 'megasena' : 'lotofacil';
       const sig = numbersKey ? `${gType}::${cNum || dateInfo.dateStr}::${numbersKey}` : `id::${g.id}`;
       const existing = map.get(sig);
       if (existing) {
         if (g.id && !existing._duplicateIds.includes(String(g.id))) {
           existing._duplicateIds.push(String(g.id));
+        }
+        if (scoreGameRichness(g) > scoreGameRichness(existing)) {
+          const prevIds = existing._duplicateIds;
+          const idx = result.indexOf(existing);
+          const upgraded = { ...g, _duplicateIds: prevIds };
+          map.set(sig, upgraded);
+          if (idx >= 0) result[idx] = upgraded;
         }
         return;
       }
@@ -1245,7 +1248,6 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
 
   // Sincroniza datas bloqueadas extras (feriados/pausas) para que o pop-up use exatamente o calendário Caixa configurado
   useEffect(() => {
-    if (isAIStudioPreview) return;
     const ref = doc(db, 'system_config', 'draw_calendar_overrides');
     const unsub = onSnapshot(
       ref,
@@ -1357,9 +1359,9 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [lastBetInfo]);
 
-  // Exibe pop-up 1 dia antes de correr a última aposta (ou no dia da última aposta / sem apostas), exclusivo para Admin e Conselheiros (nunca no preview web)
+  // Exibe pop-up 1 dia antes de correr a última aposta (ou no dia da última aposta / sem apostas), exclusivo para Admin e Conselheiros no APK nativo
   const showLastBetReminderPopup =
-    !isAIStudioPreview &&
+    Capacitor.isNativePlatform() &&
     isAdminOrCounselor &&
     gamesReady &&
     !renewalPopupDismissed &&
@@ -1398,7 +1400,8 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
       if (!lastNotifiedMs || Date.now() - lastNotifiedMs >= twoHoursMs) {
         const todayBR = formatDateBR(now);
         sendAppNotification(`⚠️ Lembrete (2h): Realizar os Jogos do Bolão!`, {
-          body: `Hoje (${todayBR}) ainda não há jogos feitos no sistema. Lembre-se de realizar e subir as apostas do bolão!`
+          body: `Hoje (${todayBR}) ainda não há jogos feitos no sistema. Lembre-se de realizar e subir as apostas do bolão!`,
+          category: 'missing_games'
         });
         localStorage.setItem(STORAGE_KEY_2H, String(Date.now()));
       }
@@ -2144,7 +2147,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
             <span className="truncate">Histórico ({historyGames.length})</span>
             {isAdmin && (
               <span className={`text-[9px] font-black px-1.5 py-0.5 rounded-md ${gamesTab === 'history' ? 'bg-white/20 text-white' : 'bg-indigo-100 text-indigo-700'}`}>
-                NUVEM: {games.length}
+                NUVEM: {uniqueGames.length}
               </span>
             )}
           </button>
@@ -2152,7 +2155,7 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
 
         {gamesTab === 'history' ? (
           <GameHistory
-            games={games}
+            games={uniqueGames}
             savedResultsList={savedResultsList}
             members={members}
             isMegaSena={isMegaSena}

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { collection, addDoc, getDocs, query, where, serverTimestamp } from 'firebase/firestore';
-import { db, isNativeApk } from '../lib/firebase';
+import { db } from '../lib/firebase';
 import { useToast } from './NotificationManager';
 import { DEFAULT_PIX_CONFIG } from '../lib/pix';
 import { compressImage, getBase64Size } from '../lib/imageUtils';
@@ -109,8 +109,8 @@ export default function PublicReceiptUpload() {
         console.warn('Envio via API falhou, tentando fallback direto:', apiErr);
       }
 
-      // Fallback para Firestore direto se estiver rodando no APK nativo ou se API falhar
-      if (!savedSuccessfully && isNativeApk) {
+      // Fallback para Firestore direto se API falhar
+      if (!savedSuccessfully) {
         const now = new Date();
         const currentMonthStr = `${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
         const uploadPromise = addDoc(collection(db, 'pending_receipts'), {

@@ -1,7 +1,6 @@
 import { doc, writeBatch, updateDoc, serverTimestamp } from 'firebase/firestore';
-import { db, isAIStudioPreview } from './firebase';
+import { db } from './firebase';
 import { getBase64Size } from './imageUtils';
-import { updatePreviewSandboxGames } from './previewSandbox';
 
 export interface AnalyzedPdfItem {
   id: string;
@@ -314,40 +313,34 @@ export async function attachResultPdfToGames(
   }
 
   if (validUpdates.length > 0) {
-    if (isAIStudioPreview) {
-      updatePreviewSandboxGames(
-        validUpdates.map((u) => ({ id: u.gameId, patch: u.localCachePayload }))
-      );
-    } else {
-      const BATCH_LIMIT = 400;
-      for (let i = 0; i < validUpdates.length; i += BATCH_LIMIT) {
-        const slice = validUpdates.slice(i, i + BATCH_LIMIT);
-        if (slice.length === 1) {
-          await updateDoc(doc(db, 'games', slice[0].gameId), slice[0].payload);
-        } else {
-          const batch = writeBatch(db);
-          slice.forEach((u) => {
-            batch.update(doc(db, 'games', u.gameId), u.payload);
-          });
-          await batch.commit();
+    const BATCH_LIMIT = 400;
+    for (let i = 0; i < validUpdates.length; i += BATCH_LIMIT) {
+      const slice = validUpdates.slice(i, i + BATCH_LIMIT);
+      if (slice.length === 1) {
+        await updateDoc(doc(db, 'games', slice[0].gameId), slice[0].payload);
+      } else {
+        const batch = writeBatch(db);
+        slice.forEach((u) => {
+          batch.update(doc(db, 'games', u.gameId), u.payload);
+        });
+        await batch.commit();
+      }
+    }
+
+    // Atualiza cache local imediatamente
+    try {
+      const cached = localStorage.getItem('bolao_cache_games');
+      if (cached) {
+        const list = JSON.parse(cached);
+        if (Array.isArray(list)) {
+          const updateMap = new Map(validUpdates.map((u) => [u.gameId, u.localCachePayload]));
+          const updatedList = list.map((g: any) =>
+            updateMap.has(String(g.id)) ? { ...g, ...updateMap.get(String(g.id)) } : g
+          );
+          localStorage.setItem('bolao_cache_games', JSON.stringify(updatedList));
         }
       }
-
-      // Atualiza cache local do APK/navegador imediatamente
-      try {
-        const cached = localStorage.getItem('bolao_cache_games');
-        if (cached) {
-          const list = JSON.parse(cached);
-          if (Array.isArray(list)) {
-            const updateMap = new Map(validUpdates.map((u) => [u.gameId, u.localCachePayload]));
-            const updatedList = list.map((g: any) =>
-              updateMap.has(String(g.id)) ? { ...g, ...updateMap.get(String(g.id)) } : g
-            );
-            localStorage.setItem('bolao_cache_games', JSON.stringify(updatedList));
-          }
-        }
-      } catch {}
-    }
+    } catch {}
   }
 
   return {
@@ -366,11 +359,6 @@ export async function removeResultPdfFromGame(gameId: string): Promise<void> {
     resultPdfPrizeAmount: null,
     resultPdfAttachedAt: null
   };
-
-  if (isAIStudioPreview) {
-    updatePreviewSandboxGames([{ id: String(gameId), patch: emptyFields }]);
-    return;
-  }
 
   await updateDoc(doc(db, 'games', gameId), emptyFields);
 

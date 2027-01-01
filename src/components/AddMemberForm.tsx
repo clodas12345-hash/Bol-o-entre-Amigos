@@ -1,11 +1,10 @@
 import { useState } from 'react';
 import { collection, doc, setDoc, getDocs, serverTimestamp } from 'firebase/firestore';
-import { db, isNativeApk } from '../lib/firebase';
+import { db } from '../lib/firebase';
 import { useToast } from './NotificationManager';
 import { normalizeBrazilianPhoneDigits } from '../lib/formatters';
 import { phonesMatch, isPrincipalLotofacilPoolCheck } from '../lib/participantUtils';
 import { usePool } from '../lib/PoolContext';
-import { getPreviewSandboxMembers, setPreviewSandboxMembers } from '../lib/previewSandbox';
 import { Contacts } from '@capacitor-community/contacts';
 import { UserPlus, UserSearch } from 'lucide-react';
 
@@ -67,45 +66,6 @@ export default function AddMemberForm({ onMemberAdded }: { onMemberAdded: () => 
     const nowIso = new Date().toISOString();
 
     try {
-      if (!isNativeApk) {
-        const existing = getPreviewSandboxMembers();
-        if (normalizedPhone && existing.some((m: any) => m.rejected !== true && phonesMatch(m.phone, normalizedPhone))) {
-          addToast('Este telefone já está cadastrado!', 'error');
-          setIsSubmitting(false);
-          return;
-        }
-        const id = `preview_member_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        setPreviewSandboxMembers([
-          ...existing,
-          {
-            id,
-            uid: id,
-            displayName: displayName.trim(),
-            name: displayName.trim(),
-            phone: normalizedPhone,
-            quotas: isPrincipalLotofacil ? 1 : 0,
-            poolQuotas: { [activePoolId]: 1 },
-            poolPaymentStatus: {
-              [activePoolId]: { paymentStatus: 'Pendente', lastPaidMonth: '', updatedAt: nowIso }
-            },
-            paymentStatus: 'Pendente',
-            approved: true,
-            active: true,
-            status: 'ativo',
-            role: 'participant',
-            collectionName: 'members',
-            createdAt: nowIso,
-            updatedAt: nowIso
-          }
-        ]);
-        setDisplayName('');
-        setPhone('');
-        window.dispatchEvent(new Event('bolao-members-updated'));
-        onMemberAdded();
-        addToast('Participante adicionado com sucesso!', 'success');
-        return;
-      }
-
       // Verifica duplicidade nas duas coleções antes de cadastrar
       if (normalizedPhone) {
         const [uSnap, mSnap] = await Promise.all([

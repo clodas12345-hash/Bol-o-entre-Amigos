@@ -1,7 +1,6 @@
 import { useState, useEffect, useMemo } from 'react';
 import { collection, doc, onSnapshot, setDoc, writeBatch, serverTimestamp, Timestamp } from 'firebase/firestore';
-import { db, isQuotaError, isAIStudioPreview } from '../lib/firebase';
-import { addPreviewSandboxGames } from '../lib/previewSandbox';
+import { db, isQuotaError } from '../lib/firebase';
 import { usePool } from '../lib/PoolContext';
 import { useData } from '../lib/DataContext';
 import { useToast } from './NotificationManager';
@@ -165,7 +164,6 @@ export default function TenDayGamePlanner({
   const persistBlockedDates = async (nextMap: CustomBlockedDatesMap) => {
     setCustomBlockedDates(nextMap);
     saveStoredCustomBlockedDates(nextMap);
-    if (isAIStudioPreview) return;
     setIsSavingBlock(true);
     try {
       await setDoc(
@@ -330,7 +328,6 @@ export default function TenDayGamePlanner({
       const existingSigs = await getExistingSignatures(targetPoolId, lotteryType);
       const numbersKey = [...selectedNumbers].sort((a, b) => a - b).join('-');
       const batch = writeBatch(db);
-      const previewPayloads: any[] = [];
       let savedCount = 0;
       let duplicateCount = 0;
 
@@ -361,22 +358,14 @@ export default function TenDayGamePlanner({
           receiptURL: null,
           createdAt: serverTimestamp()
         };
-        if (isAIStudioPreview) {
-          previewPayloads.push(payload);
-        } else {
-          const docRef = doc(collection(db, 'games'));
-          batch.set(docRef, payload);
-        }
+        const docRef = doc(collection(db, 'games'));
+        batch.set(docRef, payload);
         savedCount++;
       }
 
       if (savedCount > 0) {
-        if (isAIStudioPreview) {
-          addPreviewSandboxGames(previewPayloads);
-        } else {
-          await batch.commit();
-          triggerNewContestNotification(targetBatchDays[0].contestNumber);
-        }
+        await batch.commit();
+        triggerNewContestNotification(targetBatchDays[0].contestNumber);
         addToast(
           duplicateCount > 0
             ? `${savedCount} concurso(s) cadastrado(s) e ${duplicateCount} duplicata(s) ignorada(s).`

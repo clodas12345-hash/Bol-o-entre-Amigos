@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { BrowserRouter, Routes, Route, Link, useNavigate, useLocation, Navigate } from 'react-router-dom';
 import { onAuthStateChanged, signOut, User, GoogleAuthProvider, signInWithPopup } from 'firebase/auth';
-import { auth, db, isNativeApk, isAIStudioPreview } from './lib/firebase';
+import { auth, db } from './lib/firebase';
 import { doc, getDoc, collection, getDocs, setDoc, updateDoc, query, where, deleteDoc, onSnapshot, orderBy, limit, addDoc, serverTimestamp } from 'firebase/firestore';
 
 import PaymentModal from './components/PaymentModal';
@@ -44,7 +44,8 @@ import CloudHistoryLimitBanner from './components/CloudHistoryLimitBanner';
 import ReceiptCleanupReminderBanner from './components/ReceiptCleanupReminderBanner';
 import { getAdjustedActiveContestInfo, formatDateBR } from './lib/drawCalendar';
 import { 
-  scheduleUpcomingDrawAlerts, 
+  scheduleAllUpcomingDrawAlerts,
+  syncTodayDrawForegroundAlerts,
   sendAppNotification, 
   canTriggerDailyChatNotification, 
   markDailyChatNotificationSent, 
@@ -60,7 +61,6 @@ import PoolSelector from './components/PoolSelector';
 import NotificationBell from './components/NotificationBell';
 import { PoolProvider, usePool } from './lib/PoolContext';
 import { DataProvider } from './lib/DataContext';
-import { clearPreviewSandboxGames } from './lib/previewSandbox';
 import { UploadProvider, useUpload } from './lib/UploadContext';
 import { PermissionsProvider, usePermissions } from './lib/PermissionsContext';
 import { PendingRequestsProvider, usePendingRequests } from './lib/PendingRequestsContext';
@@ -750,8 +750,25 @@ function Layout({ children, user, userData, isAdmin, onSignOut, onUpdateUserData
   }, [resultsCollection, latestResultCacheKey]);
 
   useEffect(() => {
-    scheduleUpcomingDrawAlerts(isMegaSena ? 'megasena' : 'lotofacil');
-  }, [isMegaSena]);
+    const syncAlerts = () => {
+      scheduleAllUpcomingDrawAlerts(user?.uid);
+      syncTodayDrawForegroundAlerts(user?.uid);
+    };
+    syncAlerts();
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncAlerts();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('bolao_app_resumed', syncAlerts);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('bolao_app_resumed', syncAlerts);
+    };
+  }, [user?.uid, isMegaSena]);
 
   useEffect(() => {
     const handleResultSynced = (e: any) => {
@@ -890,22 +907,6 @@ function Layout({ children, user, userData, isAdmin, onSignOut, onUpdateUserData
     <div
       className="h-dvh overflow-hidden flex flex-col bg-gray-50 text-gray-800 selection:bg-blue-600 selection:text-white"
     >
-      {isAIStudioPreview && (
-        <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white text-[11px] sm:text-xs font-semibold px-3 py-1.5 text-center shrink-0 flex items-center justify-center gap-2 flex-wrap z-50 border-b border-indigo-500/30 shadow-xs">
-          <span className="text-amber-400 font-bold">🧪 Modo Preview (Testes Locais):</span>
-          <span className="text-gray-200">Jogos, fotos e PDFs salvos localmente para teste sem alterar o banco oficial do APK.</span>
-          <button
-            type="button"
-            onClick={() => {
-              clearPreviewSandboxGames();
-              addToast('Jogos e comprovantes de teste limpos do Preview.', 'info');
-            }}
-            className="px-2 py-0.5 bg-white/10 hover:bg-white/20 border border-white/20 rounded-md text-[10px] font-bold text-amber-300 cursor-pointer transition"
-          >
-            Limpar Testes
-          </button>
-        </div>
-      )}
       {!hideHeader && (
         <header
           style={{ paddingTop: 'calc(var(--safe-top, 0px) + 0.25rem)' }}
@@ -1661,7 +1662,6 @@ export default function App() {
   useEffect(() => {
     const phoneUid = phoneUser?.sessionUser?.uid;
     if (!phoneUid) return;
-    if (!isNativeApk) return;
     if (phoneUid.startsWith('admin_phone_')) {
       return;
     }

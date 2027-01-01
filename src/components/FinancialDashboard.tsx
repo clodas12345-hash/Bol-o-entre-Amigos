@@ -1,6 +1,6 @@
 import { useState, useMemo, useEffect } from 'react';
 import { collection, onSnapshot, doc, updateDoc, addDoc, serverTimestamp, arrayUnion } from 'firebase/firestore';
-import { db, isNativeApk, auth } from '../lib/firebase';
+import { db, auth } from '../lib/firebase';
 import { calculateGamePrize, getCorrectGameCost } from '../lib/prizes';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Cell, Legend } from 'recharts';
 import { usePool } from '../lib/PoolContext';

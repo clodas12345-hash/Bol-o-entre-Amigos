@@ -1,8 +1,9 @@
-import { collection, addDoc, getDoc, getDocs, setDoc, updateDoc, doc, query, where, serverTimestamp } from 'firebase/firestore';
+import { collection, addDoc, getDoc, getDocs, setDoc, updateDoc, doc, query, where, limit, serverTimestamp } from 'firebase/firestore';
 import { db } from './firebase';
 import { sendAppNotification, notifyWinningPrize } from './notifications';
 import { calculateGamePrize } from './prizes';
 import { fetchLotteryResultDirectly, LotteryResultData } from './apiHelper';
+import { formatDateBR } from './drawCalendar';
 
 /**
  * Handles automatic notifications for a newly initiated contest.
@@ -90,14 +91,19 @@ export async function triggerResultNotification(
     }
 
     // 2. Check if already notified for this result to prevent double alerts (scoped by lotteryType)
+    const resultLocalKey = `bolao_result_notified_${lotteryType}_${contestNum}`;
+    const alreadyNotifiedResultLocal = Boolean(localStorage.getItem(resultLocalKey));
     const notifiedRef = doc(db, 'settings', lotteryType === 'megasena' ? 'notified_results_megasena' : 'notified_results');
-    const notifiedSnap = await getDoc(notifiedRef);
     let notifiedList: number[] = [];
-    
-    if (notifiedSnap.exists()) {
-      notifiedList = notifiedSnap.data().list || [];
+    try {
+      const notifiedSnap = await getDoc(notifiedRef);
+      if (notifiedSnap.exists()) {
+        notifiedList = notifiedSnap.data().list || [];
+      }
+    } catch {
+      // Se offline/preview, prossegue com trava local
     }
-    
+
     // Trava única por modalidade + concurso (impede colisão Lotofácil vs Mega-Sena)
     const prizeDocRef = doc(db, 'notifications', `prize_contest_${lotteryType}_${contestNum}`);
     const prizeNotifiedKey = `bolao_prize_notified_contest_${lotteryType}_${contestNum}`;
@@ -116,12 +122,13 @@ export async function triggerResultNotification(
       } catch {
         // se offline, prossegue apenas com a trava local
       }
-    } else if (notifiedList.includes(contestNum)) {
+    } else if (alreadyNotifiedResultLocal || notifiedList.includes(contestNum)) {
       return; // Already notified
     }
 
     // 3. Dispatch the auto notification to 'all' members
-    let title = '🎉 Resultado Oficial';
+    const lotLabel = lotteryType === 'megasena' ? 'Mega-Sena' : 'Lotofácil';
+    let title = `🎉 Resultado Oficial (${lotLabel} #${contestNum})`;
     let formattedMsg = resultPublishedTemplate.replace('{contest}', String(contestNum));
 
     if (winningCount > 0 && totalPrize > 0) {
@@ -152,31 +159,34 @@ export async function triggerResultNotification(
           createdAt: serverTimestamp()
         },
         { merge: true }
-      );
+      ).catch(() => {});
 
       // Native / Local Notification specifically for winning bets with prize details
       await notifyWinningPrize(contestNum, winningCount, totalPrize, highestHits);
-    } else if (!notifiedList.includes(contestNum)) {
+    } else if (!alreadyNotifiedResultLocal && !notifiedList.includes(contestNum)) {
+      localStorage.setItem(resultLocalKey, new Date().toISOString());
+
       await sendAppNotification(title, {
         body: formattedMsg,
-        id: contestNum + 500000,
+        id: contestNum + (lotteryType === 'megasena' ? 600000 : 500000),
         category: 'official_result'
       });
 
       await addDoc(collection(db, 'notifications'), {
         userId: 'all',
+        lotteryType,
         title,
         message: formattedMsg,
         type: 'prize',
         read: false,
         createdAt: serverTimestamp()
-      });
+      }).catch(() => {});
     }
 
     // 4. Update the notified results list
     if (!notifiedList.includes(contestNum)) {
       notifiedList.push(contestNum);
-      await setDoc(notifiedRef, { list: notifiedList }, { merge: true });
+      await setDoc(notifiedRef, { list: notifiedList }, { merge: true }).catch(() => {});
     }
     
     console.log(`[Auto Notification] Successfully triggered result published alert for #${contestNum}.`);
@@ -221,8 +231,42 @@ export async function checkAndNotifyWinningGamesForResult(
         const qGames = query(collection(db, 'games'), where('contestNumber', '==', contestNum));
         const snap = await getDocs(qGames);
         candidateGames = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+
+        // Fallback quando contestNumber foi salvo como string ou apenas no campo contest ("Concurso #...")
+        if (candidateGames.length === 0) {
+          const recentSnap = await getDocs(query(collection(db, 'games'), limit(150)));
+          candidateGames = recentSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+        }
       } catch {
         // fallback se offline
+      }
+    }
+
+    // Inclui também apostas de Bolões Especiais (Mega da Virada) vinculados ao concurso quando Mega-Sena
+    if (lotteryType === 'megasena') {
+      try {
+        const specialRaw = localStorage.getItem('bolao_special_pools_cache');
+        const specialPools: any[] = specialRaw ? JSON.parse(specialRaw) : [];
+        if (Array.isArray(specialPools)) {
+          for (const pool of specialPools) {
+            if (pool?.deleted === true) continue;
+            const pContest = Number(pool?.contestNumber);
+            if (pContest === contestNum && Array.isArray(pool?.bets)) {
+              for (const b of pool.bets) {
+                if (Array.isArray(b?.numbers)) {
+                  candidateGames.push({
+                    id: `sp_${pool.id}_${b.id}`,
+                    lotteryType: 'megasena',
+                    contestNumber: contestNum,
+                    numbers: b.numbers
+                  });
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore special pool cache errors
       }
     }
 
@@ -249,8 +293,6 @@ export async function checkAndNotifyWinningGamesForResult(
       return true;
     });
 
-    if (matchingGames.length === 0) return;
-
     let winningCount = 0;
     let totalPrize = 0;
     let highestHits = 0;
@@ -274,6 +316,12 @@ export async function checkAndNotifyWinningGamesForResult(
       const localKey = `bolao_prize_notified_contest_${lotteryType}_${contestNum}`;
       if (!localStorage.getItem(localKey)) {
         await triggerResultNotification(contestNum, winningCount, totalPrize, highestHits, lotteryType);
+      }
+    } else if (String(result.date || '').trim() === formatDateBR(new Date())) {
+      // Resultado oficial do sorteio de HOJE publicado sem premiação: ainda avisa participantes interessados
+      const localResKey = `bolao_result_notified_${lotteryType}_${contestNum}`;
+      if (!localStorage.getItem(localResKey)) {
+        await triggerResultNotification(contestNum, 0, 0, 0, lotteryType);
       }
     }
   } catch (err) {

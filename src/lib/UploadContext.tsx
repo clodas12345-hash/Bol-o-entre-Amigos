@@ -1,8 +1,7 @@
 import React, { createContext, useContext, useState, useCallback, useRef, useMemo } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { collection, getDocs, query, where, serverTimestamp, Timestamp, orderBy, limit, doc, writeBatch } from 'firebase/firestore';
-import { db, isQuotaError, isAIStudioPreview } from './firebase';
-import { addPreviewSandboxGames, getPreviewSandboxGames } from './previewSandbox';
+import { db, isQuotaError } from './firebase';
 import { useToast } from '../components/NotificationManager';
 import { usePool } from './PoolContext';
 import { LOTOFACIL_PRICES, MEGASENA_PRICES } from './prizes';
@@ -318,14 +317,13 @@ export const getExistingSignatures = async (
   const filterDoc = (data: any) => {
     const docType: 'lotofacil' | 'megasena' = (data.lotteryType === 'megasena' || data.type === 'megasena') ? 'megasena' : 'lotofacil';
     if (lotteryType && docType !== lotteryType) return false;
-    if (poolId && data.poolId && data.poolId !== poolId) return false;
-    if (poolId && !data.poolId && lotteryType === 'megasena') return false;
+    const isSpecialPool = Boolean(poolId && poolId.startsWith('special_'));
+    const isDocSpecialPool = Boolean(data.poolId && String(data.poolId).startsWith('special_'));
+    if (isSpecialPool || isDocSpecialPool) {
+      return data.poolId === poolId;
+    }
     return true;
   };
-  if (isAIStudioPreview) {
-    const sandboxGames = getPreviewSandboxGames().filter(filterDoc);
-    return extractSignaturesAndRecentHashes(sandboxGames.map((g) => ({ data: () => g }))).signatures;
-  }
   try {
     const q = query(collection(db, 'games'), limit(10000));
     const snap = await withTimeout(getDocs(q), FIRESTORE_READ_TIMEOUT_MS, 'leitura de assinaturas');
@@ -461,23 +459,13 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
     const filterDoc = (data: any) => {
       const docType: 'lotofacil' | 'megasena' = (data.lotteryType === 'megasena' || data.type === 'megasena') ? 'megasena' : 'lotofacil';
       if (docType !== lotteryType) return false;
-      if (poolId && data.poolId && data.poolId !== poolId) return false;
-      if (poolId && !data.poolId && lotteryType === 'megasena') return false;
+      const isSpecialPool = Boolean(poolId && poolId.startsWith('special_'));
+      const isDocSpecialPool = Boolean(data.poolId && String(data.poolId).startsWith('special_'));
+      if (isSpecialPool || isDocSpecialPool) {
+        return data.poolId === poolId;
+      }
       return true;
     };
-
-    if (isAIStudioPreview) {
-      const sandboxGames = getPreviewSandboxGames();
-      const { signatures, recentHashes } = extractSignaturesAndRecentHashes(
-        sandboxGames.filter(filterDoc).map((g) => ({ data: () => g }))
-      );
-      const { recentHashes: allHashes } = extractSignaturesAndRecentHashes(
-        sandboxGames.map((g) => ({ data: () => g }))
-      );
-      syncProcessedStoreFromRecords([...recentHashes, ...allHashes]);
-      signaturesCacheRef.current.set(cacheKey, signatures);
-      return signatures;
-    }
 
     try {
       const q = query(collection(db, 'games'), limit(10000));
@@ -832,16 +820,19 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       let duplicateCount = 0;
       let batch = writeBatch(db);
       let batchCount = 0;
-      const previewGamesPayloads: any[] = [];
       const newSigsToAdd: string[] = [];
 
-      const isTeim = typeof data.isTeimosinha === 'boolean'
+      const rawIsTeim = typeof data.isTeimosinha === 'boolean'
         ? data.isTeimosinha
         : (isTeimosinha === true || isTeimosinha === 'true' || Number(isTeimosinha) === 1);
 
-      const teimCount = typeof data.isTeimosinha === 'boolean'
+      const rawTeimCount = typeof data.isTeimosinha === 'boolean'
         ? (data.isTeimosinha ? (Number(data.teimosinhaCount) || 1) : 1)
         : (teimosinhaCount && Number(teimosinhaCount) > 0 ? Number(teimosinhaCount) : 1);
+
+      const validTeimosinhaCounts = isMegaSena ? [2, 3, 4, 6, 8, 9, 12] : [2, 3, 4, 6, 8, 9, 12, 18, 24];
+      const isTeim = Boolean(rawIsTeim && Number.isInteger(rawTeimCount) && validTeimosinhaCounts.includes(rawTeimCount));
+      const teimCount = isTeim ? rawTeimCount : 1;
 
       for (let i = 0; i < validGames.length; i++) {
         const gameNums = validGames[i];
@@ -883,17 +874,13 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
                 createdAt: serverTimestamp(),
               };
 
-              if (isAIStudioPreview) {
-                previewGamesPayloads.push(payload);
-              } else {
-                const newGameRef = doc(collection(db, 'games'));
-                batch.set(newGameRef, payload);
-                batchCount++;
-                if (batchCount >= 450) {
-                  await withTimeout(batch.commit(), FIRESTORE_WRITE_TIMEOUT_MS, 'gravação de apostas no Firestore');
-                  batch = writeBatch(db);
-                  batchCount = 0;
-                }
+              const newGameRef = doc(collection(db, 'games'));
+              batch.set(newGameRef, payload);
+              batchCount++;
+              if (batchCount >= 450) {
+                await withTimeout(batch.commit(), FIRESTORE_WRITE_TIMEOUT_MS, 'gravação de apostas no Firestore');
+                batch = writeBatch(db);
+                batchCount = 0;
               }
 
               savedCount++;
@@ -930,17 +917,13 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
               createdAt: serverTimestamp(),
             };
 
-            if (isAIStudioPreview) {
-              previewGamesPayloads.push(payload);
-            } else {
-              const newGameRef = doc(collection(db, 'games'));
-              batch.set(newGameRef, payload);
-              batchCount++;
-              if (batchCount >= 450) {
-                await withTimeout(batch.commit(), FIRESTORE_WRITE_TIMEOUT_MS, 'gravação de apostas no Firestore');
-                batch = writeBatch(db);
-                batchCount = 0;
-              }
+            const newGameRef = doc(collection(db, 'games'));
+            batch.set(newGameRef, payload);
+            batchCount++;
+            if (batchCount >= 450) {
+              await withTimeout(batch.commit(), FIRESTORE_WRITE_TIMEOUT_MS, 'gravação de apostas no Firestore');
+              batch = writeBatch(db);
+              batchCount = 0;
             }
 
             savedCount++;
@@ -950,11 +933,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      if (isAIStudioPreview) {
-        if (previewGamesPayloads.length > 0) {
-          addPreviewSandboxGames(previewGamesPayloads);
-        }
-      } else if (batchCount > 0) {
+      if (batchCount > 0) {
         await withTimeout(batch.commit(), FIRESTORE_WRITE_TIMEOUT_MS, 'gravação de apostas no Firestore');
       }
 
@@ -974,24 +953,22 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       });
 
       let hitsSummary = '';
-      if (!isAIStudioPreview) {
-        try {
-          const resultsCol = isMegaSena ? 'megasena_results' : 'lotofacil_results';
-          const qResults = query(collection(db, resultsCol), orderBy('contest', 'desc'), limit(1));
-          const resSnap = await withTimeout(getDocs(qResults), 8000, 'consulta do último resultado');
-          if (!resSnap.empty) {
-            const official = resSnap.docs[0].data();
-            const drawn = Array.isArray(official.numbers) ? official.numbers.map(Number) : [];
-            if (drawn.length > 0) {
-              const firstGameHits = validGames[0].filter((n: number) => drawn.includes(n)).length;
-              hitsSummary = validGames.length === 1
-                ? ` (${firstGameHits} acertos no Concurso ${official.contest})`
-                : ` (${validGames.length} jogos conferidos)`;
-            }
+      try {
+        const resultsCol = isMegaSena ? 'megasena_results' : 'lotofacil_results';
+        const qResults = query(collection(db, resultsCol), orderBy('contest', 'desc'), limit(1));
+        const resSnap = await withTimeout(getDocs(qResults), 8000, 'consulta do último resultado');
+        if (!resSnap.empty) {
+          const official = resSnap.docs[0].data();
+          const drawn = Array.isArray(official.numbers) ? official.numbers.map(Number) : [];
+          if (drawn.length > 0) {
+            const firstGameHits = validGames[0].filter((n: number) => drawn.includes(n)).length;
+            hitsSummary = validGames.length === 1
+              ? ` (${firstGameHits} acertos no Concurso ${official.contest})`
+              : ` (${validGames.length} jogos conferidos)`;
           }
-        } catch (e) {
-          console.warn('[UploadQueue] Could not fetch results for immediate comparison:', e);
         }
+      } catch (e) {
+        console.warn('[UploadQueue] Could not fetch results for immediate comparison:', e);
       }
 
       let finalMessage = '';

@@ -957,7 +957,7 @@ REGRAS CRÍTICAS:
    - Extraia TODOS os jogos visíveis na imagem como arrays separados dentro de "games" (se houver 2 jogos, retorne os 2; se houver 3, retorne os 3; etc.).
    - Concurso: capture o número após "Conc." (ex: "Conc. 3800" -> "3800").
    - Data: capture a data informada (ex: "08/10/2026" -> "2026-10-08").
-   - Teimosinha: se contiver "12 Teimosinhas" ou similar, retorne isTeimosinha: true e teimosinhaCount: 12.
+   - Teimosinha: SOMENTE se aparecer explicitamente a palavra "Teimosinha" ou "concursos consecutivos" acompanhada de uma quantidade válida (ex: 3, 6, 9, 12, 18 ou 24 na Lotofácil; 2, 3, 4, 6, 8, 9 ou 12 na Mega-Sena). NUNCA confunda "mega-sena 30 anos", "30 anos", selo comemorativo, valores em reais (ex: "R$ 30,00") ou quantidade de jogos com Teimosinha! Na dúvida, retorne isTeimosinha: false e teimosinhaCount: 1.
 2. BILHETES FÍSICOS DA LOTÉRICA:
    - Extraia todas as dezenas assinaladas ou impressas de cada jogo (Jogo A, Jogo B, etc.).
 3. Na Lotofácil, cada aposta tem 15 dezenas (entre 01 e 25), ordenadas crescentemente.
@@ -1018,8 +1018,20 @@ REGRAS CRÍTICAS:
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .trim();
 
+    const sanitizeOcrTeimosinha = (payload: any) => {
+      if (!payload || typeof payload !== 'object') return payload;
+      const gamesArr = Array.isArray(payload.games) ? payload.games : [];
+      const looksMega = gamesArr.some((g: any) => Array.isArray(g) && (g.length <= 10 || g.some((n: any) => Number(n) > 25)));
+      const validCounts = looksMega ? [2, 3, 4, 6, 8, 9, 12] : [2, 3, 4, 6, 8, 9, 12, 18, 24];
+      const count = Number(payload.teimosinhaCount || 1);
+      if (!payload.isTeimosinha || !Number.isInteger(count) || !validCounts.includes(count)) {
+        return { ...payload, isTeimosinha: false, teimosinhaCount: 1 };
+      }
+      return { ...payload, isTeimosinha: true, teimosinhaCount: count };
+    };
+
     try {
-      const parsed = JSON.parse(cleanJson);
+      const parsed = sanitizeOcrTeimosinha(JSON.parse(cleanJson));
       res.json(parsed);
     } catch (parseErr) {
       console.warn('Failed to parse cleanJson, trying fallback:', parseErr);
@@ -1041,14 +1053,14 @@ REGRAS CRÍTICAS:
           const dateMatch = stripped.match(/"date"\s*:\s*"(\d{4}-\d{2}-\d{2})"/);
           const teimMatch = stripped.match(/"isTeimosinha"\s*:\s*(true|false)/i);
           const teimCountMatch = stripped.match(/"teimosinhaCount"\s*:\s*(\d+)/i);
-          return res.json({
+          return res.json(sanitizeOcrTeimosinha({
             success: true,
             date: dateMatch ? dateMatch[1] : null,
             contest: contestMatch ? contestMatch[1] : "",
             isTeimosinha: teimMatch ? teimMatch[1].toLowerCase() === 'true' : false,
             teimosinhaCount: teimCountMatch ? Number(teimCountMatch[1]) : 1,
             games
-          });
+          }));
         }
       }
       throw parseErr;
@@ -1130,7 +1142,7 @@ REGRAS CRÍTICAS:
 1. Cada jogo da Mega-Sena possui entre 6 e 20 dezenas entre 01 e 60, ordenadas crescentemente.
 2. Concurso: capture o número após "Conc." ou "Concurso" (ex: "Conc. 2800" -> "2800").
 3. Data: capture a data informada (ex: "08/10/2026" -> "2026-10-08").
-4. Teimosinha: se contiver teimosinhas, retorne isTeimosinha: true e teimosinhaCount.
+4. Teimosinha: SOMENTE se aparecer explicitamente a palavra "Teimosinha" ou "concursos consecutivos" acompanhada de uma quantidade válida da Mega-Sena (2, 3, 4, 6, 8, 9 ou 12). NUNCA confunda "mega-sena 30 anos", "30 anos", selo comemorativo, valores em reais ou quantidade de apostas com Teimosinha! Na dúvida, retorne isTeimosinha: false e teimosinhaCount: 1.
 5. Retorne estritamente o JSON válido sem texto adicional.`;
 
     const response = await generateWithFallback({
@@ -1186,8 +1198,18 @@ REGRAS CRÍTICAS:
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .trim();
 
+    const sanitizeMegaTeimosinha = (payload: any) => {
+      if (!payload || typeof payload !== 'object') return payload;
+      const validMegaCounts = [2, 3, 4, 6, 8, 9, 12];
+      const count = Number(payload.teimosinhaCount || 1);
+      if (!payload.isTeimosinha || !Number.isInteger(count) || !validMegaCounts.includes(count)) {
+        return { ...payload, isTeimosinha: false, teimosinhaCount: 1 };
+      }
+      return { ...payload, isTeimosinha: true, teimosinhaCount: count };
+    };
+
     try {
-      const parsed = JSON.parse(cleanJson);
+      const parsed = sanitizeMegaTeimosinha(JSON.parse(cleanJson));
       res.json(parsed);
     } catch (parseErr) {
       console.warn('Failed to parse Mega-Sena cleanJson, trying fallback:', parseErr);
@@ -1207,14 +1229,14 @@ REGRAS CRÍTICAS:
           const dateMatch = stripped.match(/"date"\s*:\s*"(\d{4}-\d{2}-\d{2})"/);
           const teimMatch = stripped.match(/"isTeimosinha"\s*:\s*(true|false)/i);
           const teimCountMatch = stripped.match(/"teimosinhaCount"\s*:\s*(\d+)/i);
-          return res.json({
+          return res.json(sanitizeMegaTeimosinha({
             success: true,
             date: dateMatch ? dateMatch[1] : null,
             contest: contestMatch ? contestMatch[1] : "",
             isTeimosinha: teimMatch ? teimMatch[1].toLowerCase() === 'true' : false,
             teimosinhaCount: teimCountMatch ? Number(teimCountMatch[1]) : 1,
             games
-          });
+          }));
         }
       }
       throw parseErr;
