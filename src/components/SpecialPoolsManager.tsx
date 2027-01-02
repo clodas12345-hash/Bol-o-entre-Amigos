@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Sparkles,
   Plus,
+  Minus,
   Upload,
   Loader2,
   Users,
@@ -24,6 +25,8 @@ import {
 } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { Contacts } from '@capacitor-community/contacts';
+import { doc, getDoc } from 'firebase/firestore';
+import { db, isPreviewDbDisconnected } from '../lib/firebase';
 import { useData } from '../lib/DataContext';
 import { usePermissions } from '../lib/PermissionsContext';
 import { useToast } from './NotificationManager';
@@ -50,6 +53,7 @@ import {
   SpecialPool,
   SpecialPoolParticipant,
   SpecialPoolBet,
+  SpecialPoolOfficialResult,
   subscribeSpecialPools,
   createSpecialPool,
   updateSpecialPool,
@@ -126,6 +130,7 @@ export default function SpecialPoolsManager() {
   const [selectedAgendaMap, setSelectedAgendaMap] = useState<Record<string, string>>({});
   const [agendaDefaultQuotas, setAgendaDefaultQuotas] = useState<string>('1');
   const [isSavingAgendaBatch, setIsSavingAgendaBatch] = useState(false);
+  const [updatingQuotaParticipantId, setUpdatingQuotaParticipantId] = useState<string | null>(null);
 
   // Editar pagamento/cotas de participante
   const [editingParticipant, setEditingParticipant] = useState<SpecialPoolParticipant | null>(null);
@@ -159,6 +164,14 @@ export default function SpecialPoolsManager() {
   const [resPrize6, setResPrize6] = useState('');
   const [isFetchingResult, setIsFetchingResult] = useState(false);
 
+  // Resultados oficiais já sorteados em megasena_results (leitura única por concurso)
+  const [detectedResults, setDetectedResults] = useState<Record<number, SpecialPoolOfficialResult>>({});
+  const checkedContestsRef = useRef<Set<number>>(new Set());
+
+  // Limpa o campo de busca quando o usuário volta a clicar nele após selecionar ou sair do campo
+  const clearAgendaOnTapRef = useRef(false);
+  const clearAnnualOnTapRef = useRef(false);
+
   // Confirmação de exclusão / encerramento
   const [confirmDialog, setConfirmDialog] = useState<{ title: string; message: string; onConfirm: () => Promise<void> } | null>(null);
 
@@ -173,10 +186,67 @@ export default function SpecialPoolsManager() {
     return () => unsub();
   }, []);
 
+  useEffect(() => {
+    if (isPreviewDbDisconnected || pools.length === 0) return;
+    const contestsToCheck = Array.from(
+      new Set(
+        pools
+          .filter(p => !p.officialResult && Number(p.contestNumber) > 0)
+          .map(p => Number(p.contestNumber))
+          .filter(c => !checkedContestsRef.current.has(c))
+      )
+    );
+    if (contestsToCheck.length === 0) return;
+
+    let cancelled = false;
+    contestsToCheck.forEach(c => checkedContestsRef.current.add(c));
+
+    void (async () => {
+      const found: Record<number, SpecialPoolOfficialResult> = {};
+      await Promise.all(
+        contestsToCheck.map(async (contest) => {
+          try {
+            const snap = await getDoc(doc(db, 'megasena_results', String(contest)));
+            if (!snap.exists()) return;
+            const d = snap.data() as any;
+            const nums = Array.isArray(d?.numbers)
+              ? d.numbers.map((n: any) => Number(n)).filter((n: number) => Number.isInteger(n) && n >= 1 && n <= 60).sort((a: number, b: number) => a - b)
+              : [];
+            if (nums.length !== 6) return;
+            found[contest] = {
+              contest: Number(d.contest) || contest,
+              drawnNumbers: nums,
+              prize4Amount: Number(d.prize4Amount) || 0,
+              prize5Amount: Number(d.prize5Amount) || 0,
+              prize6Amount: Number(d.prize6Amount) || 0,
+              checkedAt: new Date().toISOString()
+            };
+          } catch (err) {
+            console.warn(`[SpecialPools] Falha ao consultar resultado #${contest}:`, err);
+          }
+        })
+      );
+      if (!cancelled && Object.keys(found).length > 0) {
+        setDetectedResults(prev => ({ ...prev, ...found }));
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pools]);
+
   const activePool = useMemo(
     () => pools.find(p => p.id === selectedPoolId) || null,
     [pools, selectedPoolId]
   );
+
+  const activeEffectivePool = useMemo(() => {
+    if (!activePool) return null;
+    if (activePool.officialResult) return activePool;
+    const detected = activePool.contestNumber ? detectedResults[Number(activePool.contestNumber)] : undefined;
+    return detected ? { ...activePool, officialResult: detected } : activePool;
+  }, [activePool, detectedResults]);
 
   const summary = useMemo(
     () => (activePool ? computeSpecialPoolSummary(activePool) : null),
@@ -184,7 +254,17 @@ export default function SpecialPoolsManager() {
   );
 
   const evaluation = useMemo(
-    () => (activePool ? evaluateSpecialPoolResults(activePool) : null),
+    () => (activeEffectivePool ? evaluateSpecialPoolResults(activeEffectivePool) : null),
+    [activeEffectivePool]
+  );
+
+  const sortedParticipants = useMemo(
+    () =>
+      activePool
+        ? [...activePool.participants].sort((a, b) =>
+            (a.displayName || '').localeCompare(b.displayName || '', 'pt-BR', { sensitivity: 'base' })
+          )
+        : [],
     [activePool]
   );
 
@@ -192,18 +272,21 @@ export default function SpecialPoolsManager() {
     () =>
       annualMembers
         .filter(m => m.approved !== false && m.rejected !== true && m.active !== false && m.status !== 'inativo' && m.status !== 'recusado')
-        .sort((a, b) => (a.displayName || '').localeCompare(b.displayName || '', 'pt-BR')),
+        .sort((a, b) => (a.displayName || '').localeCompare(b.displayName || '', 'pt-BR', { sensitivity: 'base' })),
     [annualMembers]
   );
 
   useEffect(() => {
     if (!activePool) return;
-    setResContest(activePool.officialResult?.contest ? String(activePool.officialResult.contest) : (activePool.contestNumber ? String(activePool.contestNumber) : ''));
-    setResDrawnText(activePool.officialResult?.drawnNumbers?.map(formatDezena).join(' ') || '');
-    setResPrize4(activePool.officialResult?.prize4Amount ? String(activePool.officialResult.prize4Amount) : '');
-    setResPrize5(activePool.officialResult?.prize5Amount ? String(activePool.officialResult.prize5Amount) : '');
-    setResPrize6(activePool.officialResult?.prize6Amount ? String(activePool.officialResult.prize6Amount) : '');
-  }, [activePool?.id]);
+    const effective =
+      activePool.officialResult ||
+      (activePool.contestNumber ? detectedResults[Number(activePool.contestNumber)] : undefined);
+    setResContest(effective?.contest ? String(effective.contest) : (activePool.contestNumber ? String(activePool.contestNumber) : ''));
+    setResDrawnText(effective?.drawnNumbers?.map(formatDezena).join(' ') || '');
+    setResPrize4(effective?.prize4Amount ? String(effective.prize4Amount) : '');
+    setResPrize5(effective?.prize5Amount ? String(effective.prize5Amount) : '');
+    setResPrize6(effective?.prize6Amount ? String(effective.prize6Amount) : '');
+  }, [activePool?.id, detectedResults]);
 
   const isClosed = activePool?.status === 'closed';
 
@@ -521,6 +604,42 @@ export default function SpecialPoolsManager() {
     } catch (err) {
       console.error(err);
       addToast('Erro ao atualizar participante.', 'error');
+    }
+  };
+
+  const handleAdjustParticipantQuotas = async (p: SpecialPoolParticipant, delta: number) => {
+    if (!activePool || isClosed || updatingQuotaParticipantId) return;
+    const currentQuotas = Math.max(1, Number(p.quotas) || 1);
+    const nextQuotas = Math.max(1, currentQuotas + delta);
+    if (nextQuotas === currentQuotas) return;
+
+    const currentFin = computeParticipantFinancials(p, activePool.quotaValue);
+    const nextDue = nextQuotas * activePool.quotaValue;
+    // Se já estava quitado (padrão do bolão especial), acompanha o valor total pago automaticamente
+    const nextPaid = currentFin.status === 'Pago' ? nextDue : Math.max(0, Number(p.amountPaid) || 0);
+    const nextStatus: 'Pago' | 'Parcial' | 'Pendente' =
+      nextPaid >= nextDue && nextDue > 0 ? 'Pago' : nextPaid > 0 ? 'Parcial' : 'Pendente';
+
+    const updatedList = activePool.participants.map(item =>
+      item.id === p.id
+        ? {
+            ...item,
+            quotas: nextQuotas,
+            amountPaid: nextPaid,
+            paymentStatus: nextStatus,
+            paidAt: nextPaid > 0 ? (item.paidAt || new Date().toISOString()) : null
+          }
+        : item
+    );
+
+    setUpdatingQuotaParticipantId(p.id);
+    try {
+      await updateSpecialPool(activePool.id, { participants: updatedList });
+      addToast(`${p.displayName}: ${nextQuotas} cota(s) (${formatBRL(nextDue)})`, 'success');
+    } catch {
+      addToast('Erro ao atualizar cotas.', 'error');
+    } finally {
+      setUpdatingQuotaParticipantId(null);
     }
   };
 
@@ -1114,7 +1233,7 @@ export default function SpecialPoolsManager() {
               </div>
             ) : (
               <div className="space-y-2.5">
-                {activePool.participants.map(p => {
+                {sortedParticipants.map(p => {
                   const fin = computeParticipantFinancials(p, activePool.quotaValue);
                   const prize = evaluation.participantPrizes.get(p.id) || 0;
                   const waUrl = p.phone
@@ -1159,6 +1278,33 @@ export default function SpecialPoolsManager() {
                       </div>
 
                       <div className="flex items-center gap-1.5 flex-wrap">
+                        {canManage && !isClosed && (
+                          <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 overflow-hidden mr-0.5">
+                            <button
+                              type="button"
+                              disabled={fin.quotas <= 1 || updatingQuotaParticipantId === p.id}
+                              onClick={() => handleAdjustParticipantQuotas(p, -1)}
+                              className="w-8 h-8 flex items-center justify-center text-slate-700 hover:bg-slate-200 disabled:opacity-35 cursor-pointer transition"
+                              title="Diminuir 1 cota"
+                              aria-label={`Diminuir cota de ${p.displayName}`}
+                            >
+                              <Minus size={14} />
+                            </button>
+                            <span className="px-2 min-w-[2.25rem] text-center text-xs font-black text-slate-900 tabular-nums select-none">
+                              {updatingQuotaParticipantId === p.id ? '…' : `${fin.quotas}c`}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={updatingQuotaParticipantId === p.id}
+                              onClick={() => handleAdjustParticipantQuotas(p, 1)}
+                              className="w-8 h-8 flex items-center justify-center text-emerald-700 hover:bg-emerald-100 disabled:opacity-35 cursor-pointer transition"
+                              title="Aumentar 1 cota"
+                              aria-label={`Aumentar cota de ${p.displayName}`}
+                            >
+                              <Plus size={14} />
+                            </button>
+                          </div>
+                        )}
                         {waUrl && (
                           <a
                             href={waUrl}
@@ -1421,7 +1567,7 @@ export default function SpecialPoolsManager() {
                 <div className="bg-purple-50 border border-purple-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs text-purple-900">
                     <strong>Dezenas Sorteadas:</strong>{' '}
-                    <span className="font-mono font-black">{activePool.officialResult?.drawnNumbers.map(formatDezena).join(' - ')}</span>
+                    <span className="font-mono font-black">{activeEffectivePool?.officialResult?.drawnNumbers.map(formatDezena).join(' - ')}</span>
                   </div>
                   <div className="text-sm font-black text-purple-900">
                     Prêmio Total: {formatBRL(evaluation.totalPrize)}
@@ -1462,7 +1608,7 @@ export default function SpecialPoolsManager() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {activePool.participants.map(p => {
+                  {sortedParticipants.map(p => {
                     const fin = computeParticipantFinancials(p, activePool.quotaValue);
                     const prize = evaluation.participantPrizes.get(p.id) || 0;
                     return (
@@ -1595,7 +1741,25 @@ export default function SpecialPoolsManager() {
                           type="text"
                           placeholder="Buscar membro por nome ou telefone..."
                           value={annualSearch}
-                          onChange={e => setAnnualSearch(e.target.value)}
+                          onChange={e => {
+                            clearAnnualOnTapRef.current = false;
+                            setAnnualSearch(e.target.value);
+                          }}
+                          onBlur={() => {
+                            if (annualSearch) clearAnnualOnTapRef.current = true;
+                          }}
+                          onFocus={() => {
+                            if (annualSearch && clearAnnualOnTapRef.current) {
+                              setAnnualSearch('');
+                              clearAnnualOnTapRef.current = false;
+                            }
+                          }}
+                          onClick={() => {
+                            if (annualSearch && clearAnnualOnTapRef.current) {
+                              setAnnualSearch('');
+                              clearAnnualOnTapRef.current = false;
+                            }
+                          }}
                           className="w-full border border-slate-300 rounded-xl pl-8 pr-3 py-2 text-xs"
                         />
                       </div>
@@ -1773,7 +1937,25 @@ export default function SpecialPoolsManager() {
                     type="text"
                     placeholder="Buscar nome ou telefone na agenda..."
                     value={agendaSearch}
-                    onChange={e => setAgendaSearch(e.target.value)}
+                    onChange={e => {
+                      clearAgendaOnTapRef.current = false;
+                      setAgendaSearch(e.target.value);
+                    }}
+                    onBlur={() => {
+                      if (agendaSearch) clearAgendaOnTapRef.current = true;
+                    }}
+                    onFocus={() => {
+                      if (agendaSearch && clearAgendaOnTapRef.current) {
+                        setAgendaSearch('');
+                        clearAgendaOnTapRef.current = false;
+                      }
+                    }}
+                    onClick={() => {
+                      if (agendaSearch && clearAgendaOnTapRef.current) {
+                        setAgendaSearch('');
+                        clearAgendaOnTapRef.current = false;
+                      }
+                    }}
                     className="w-full border border-slate-300 rounded-xl pl-8 pr-3 py-2 text-xs"
                   />
                 </div>
@@ -2004,7 +2186,7 @@ export default function SpecialPoolsManager() {
                       </div>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto border border-slate-200 rounded-xl p-2">
-                      {activePool.participants.map(p => {
+                      {sortedParticipants.map(p => {
                         const checked = betParticipantIds.includes(p.id);
                         return (
                           <label key={p.id} className="flex items-center gap-2 text-xs p-1.5 rounded-lg hover:bg-slate-50 cursor-pointer">
@@ -2208,7 +2390,7 @@ export default function SpecialPoolsManager() {
                       </div>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-36 overflow-y-auto border border-slate-200 rounded-xl p-2">
-                      {activePool.participants.map(p => {
+                      {sortedParticipants.map(p => {
                         const checked = uploadParticipantIds.includes(p.id);
                         return (
                           <label key={p.id} className="flex items-center gap-2 text-xs p-1.5 rounded-lg hover:bg-slate-50 cursor-pointer">
@@ -2327,7 +2509,12 @@ export default function SpecialPoolsManager() {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
           {pools.map(pool => {
             const s = computeSpecialPoolSummary(pool);
-            const ev = evaluateSpecialPoolResults(pool);
+            const detected = !pool.officialResult && pool.contestNumber
+              ? detectedResults[Number(pool.contestNumber)]
+              : undefined;
+            const effectivePool = detected ? { ...pool, officialResult: detected } : pool;
+            const ev = evaluateSpecialPoolResults(effectivePool);
+            const hasDeficit = s.balanceAfterBets < -0.009;
             return (
               <div
                 key={pool.id}
@@ -2348,7 +2535,10 @@ export default function SpecialPoolsManager() {
                       </span>
                     </div>
                     <div className="text-[11px] text-slate-500 mt-0.5">
-                      Ano {pool.year} • Cota {formatBRL(pool.quotaValue)} • <span className="font-mono">{pool.poolId}</span>
+                      Ano {pool.year}
+                      {pool.contestNumber ? ` • Concurso #${pool.contestNumber}` : ''}
+                      {` • Cota ${formatBRL(pool.quotaValue)} • `}
+                      <span className="font-mono">{pool.poolId}</span>
                     </div>
                   </div>
                   {isAdmin && (
@@ -2366,7 +2556,7 @@ export default function SpecialPoolsManager() {
                   )}
                 </div>
 
-                <div className="grid grid-cols-3 gap-2 text-center bg-slate-50 rounded-xl p-2.5 text-xs">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center bg-slate-50 rounded-xl p-2.5 text-xs">
                   <div>
                     <div className="text-[10px] text-slate-500">Arrecadado</div>
                     <div className="font-black text-emerald-700 tabular-nums">{formatBRL(s.totalCollected)}</div>
@@ -2376,15 +2566,32 @@ export default function SpecialPoolsManager() {
                     <div className="font-black text-rose-600 tabular-nums">{formatBRL(s.totalPending)}</div>
                   </div>
                   <div>
-                    <div className="text-[10px] text-slate-500">Cotas / Jogos</div>
-                    <div className="font-black text-slate-800 tabular-nums">{s.totalQuotas}c / {s.totalBetsCount}j</div>
+                    <div className="text-[10px] text-slate-500">Apostas ({s.totalBetsCount}j)</div>
+                    <div className="font-black text-slate-800 tabular-nums">{formatBRL(s.totalBetsCost)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500">Saldo</div>
+                    <div className={`font-black tabular-nums ${hasDeficit ? 'text-rose-600' : 'text-emerald-700'}`}>
+                      {formatBRL(s.balanceAfterBets)}
+                    </div>
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between text-[11px] text-slate-600">
-                  <span>{s.totalParticipants} participante(s) ({s.externalCount} ext.)</span>
+                {hasDeficit && (
+                  <div className="bg-rose-50 border border-rose-200 rounded-xl px-3 py-2 text-[11px] text-rose-800 flex items-center gap-2">
+                    <AlertCircle size={14} className="shrink-0 text-rose-600" />
+                    <span>
+                      Apostas acima do arrecadado: diferença de <strong>{formatBRL(Math.abs(s.balanceAfterBets))}</strong> ({s.totalQuotas}c = {formatBRL(s.totalCollected)} vs {s.totalBetsCount}j = {formatBRL(s.totalBetsCost)}).
+                    </span>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between text-[11px] text-slate-600 flex-wrap gap-1">
+                  <span>{s.totalParticipants} participante(s) ({s.externalCount} ext.) • {s.totalQuotas}c</span>
                   {ev.hasResult ? (
-                    <span className="font-bold text-purple-700">Conferido • {formatBRL(ev.totalPrize)}</span>
+                    <span className="font-bold text-purple-700">
+                      {detected ? `Resultado #${detected.contest} pronto` : `Conferido${effectivePool.officialResult?.contest ? ` #${effectivePool.officialResult.contest}` : ''}`} • {formatBRL(ev.totalPrize)}
+                    </span>
                   ) : (
                     <span className="inline-flex items-center gap-1 text-slate-500"><Clock size={12} /> Aguardando sorteio</span>
                   )}
