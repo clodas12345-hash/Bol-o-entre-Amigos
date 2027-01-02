@@ -134,23 +134,31 @@ export function isMemberActiveInMonth(member: any, targetMonthStr?: string): boo
   const currentMonthStr = `${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
   const monthToTest = targetMonthStr || currentMonthStr;
 
+  const parseMonthVal = (str?: string | null): number | null => {
+    if (!str || !str.includes('/')) return null;
+    const [m, y] = str.split('/').map(Number);
+    if (!y || !m) return null;
+    return y * 12 + m;
+  };
+
+  const targetVal = parseMonthVal(monthToTest);
   const isExplicitlyInactive = member.active === false || member.status === 'inativo' || member.archived === true;
 
   if (!isExplicitlyInactive) {
+    // Se foi excluído anteriormente e readicionado depois, não conta nos meses em que ficou fora
+    const prevRemVal = parseMonthVal(member.previousRemovedMonth);
+    const rejoinVal = parseMonthVal(member.rejoinedMonth);
+    if (targetVal !== null && prevRemVal !== null && rejoinVal !== null && targetVal >= prevRemVal && targetVal < rejoinVal) {
+      return false;
+    }
     return true;
   }
 
   // Se o membro possui mês de remoção registrado (ex: 11/2026)
-  if (member.removedMonth && monthToTest) {
-    const [targetM, targetY] = monthToTest.split('/').map(Number);
-    const [remM, remY] = member.removedMonth.split('/').map(Number);
-
-    if (targetY && targetM && remY && remM) {
-      const targetVal = targetY * 12 + targetM;
-      const remVal = remY * 12 + remM;
-      // Se o mês testado for estritamente anterior ao mês de remoção, o membro estava ativo e deve ser exibido!
-      return targetVal < remVal;
-    }
+  const remVal = parseMonthVal(member.removedMonth);
+  if (targetVal !== null && remVal !== null) {
+    // Estritamente anterior ao mês de remoção: mantém histórico antigo intacto
+    return targetVal < remVal;
   }
 
   return false;
@@ -528,6 +536,22 @@ export function validateDataSchema(
 
 
 /**
+ * Meses até Agosto/2026 (inclusive) são considerados automaticamente quitados
+ * para todos os participantes, sem gerar pendências históricas ou alterar o caixa real.
+ */
+export const HISTORICAL_PAID_CUTOFF_MONTH_VALUE = 2026 * 12 + 8; // 08/2026
+
+export function isHistoricalAutoPaidMonth(monthKey?: string | null): boolean {
+  if (!monthKey || typeof monthKey !== 'string') return false;
+  const match = monthKey.trim().match(/^(\d{1,2})\/(\d{4})$/);
+  if (!match) return false;
+  const m = Number(match[1]);
+  const y = Number(match[2]);
+  if (m < 1 || m > 12 || y < 2000) return false;
+  return y * 12 + m <= HISTORICAL_PAID_CUTOFF_MONTH_VALUE;
+}
+
+/**
  * Calcula os meses pendentes com base no último mês pago e status atual.
  */
 export function calculatePendingMonths(member: any): string[] {
@@ -535,14 +559,17 @@ export function calculatePendingMonths(member: any): string[] {
   const now = new Date();
   const currentMonth = now.getMonth() + 1;
   const currentYear = now.getFullYear();
+  const currentMonthStr = `${String(currentMonth).padStart(2, '0')}/${currentYear}`;
+  const currentIsAutoPaid = isHistoricalAutoPaidMonth(currentMonthStr);
   
-  // Se está pendente, o mês atual é garantidamente uma pendência
-  const isCurrentMonthPending = member.paymentStatus !== 'Pago' && member.isPaidInSelectedMonth !== true;
+  // Se está pendente, o mês atual é garantidamente uma pendência (exceto <= 08/2026)
+  const isCurrentMonthPending =
+    !currentIsAutoPaid && member.paymentStatus !== 'Pago' && member.isPaidInSelectedMonth !== true;
   const lastPaid = member.lastPaidMonth || member.lastPayment?.month;
   
   if (!lastPaid) {
     if (isCurrentMonthPending) {
-      pending.push(`${String(currentMonth).padStart(2, '0')}/${currentYear}`);
+      pending.push(currentMonthStr);
     }
     return pending;
   }
@@ -559,9 +586,12 @@ export function calculatePendingMonths(member: any): string[] {
       iterY++;
     }
 
-    // Loop para encontrar meses entre o último pago e o atual
+    // Loop para encontrar meses entre o último pago e o atual (ignora <= 08/2026)
     while (iterY < currentYear || (iterY === currentYear && iterM < currentMonth)) {
-      pending.push(`${String(iterM).padStart(2, '0')}/${iterY}`);
+      const mStr = `${String(iterM).padStart(2, '0')}/${iterY}`;
+      if (!isHistoricalAutoPaidMonth(mStr)) {
+        pending.push(mStr);
+      }
       iterM++;
       if (iterM > 12) {
         iterM = 1;
@@ -570,15 +600,12 @@ export function calculatePendingMonths(member: any): string[] {
     }
 
     // Adiciona o mês atual se estiver pendente
-    if (isCurrentMonthPending) {
-      const currentMonthStr = `${String(currentMonth).padStart(2, '0')}/${currentYear}`;
-      if (!pending.includes(currentMonthStr)) {
-        pending.push(currentMonthStr);
-      }
+    if (isCurrentMonthPending && !pending.includes(currentMonthStr)) {
+      pending.push(currentMonthStr);
     }
   } catch (e) {
     if (isCurrentMonthPending) {
-      pending.push(`${String(currentMonth).padStart(2, '0')}/${currentYear}`);
+      pending.push(currentMonthStr);
     }
   }
 

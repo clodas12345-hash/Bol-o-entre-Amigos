@@ -7,6 +7,7 @@ import ReceiptBatchManager from './ReceiptBatchManager';
 import PaymentThankYouWhatsAppModal, { PaymentThankYouPayload } from './PaymentThankYouWhatsAppModal';
 import { useData } from '../lib/DataContext';
 import { usePool } from '../lib/PoolContext';
+import { isPrincipalLotofacilPoolCheck, isPaymentInActivePool, updateLinkedMemberDocs } from '../lib/participantUtils';
 
 interface ReceiptsListProps {
   onMemberUpdated?: () => void;
@@ -33,24 +34,16 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
     activePool?.lotteryType || (selectedModality === 'megasena' ? 'megasena' : 'lotofacil');
   const activePoolId =
     activePool?.id || (activeLotteryType === 'megasena' ? 'default_megasena_pool' : 'default_lotofacil_pool');
-  const isPrincipalLotofacilPool =
-    activeLotteryType === 'lotofacil' &&
-    (activePoolId === 'default_lotofacil_pool' || Boolean(activePool?.name?.toLowerCase().includes('principal')));
+  const isPrincipalLotofacilPool = isPrincipalLotofacilPoolCheck(activePoolId, activeLotteryType, activePool?.name);
   const modalityLabel = activeLotteryType === 'megasena' ? 'Mega-Sena' : 'Lotofácil';
   const activePoolLabel = activePool?.name || `Bolão ${modalityLabel}`;
 
   const visibleReceipts = useMemo(() => {
-    return receipts.filter((r: any) => {
-      if (r.poolId) return r.poolId === activePoolId;
-      return isPrincipalLotofacilPool && (!r.lotteryType || r.lotteryType === 'lotofacil');
-    });
+    return receipts.filter((r: any) => isPaymentInActivePool(r, activePoolId, isPrincipalLotofacilPool));
   }, [receipts, activePoolId, isPrincipalLotofacilPool]);
 
   const poolPayments = useMemo(() => {
-    return payments.filter((p: any) => {
-      if (p.poolId) return p.poolId === activePoolId;
-      return isPrincipalLotofacilPool && (!p.lotteryType || p.lotteryType === 'lotofacil');
-    });
+    return payments.filter((p: any) => isPaymentInActivePool(p, activePoolId, isPrincipalLotofacilPool));
   }, [payments, activePoolId, isPrincipalLotofacilPool]);
 
   const resolveReceiptPoolMeta = (receipt: any) => {
@@ -67,10 +60,11 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
         : receiptLotteryType === 'megasena'
           ? 'default_megasena_pool'
           : 'default_lotofacil_pool');
-    const isReceiptPrincipalLotofacil =
-      receiptLotteryType === 'lotofacil' &&
-      (receiptPoolId === 'default_lotofacil_pool' ||
-        (receiptPoolId === activePoolId && Boolean(activePool?.name?.toLowerCase().includes('principal'))));
+    const isReceiptPrincipalLotofacil = isPrincipalLotofacilPoolCheck(
+      receiptPoolId,
+      receiptLotteryType,
+      receiptPoolId === activePoolId ? activePool?.name : undefined
+    );
     return { receiptLotteryType, receiptPoolId, isReceiptPrincipalLotofacil };
   };
 
@@ -415,15 +409,7 @@ export default function ReceiptsList({ onMemberUpdated }: ReceiptsListProps) {
           updatePayload[`poolQuotas.${receiptPoolId}`] = quotas;
         }
 
-        const primaryCol = member.collectionName || 'members';
-        await updateDoc(doc(db, primaryCol, member.id), updatePayload).catch(() => {});
-
-        if (member.userDocId && member.userDocId !== member.id) {
-          await updateDoc(doc(db, 'users', member.userDocId), updatePayload).catch(() => {});
-        }
-        if (member.memberDocId && member.memberDocId !== member.id) {
-          await updateDoc(doc(db, 'members', member.memberDocId), updatePayload).catch(() => {});
-        }
+        await updateLinkedMemberDocs(db, member, updatePayload);
 
         // Atualiza também cache local se existir
         try {

@@ -2,8 +2,17 @@ import { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { collection, doc, updateDoc, getDoc, getDocs, query, where, addDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
 import { db, isQuotaError, auth } from '../lib/firebase';
-import { formatFirstAndLastName, formatPhoneDisplay, getWhatsAppCobrarUrl, calculatePendingMonths, isMemberActiveInMonth, normalizeBrazilianPhoneDigits, resolveMemberDisplayName } from '../lib/formatters';
-import { updateLinkedMemberDocs, paymentBelongsToMember, isConfirmedPaidPayment, phonesMatch } from '../lib/participantUtils';
+import { formatFirstAndLastName, formatPhoneDisplay, getWhatsAppCobrarUrl, calculatePendingMonths, isMemberActiveInMonth, normalizeBrazilianPhoneDigits, resolveMemberDisplayName, isHistoricalAutoPaidMonth } from '../lib/formatters';
+import {
+  updateLinkedMemberDocs,
+  paymentBelongsToMember,
+  isConfirmedPaidPayment,
+  phonesMatch,
+  isPrincipalLotofacilPoolCheck,
+  isPaymentInActivePool,
+  getPoolQuotas,
+  getPoolPaymentState
+} from '../lib/participantUtils';
 import { useToast } from './NotificationManager';
 import PixPaymentArea from './PixPaymentArea';
 import { PixConfig, DEFAULT_PIX_CONFIG } from '../lib/pix';
@@ -49,58 +58,23 @@ export default function DetailedFinancialReport() {
     activePool?.lotteryType || (selectedModality === 'megasena' ? 'megasena' : 'lotofacil');
   const activePoolId =
     activePool?.id || (activeLotteryType === 'megasena' ? 'default_megasena_pool' : 'default_lotofacil_pool');
-  const isPrincipalLotofacilPool =
-    activeLotteryType === 'lotofacil' &&
-    (activePoolId === 'default_lotofacil_pool' || Boolean(activePool?.name?.toLowerCase().includes('principal')));
+  const isPrincipalLotofacilPool = isPrincipalLotofacilPoolCheck(activePoolId, activeLotteryType, activePool?.name);
   const modalityLabel = activeLotteryType === 'megasena' ? 'Mega-Sena' : 'Lotofácil';
   const activePoolLabel = activePool?.name || `Bolão ${modalityLabel}`;
 
-  const isDocInActivePool = (item: any) => {
-    if (!item) return false;
-    if (item.poolId) return item.poolId === activePoolId;
-    return isPrincipalLotofacilPool && (!item.lotteryType || item.lotteryType === 'lotofacil');
-  };
+  const isDocInActivePool = (item: any) => isPaymentInActivePool(item, activePoolId, isPrincipalLotofacilPool);
 
-  const getMemberPoolQuotas = (member: any): number => {
-    const pq = member?.poolQuotas;
-    if (pq && Object.prototype.hasOwnProperty.call(pq, activePoolId)) {
-      const val = Number(pq[activePoolId]);
-      return Number.isFinite(val) && val >= 0 ? val : 0;
-    }
-    if (isPrincipalLotofacilPool) {
-      const legacy = Number(member?.quotas);
-      return Number.isFinite(legacy) && legacy > 0 ? legacy : 1;
-    }
-    return 0;
-  };
+  const getMemberPoolQuotas = (member: any): number =>
+    getPoolQuotas(member, activePoolId, isPrincipalLotofacilPool);
 
-  const getMemberPoolPaymentStatus = (member: any): string => {
-    const poolPayState = member?.poolPaymentStatus?.[activePoolId];
-    if (poolPayState && typeof poolPayState.paymentStatus === 'string') {
-      return poolPayState.paymentStatus;
-    }
-    if (isPrincipalLotofacilPool) {
-      return member?.paymentStatus || 'Pendente';
-    }
-    return 'Pendente';
-  };
+  const getMemberPoolPaymentStatus = (member: any): string =>
+    getPoolPaymentState(member, activePoolId, isPrincipalLotofacilPool).paymentStatus;
 
-  const getMemberPoolLastPaidMonth = (member: any): string | undefined => {
-    const poolPayState = member?.poolPaymentStatus?.[activePoolId];
-    if (poolPayState && poolPayState.lastPaidMonth) {
-      return poolPayState.lastPaidMonth;
-    }
-    if (isPrincipalLotofacilPool) {
-      return member?.lastPaidMonth;
-    }
-    return undefined;
-  };
+  const getMemberPoolLastPaidMonth = (member: any): string | undefined =>
+    getPoolPaymentState(member, activePoolId, isPrincipalLotofacilPool).lastPaidMonth || undefined;
 
   const poolPayments = useMemo(() => {
-    return payments.filter((p: any) => {
-      if (p.poolId) return p.poolId === activePoolId;
-      return isPrincipalLotofacilPool && (!p.lotteryType || p.lotteryType === 'lotofacil');
-    });
+    return payments.filter((p: any) => isPaymentInActivePool(p, activePoolId, isPrincipalLotofacilPool));
   }, [payments, activePoolId, isPrincipalLotofacilPool]);
 
   const members = useMemo(() => {
@@ -342,7 +316,8 @@ export default function DetailedFinancialReport() {
           }
         }
 
-        if (showPendingOnly && filteredPayments.length > 0) return false;
+        const isAutoPaidMonth = !showAllTime && isHistoricalAutoPaidMonth(monthKey);
+        if (showPendingOnly && (filteredPayments.length > 0 || isAutoPaidMonth)) return false;
         if (filteredPayments.length > 0) return true;
 
         if (showAllTime) {
@@ -373,9 +348,10 @@ export default function DetailedFinancialReport() {
         const quotas = getMemberPoolQuotas(member);
         const poolPaymentStatusValue = getMemberPoolPaymentStatus(member);
         const poolLastPaidMonth = getMemberPoolLastPaidMonth(member);
+        const isAutoPaidMonth = !showAllTime && isHistoricalAutoPaidMonth(monthKey);
         const isPaid = showAllTime
           ? poolPaymentStatusValue === 'Pago'
-          : filteredPayments.length > 0;
+          : (filteredPayments.length > 0 || isAutoPaidMonth);
 
         const profileReceipt = Array.isArray(member.receipts)
           ? member.receipts.find((r: any) => r.referenceMonth === monthKey && isDocInActivePool(r))
@@ -488,11 +464,10 @@ export default function DetailedFinancialReport() {
     setOpenChargeMenu(null);
     window.open(whatsappUrl, '_blank');
     try {
-      const colName = m.collectionName || 'users';
       const chargeFieldPath = isPrincipalLotofacilPool
         ? `charge_history.${monthKey}.d${day}`
         : `poolChargeHistory.${activePoolId}.${monthKey}.d${day}`;
-      await updateDoc(doc(db, colName, m.id), {
+      await updateLinkedMemberDocs(db, m, {
         [chargeFieldPath]: true
       });
       addToast(`Cobrança do dia ${day} (${modalityLabel}) registrada para ${formatFirstAndLastName(m.displayName || m.email)}!`, 'success');
@@ -503,7 +478,7 @@ export default function DetailedFinancialReport() {
 
   const handleDeleteMemberPermanently = async (m: any) => {
     const memberName = m.displayName || m.resolvedName || m.name || 'Participante';
-    if (!window.confirm(`Deseja remover o participante "${memberName}" a partir do mês atual (${monthKey})? Ele continuará visível no histórico dos meses anteriores.`)) {
+    if (!window.confirm(`Deseja excluir "${memberName}" do bolão a partir de ${monthKey}? Ele não contará mais dali pra frente, a menos que você adicione novamente.`)) {
       return;
     }
 
@@ -511,10 +486,11 @@ export default function DetailedFinancialReport() {
       await updateLinkedMemberDocs(db, m, {
         active: false,
         status: 'inativo',
+        archived: true,
         removedMonth: monthKey
       });
 
-      addToast(`Participante "${memberName}" removido do mês atual (mantido no histórico)!`, 'success');
+      addToast(`Participante "${memberName}" excluído a partir de ${monthKey}. Só voltará a contar se você adicionar novamente.`, 'success');
       window.dispatchEvent(new Event('bolao-members-updated'));
     } catch (err) {
       console.error('Erro ao remover membro do mês:', err);

@@ -119,16 +119,44 @@ export function paymentBelongsToMember(payment: any, member: any): boolean {
   return false;
 }
 
+export const MAIN_POOL_IDS = new Set<string>([
+  'default_lotofacil_pool',
+  'default_megasena_pool',
+  '0DRBnlkx90Mmksh4fBiW',
+  'rogpErtXy1dZNMrgN97X'
+]);
+
+/**
+ * Indica se o bolão pertence à lista única principal (Lotofácil Principal e Mega-Sena Principal
+ * compartilham exatamente os mesmos participantes, cotas e status mensais).
+ * Bolões extras/especiais com nome diferente permanecem isolados.
+ */
 export function isPrincipalLotofacilPoolCheck(
   poolId?: string | null,
   lotteryType?: string | null,
   poolName?: string | null
 ): boolean {
-  const type = lotteryType || 'lotofacil';
-  if (type !== 'lotofacil') return false;
-  if (poolId === 'default_lotofacil_pool') return true;
+  if (poolId && MAIN_POOL_IDS.has(poolId)) return true;
   if (poolName && poolName.toLowerCase().includes('principal')) return true;
+  if (!poolId && (lotteryType === 'lotofacil' || lotteryType === 'megasena' || !lotteryType)) return true;
   return false;
+}
+
+/**
+ * Verifica se um pagamento/comprovante pertence ao bolão ativo.
+ * Nos bolões principais unificados (Lotofácil e Mega-Sena), os pagamentos formam uma lista única.
+ */
+export function isPaymentInActivePool(
+  item: any,
+  activePoolId?: string | null,
+  isUnifiedMainPool: boolean = false
+): boolean {
+  if (!item) return false;
+  if (isUnifiedMainPool) {
+    if (!item.poolId) return true;
+    return MAIN_POOL_IDS.has(String(item.poolId)) || item.poolId === activePoolId;
+  }
+  return Boolean(item.poolId && item.poolId === activePoolId);
 }
 
 export function getSnapshotDocIdForPool(
@@ -145,13 +173,19 @@ export function getPoolQuotas(
   poolId: string,
   isPrincipalLotofacil: boolean
 ): number {
+  if (isPrincipalLotofacil) {
+    const legacy = Number(member?.quotas);
+    if (Number.isFinite(legacy) && legacy > 0) return legacy;
+    const pq = member?.poolQuotas;
+    if (pq && typeof pq === 'object' && Object.prototype.hasOwnProperty.call(pq, poolId)) {
+      const val = Number(pq[poolId]);
+      if (Number.isFinite(val) && val > 0) return val;
+    }
+    return 1;
+  }
   const pq = member?.poolQuotas;
   if (pq && typeof pq === 'object' && Object.prototype.hasOwnProperty.call(pq, poolId)) {
     return Math.max(0, Number(pq[poolId]) || 0);
-  }
-  if (isPrincipalLotofacil) {
-    const legacy = Number(member?.quotas);
-    return legacy > 0 ? legacy : 1;
   }
   return 0;
 }
@@ -161,17 +195,30 @@ export function getPoolPaymentState(
   poolId: string,
   isPrincipalLotofacil: boolean
 ): { paymentStatus: string; lastPaidMonth: string } {
+  if (isPrincipalLotofacil) {
+    const scoped = member?.poolPaymentStatus?.[poolId];
+    if (member?.paymentStatus && typeof member.paymentStatus === 'string') {
+      return {
+        paymentStatus: member.paymentStatus,
+        lastPaidMonth: member.lastPaidMonth || scoped?.lastPaidMonth || ''
+      };
+    }
+    if (scoped && typeof scoped === 'object') {
+      return {
+        paymentStatus: scoped.paymentStatus || 'Pendente',
+        lastPaidMonth: scoped.lastPaidMonth || ''
+      };
+    }
+    return {
+      paymentStatus: member?.paymentStatus || 'Pendente',
+      lastPaidMonth: member?.lastPaidMonth || ''
+    };
+  }
   const scoped = member?.poolPaymentStatus?.[poolId];
   if (scoped && typeof scoped === 'object') {
     return {
       paymentStatus: scoped.paymentStatus || 'Pendente',
       lastPaidMonth: scoped.lastPaidMonth || ''
-    };
-  }
-  if (isPrincipalLotofacil) {
-    return {
-      paymentStatus: member?.paymentStatus || 'Pendente',
-      lastPaidMonth: member?.lastPaidMonth || ''
     };
   }
   return { paymentStatus: 'Pendente', lastPaidMonth: '' };

@@ -67,48 +67,89 @@ export default function AddMemberForm({ onMemberAdded }: { onMemberAdded: () => 
 
     try {
       // Verifica duplicidade nas duas coleções antes de cadastrar
+      let existingRemovedDoc: { col: 'users' | 'members'; id: string; data: any } | null = null;
       if (normalizedPhone) {
         const [uSnap, mSnap] = await Promise.all([
           getDocs(collection(db, 'users')).catch(() => null),
           getDocs(collection(db, 'members')).catch(() => null)
         ]);
-        const allRecords = [
-          ...(uSnap?.docs || []).map(d => d.data()),
-          ...(mSnap?.docs || []).map(d => d.data())
+        const allRecords: Array<{ col: 'users' | 'members'; id: string; data: any }> = [
+          ...(mSnap?.docs || []).map(d => ({ col: 'members' as const, id: d.id, data: d.data() })),
+          ...(uSnap?.docs || []).map(d => ({ col: 'users' as const, id: d.id, data: d.data() }))
         ];
-        const match: any = allRecords.find(d => d.rejected !== true && d.status !== 'recusado' && phonesMatch(d.phone, normalizedPhone));
-        if (match) {
-          const otherName = match.displayName || match.name || 'outro participante';
-          const isInactive = match.active === false || match.archived === true || match.status === 'inativo';
-          addToast(
-            isInactive
-              ? `Este número de telefone já está cadastrado para: ${otherName} (inativo — veja a aba Inativos para reativar)!`
-              : `Este número de telefone já está cadastrado para: ${otherName}!`,
-            'error'
-          );
+        const activeMatch = allRecords.find(
+          r =>
+            r.data.rejected !== true &&
+            r.data.status !== 'recusado' &&
+            r.data.active !== false &&
+            r.data.archived !== true &&
+            r.data.status !== 'inativo' &&
+            phonesMatch(r.data.phone, normalizedPhone)
+        );
+        if (activeMatch) {
+          const otherName = activeMatch.data.displayName || activeMatch.data.name || 'outro participante';
+          addToast(`Este número de telefone já está cadastrado para: ${otherName}!`, 'error');
           setIsSubmitting(false);
           return;
         }
+        existingRemovedDoc =
+          allRecords.find(
+            r =>
+              r.data.rejected !== true &&
+              r.data.status !== 'recusado' &&
+              (r.data.active === false || r.data.archived === true || r.data.status === 'inativo') &&
+              phonesMatch(r.data.phone, normalizedPhone)
+          ) || null;
       }
 
-      const newRef = doc(collection(db, 'members'));
-      await setDoc(newRef, {
-        displayName: displayName.trim(),
-        name: displayName.trim(),
-        phone: normalizedPhone,
-        quotas: isPrincipalLotofacil ? 1 : 0,
-        poolQuotas: { [activePoolId]: 1 },
-        poolPaymentStatus: {
-          [activePoolId]: { paymentStatus: 'Pendente', lastPaidMonth: '', updatedAt: nowIso }
-        },
-        createdAt: serverTimestamp(),
-        updatedAt: nowIso,
-        paymentStatus: 'Pendente',
-        approved: true,
-        active: true,
-        status: 'ativo',
-        role: 'participant'
-      });
+      if (existingRemovedDoc) {
+        const rejoinMonth = `${String(new Date().getMonth() + 1).padStart(2, '0')}/${new Date().getFullYear()}`;
+        const prevData = existingRemovedDoc.data;
+        await setDoc(
+          doc(db, existingRemovedDoc.col, existingRemovedDoc.id),
+          {
+            displayName: displayName.trim(),
+            name: displayName.trim(),
+            phone: normalizedPhone,
+            quotas: isPrincipalLotofacil ? 1 : (prevData.quotas || 0),
+            poolQuotas: { ...(prevData.poolQuotas || {}), [activePoolId]: 1 },
+            poolPaymentStatus: {
+              ...(prevData.poolPaymentStatus || {}),
+              [activePoolId]: { paymentStatus: 'Pendente', lastPaidMonth: '', updatedAt: nowIso }
+            },
+            updatedAt: nowIso,
+            ...(isPrincipalLotofacil ? { paymentStatus: 'Pendente' } : {}),
+            approved: true,
+            active: true,
+            status: 'ativo',
+            archived: false,
+            previousRemovedMonth: prevData.removedMonth || prevData.previousRemovedMonth || null,
+            rejoinedMonth: rejoinMonth,
+            removedMonth: null,
+            removedAt: null
+          },
+          { merge: true }
+        );
+      } else {
+        const newRef = doc(collection(db, 'members'));
+        await setDoc(newRef, {
+          displayName: displayName.trim(),
+          name: displayName.trim(),
+          phone: normalizedPhone,
+          quotas: isPrincipalLotofacil ? 1 : 0,
+          poolQuotas: { [activePoolId]: 1 },
+          poolPaymentStatus: {
+            [activePoolId]: { paymentStatus: 'Pendente', lastPaidMonth: '', updatedAt: nowIso }
+          },
+          createdAt: serverTimestamp(),
+          updatedAt: nowIso,
+          paymentStatus: 'Pendente',
+          approved: true,
+          active: true,
+          status: 'ativo',
+          role: 'participant'
+        });
+      }
 
       setDisplayName('');
       setPhone('');

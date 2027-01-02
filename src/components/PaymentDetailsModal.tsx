@@ -236,7 +236,7 @@ export default function PaymentDetailsModal({
     const memberId = payment.memberId || payment.userId || matchedMember?.id;
     const memberName = displayName;
     const targetMonth = payment.month || `${String(new Date().getMonth() + 1).padStart(2, '0')}/${new Date().getFullYear()}`;
-    if (!window.confirm(`Deseja remover o participante "${memberName}" a partir deste mês (${targetMonth})? Ele continuará visível no histórico dos meses anteriores.`)) {
+    if (!window.confirm(`Deseja excluir "${memberName}" do bolão a partir de ${targetMonth}? Ele não contará mais dali pra frente, a menos que você adicione novamente.`)) {
       return;
     }
 
@@ -247,6 +247,7 @@ export default function PaymentDetailsModal({
         await updateLinkedMemberDocs(db, matchedMember, {
           active: false,
           status: 'inativo',
+          archived: true,
           removedMonth: targetMonth
         });
         if (matchedMember.id) idsToUpdate.add(String(matchedMember.id));

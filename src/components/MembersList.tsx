@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo, useRef } from 'react';
 import { collection, getDocs, getDoc, setDoc, doc, updateDoc, deleteDoc, addDoc, serverTimestamp, onSnapshot, query, where } from 'firebase/firestore';
 import { auth, db, isQuotaError } from '../lib/firebase';
 import { useToast } from './NotificationManager';
-import { formatFirstAndLastName, getWhatsAppCobrarUrl, formatPhoneDisplay, normalizeBrazilianPhoneDigits, calculatePendingMonths, isMemberActiveInMonth } from '../lib/formatters';
+import { formatFirstAndLastName, getWhatsAppCobrarUrl, formatPhoneDisplay, normalizeBrazilianPhoneDigits, calculatePendingMonths, isMemberActiveInMonth, isHistoricalAutoPaidMonth } from '../lib/formatters';
 import {
   phonesMatch,
   isConfirmedPaidPayment,
@@ -14,6 +14,7 @@ import {
   getPoolQuotaRequest,
   getSnapshotDocIdForPool,
   isPrincipalLotofacilPoolCheck,
+  isPaymentInActivePool,
   normalizeRole
 } from '../lib/participantUtils';
 import { useNavigate, useLocation, Navigate } from 'react-router-dom';
@@ -125,7 +126,7 @@ export default function MembersList() {
   const [thankYouModalData, setThankYouModalData] = useState<PaymentThankYouPayload | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
   const addFormRef = useRef<HTMLFormElement>(null);
-  const [memberFilterTab, setMemberFilterTab] = useState<'all' | 'pending' | 'approved' | 'unpaid' | 'receipts' | 'inactive'>('all');
+  const [memberFilterTab, setMemberFilterTab] = useState<'all' | 'pending' | 'approved' | 'unpaid' | 'receipts'>('all');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [filterMonth, setFilterMonth] = useState<number>(new Date().getMonth() + 1);
   const [filterYear, setFilterYear] = useState<number>(new Date().getFullYear());
@@ -140,16 +141,12 @@ export default function MembersList() {
   };
 
   const poolPayments = useMemo(() => {
-    return payments.filter(p => {
-      if (p.poolId) {
-        return p.poolId === activePoolId;
-      }
-      // Pagamentos legados sem poolId pertencem exclusivamente ao bolão principal da Lotofácil
-      return isPrincipalLotofacilPool && (!p.lotteryType || p.lotteryType === 'lotofacil');
-    });
+    return payments.filter(p => isPaymentInActivePool(p, activePoolId, isPrincipalLotofacilPool));
   }, [payments, activePoolId, isPrincipalLotofacilPool]);
 
   const isMemberPaidInMonth = (member: any, targetMonthKey: string) => {
+    if (isHistoricalAutoPaidMonth(targetMonthKey)) return true;
+
     const paidInPoolRecords = poolPayments.some(p =>
       p.month === targetMonthKey &&
       isConfirmedPaidPayment(p) &&
@@ -252,16 +249,19 @@ export default function MembersList() {
     const nextPoolQuotas = { ...(editingMember.poolQuotas || {}), [activePoolId]: quotasVal };
 
     if (normalizedPhone) {
-      const existingMember = members.find(m => m.id !== editingMember.id && phonesMatch(m.phone, normalizedPhone));
+      const existingMember = members.find(
+        m =>
+          m.id !== editingMember.id &&
+          m.rejected !== true &&
+          m.status !== 'recusado' &&
+          m.active !== false &&
+          m.archived !== true &&
+          m.status !== 'inativo' &&
+          phonesMatch(m.phone, normalizedPhone)
+      );
       if (existingMember) {
         const otherName = existingMember.displayName || existingMember.name || 'outro participante';
-        const isInactive = existingMember.active === false || existingMember.archived === true || existingMember.status === 'inativo';
-        addToast(
-          isInactive
-            ? `Este número de celular já está cadastrado para: ${otherName} (inativo — veja a aba Inativos para reativar)!`
-            : `Este número de celular já está cadastrado para: ${otherName}!`,
-          'error'
-        );
+        addToast(`Este número de celular já está cadastrado para: ${otherName}!`, 'error');
         setIsSavingEdit(false);
         return;
       }
@@ -557,10 +557,7 @@ export default function MembersList() {
           const pSnap = await getDocs(qPay);
           const toDelete = pSnap.docs.filter(d => {
             const data = d.data() as any;
-            const samePool = data.poolId
-              ? data.poolId === activePoolId
-              : (isPrincipalLotofacilPool && (!data.lotteryType || data.lotteryType === 'lotofacil'));
-            if (!samePool) return false;
+            if (!isPaymentInActivePool(data, activePoolId, isPrincipalLotofacilPool)) return false;
             return paymentBelongsToMember(data, member);
           });
           if (toDelete.length > 0) {
@@ -966,7 +963,7 @@ export default function MembersList() {
 
   const deleteMember = async (member: any) => {
     if (!isAdmin) {
-      addToast('Apenas administradores podem desativar membros.', 'error');
+      addToast('Apenas administradores podem excluir membros.', 'error');
       return;
     }
 
@@ -982,10 +979,10 @@ export default function MembersList() {
             : m
         );
         localStorage.setItem('bolao_local_members', JSON.stringify(updated));
-        addToast(`Membro "${member.displayName || member.name}" desativado do mês atual e futuros. O histórico antigo permanece preservado!`, 'info');
+        addToast(`Membro "${member.displayName || member.name}" excluído a partir de ${currentMonthStr}.`, 'info');
         fetchMembers();
       } catch (err) {
-        addToast('Erro ao desativar membro local.', 'error');
+        addToast('Erro ao excluir membro local.', 'error');
       }
       return;
     }
@@ -998,7 +995,7 @@ export default function MembersList() {
         removedMonth: currentMonthStr,
         removedAt: serverTimestamp()
       });
-      addToast(`Membro "${member.displayName || member.name}" desativado do mês atual e futuros. O histórico dos meses passados foi mantido!`, 'success');
+      addToast(`Membro "${member.displayName || member.name}" excluído a partir de ${currentMonthStr}. Só voltará a contar se você adicionar novamente.`, 'success');
       fetchMembers();
     } catch (err) {
       if (isQuotaError(err)) {
@@ -1010,49 +1007,11 @@ export default function MembersList() {
             : m
         );
         localStorage.setItem('bolao_local_members', JSON.stringify(updated));
-        addToast(`Membro "${member.displayName || member.name}" desativado localmente. Histórico mantido!`, 'info');
+        addToast(`Membro "${member.displayName || member.name}" excluído localmente a partir de ${currentMonthStr}.`, 'info');
         fetchMembers();
       } else {
-        addToast('Erro ao desativar membro.', 'error');
+        addToast('Erro ao excluir membro.', 'error');
       }
-    }
-  };
-
-  const reactivateMember = async (member: any) => {
-    if (!isAdmin) {
-      addToast('Apenas administradores podem reativar membros.', 'error');
-      return;
-    }
-
-    if (member.isLocalOnly) {
-      try {
-        const local = getLocalMembers();
-        const updated = local.map(m =>
-          m.id === member.id
-            ? { ...m, active: true, status: 'ativo', archived: false, removedMonth: null }
-            : m
-        );
-        localStorage.setItem('bolao_local_members', JSON.stringify(updated));
-        addToast(`Membro "${member.displayName || member.name}" reativado para o grupo!`, 'success');
-        fetchMembers();
-      } catch (err) {
-        addToast('Erro ao reativar membro local.', 'error');
-      }
-      return;
-    }
-
-    try {
-      await updateLinkedMemberDocs(db, member, {
-        active: true,
-        status: 'ativo',
-        archived: false,
-        removedMonth: null,
-        removedAt: null
-      });
-      addToast(`Membro "${member.displayName || member.name}" reativado para as listas do grupo!`, 'success');
-      fetchMembers();
-    } catch (err) {
-      addToast('Erro ao reativar membro.', 'error');
     }
   };
 
@@ -1073,27 +1032,111 @@ export default function MembersList() {
     const nowIso = new Date().toISOString();
     const roleClean = normalizeRole(newRole);
 
-    if (normalizedPhone) {
-      const existingMember = members.find(m => phonesMatch(m.phone, normalizedPhone));
-      if (existingMember) {
-        const otherName = existingMember.displayName || existingMember.name || 'outro participante';
-        const isInactive = existingMember.active === false || existingMember.archived === true || existingMember.status === 'inativo';
-        addToast(
-          isInactive
-            ? `Este número de celular já está cadastrado para: ${otherName} (inativo — veja a aba Inativos para reativar)!`
-            : `Este número de celular já está cadastrado para: ${otherName}!`,
-          'error'
-        );
-        setIsSubmitting(false);
-        return;
-      }
-    }
-
     const poolPayEntry = {
       paymentStatus: newPaymentStatus,
       lastPaidMonth: newPaymentStatus === 'Pago' ? monthKey : '',
       updatedAt: nowIso
     };
+
+    const existingActive = normalizedPhone
+      ? members.find(
+          m =>
+            m.rejected !== true &&
+            m.status !== 'recusado' &&
+            m.active !== false &&
+            m.archived !== true &&
+            m.status !== 'inativo' &&
+            phonesMatch(m.phone, normalizedPhone)
+        )
+      : null;
+
+    if (existingActive) {
+      const otherName = existingActive.displayName || existingActive.name || 'outro participante';
+      addToast(`Este número de celular já está cadastrado para: ${otherName}!`, 'error');
+      setIsSubmitting(false);
+      return;
+    }
+
+    // Se já existiu um membro excluído com o mesmo número, readiciona-o a partir do mês atual
+    // sem contabilizar nos meses em que esteve fora.
+    const existingRemoved = normalizedPhone
+      ? members.find(
+          m =>
+            m.rejected !== true &&
+            m.status !== 'recusado' &&
+            (m.active === false || m.archived === true || m.status === 'inativo') &&
+            phonesMatch(m.phone, normalizedPhone)
+        )
+      : null;
+
+    if (existingRemoved) {
+      const rejoinMonth = `${String(new Date().getMonth() + 1).padStart(2, '0')}/${new Date().getFullYear()}`;
+      const nextPoolQuotas = { ...(existingRemoved.poolQuotas || {}), [activePoolId]: quotasVal };
+      const nextPoolPaymentStatus = { ...(existingRemoved.poolPaymentStatus || {}), [activePoolId]: poolPayEntry };
+      const rejoinPayload: Record<string, any> = {
+        displayName: newDisplayName.trim(),
+        name: newDisplayName.trim(),
+        phone: normalizedPhone,
+        quotas: isPrincipalLotofacilPool ? Math.max(1, quotasVal) : (existingRemoved.quotas || 0),
+        poolQuotas: nextPoolQuotas,
+        poolPaymentStatus: nextPoolPaymentStatus,
+        role: roleClean,
+        notes: newNotes.trim() || null,
+        ...(isPrincipalLotofacilPool ? {
+          paymentStatus: newPaymentStatus,
+          lastPaidMonth: newPaymentStatus === 'Pago' ? monthKey : (existingRemoved.lastPaidMonth || '')
+        } : {}),
+        updatedAt: nowIso,
+        approved: true,
+        active: true,
+        status: 'ativo',
+        archived: false,
+        previousRemovedMonth: existingRemoved.removedMonth || existingRemoved.previousRemovedMonth || null,
+        rejoinedMonth: rejoinMonth,
+        removedMonth: null,
+        removedAt: null
+      };
+
+      try {
+        if (existingRemoved.isLocalOnly) {
+          const local = getLocalMembers();
+          const updated = local.map(m => (m.id === existingRemoved.id ? { ...m, ...rejoinPayload } : m));
+          localStorage.setItem('bolao_local_members', JSON.stringify(updated));
+        } else {
+          await updateLinkedMemberDocs(db, existingRemoved, rejoinPayload);
+          if (newPaymentStatus === 'Pago' && quotasVal > 0) {
+            await addDoc(collection(db, 'payments'), {
+              userId: existingRemoved.memberDocId || existingRemoved.id,
+              memberId: existingRemoved.memberDocId || existingRemoved.id,
+              memberName: newDisplayName.trim(),
+              phone: normalizedPhone,
+              poolId: activePoolId,
+              lotteryType: activeLotteryType,
+              quotas: quotasVal,
+              amount: quotasVal * poolQuotaUnitValue,
+              month: monthKey,
+              status: 'Pago',
+              createdAt: serverTimestamp(),
+              homologatedBy: auth.currentUser?.email || 'Administrador'
+            }).catch(() => {});
+          }
+        }
+        setNewDisplayName('');
+        setNewPhone('');
+        setNewQuotas(1);
+        setNewRole('participant');
+        setNewNotes('');
+        setNewPaymentStatus('Pendente');
+        setShowAddForm(false);
+        addToast(`Participante "${newDisplayName.trim()}" adicionado novamente a partir de ${rejoinMonth}!`, 'success');
+        fetchMembers();
+      } catch (err) {
+        addToast('Erro ao readicionar participante.', 'error');
+      } finally {
+        setIsSubmitting(false);
+      }
+      return;
+    }
 
     // Gera ID determinístico antes da gravação para impedir duplicidade nuvem + dispositivo em timeout
     const newDocRef = doc(collection(db, 'members'));
@@ -1142,6 +1185,7 @@ export default function MembersList() {
       if (newPaymentStatus === 'Pago' && quotasVal > 0) {
         await addDoc(collection(db, 'payments'), {
           userId: generatedId,
+          memberId: generatedId,
           memberName: newDisplayName.trim(),
           phone: normalizedPhone,
           poolId: activePoolId,
@@ -1149,6 +1193,7 @@ export default function MembersList() {
           quotas: quotasVal,
           amount: quotasVal * poolQuotaUnitValue,
           month: monthKey,
+          status: 'Pago',
           createdAt: serverTimestamp(),
           homologatedBy: auth.currentUser?.email || 'Administrador'
         }).catch(() => {});
@@ -1212,16 +1257,6 @@ export default function MembersList() {
     );
   }, [sortedMembers, monthKey]);
 
-  const inactiveMembers = useMemo(() => {
-    return sortedMembers.filter(
-      m =>
-        m.approved !== false &&
-        m.rejected !== true &&
-        m.status !== 'recusado' &&
-        !isMemberActiveInMonth(m, monthKey)
-    );
-  }, [sortedMembers, monthKey]);
-
   const pendingJoinRequests = useMemo(() => {
     return sortedMembers.filter(
       m =>
@@ -1254,11 +1289,8 @@ export default function MembersList() {
     if (memberFilterTab === 'unpaid') {
       return approvedMembers.filter(m => !isMemberPaidInMonth(m, monthKey));
     }
-    if (memberFilterTab === 'inactive') {
-      return inactiveMembers;
-    }
     return approvedMembers;
-  }, [memberFilterTab, approvedMembers, inactiveMembers, poolPayments, monthKey, activePoolId, isPrincipalLotofacilPool]);
+  }, [memberFilterTab, approvedMembers, poolPayments, monthKey, activePoolId, isPrincipalLotofacilPool]);
 
   const totalMembers = approvedMembers.length;
   const totalQuotas = approvedMembers.reduce((sum, m) => sum + getMemberPoolQuotas(m), 0);
@@ -1328,8 +1360,7 @@ export default function MembersList() {
         const recentPastMonths = getPreviousMonths(currentMonthStr, 12);
         // Filtra quais desses meses anteriores estão pendentes (não quitados)
         const unpaidPastMonths = recentPastMonths.filter(pm => !isMemberPaidInMonth(m.member, pm));
-        const allPreviousPending = unpaidPastMonths.length > 0 ? unpaidPastMonths : [prevMonthStr];
-        const allPreviousPendingSorted = [...allPreviousPending].sort((a, b) => {
+        const allPreviousPendingSorted = [...unpaidPastMonths].sort((a, b) => {
           const [ma, ya] = a.split('/').map(Number);
           const [mb, yb] = b.split('/').map(Number);
           return (ya * 12 + ma) - (yb * 12 + mb);
@@ -1441,6 +1472,7 @@ export default function MembersList() {
                 </button>
 
                 {/* 2. Mês Anterior */}
+                {!isHistoricalAutoPaidMonth(prevMonthStr) && (
                 <button
                   type="button"
                   onClick={async () => {
@@ -1460,8 +1492,10 @@ export default function MembersList() {
                   </span>
                   <span className="text-amber-100 group-hover:translate-x-0.5 transition">➔</span>
                 </button>
+                )}
 
                 {/* 3. Quitar Todos os Meses Anteriores */}
+                {allPreviousPendingSorted.length > 0 && (
                 <button
                   type="button"
                   onClick={async () => {
@@ -1481,8 +1515,10 @@ export default function MembersList() {
                   </span>
                   <span className="text-purple-200 group-hover:translate-x-0.5 transition">➔</span>
                 </button>
+                )}
 
                 {/* 4. Quitar Todos os Meses Anteriores + Mês Atual */}
+                {allPreviousPendingSorted.length > 0 && (
                 <button
                   type="button"
                   onClick={async () => {
@@ -1502,6 +1538,7 @@ export default function MembersList() {
                   </span>
                   <span className="text-indigo-200 group-hover:translate-x-0.5 transition">➔</span>
                 </button>
+                )}
               </div>
 
               {/* Seção 2: Escolher Qual Mês Quitar */}
@@ -1757,20 +1794,6 @@ export default function MembersList() {
           >
             <span>📄</span>
             <span>Comprovantes</span>
-          </button>
-        )}
-        {isAdmin && (
-          <button
-            type="button"
-            onClick={() => setMemberFilterTab('inactive')}
-            className={`flex-1 sm:flex-initial py-2 px-2.5 sm:px-3 rounded-lg flex items-center justify-center gap-1.5 transition cursor-pointer font-bold whitespace-nowrap ${
-              memberFilterTab === 'inactive'
-                ? 'bg-slate-700 text-white shadow-xs font-black'
-                : 'text-gray-600 hover:text-gray-900 hover:bg-gray-200/70'
-            }`}
-          >
-            <span>🏚️</span>
-            <span>Desativados / Histórico ({inactiveMembers.length})</span>
           </button>
         )}
       </div>
@@ -2640,14 +2663,14 @@ export default function MembersList() {
                 <button
                   type="button"
                   onClick={async () => {
-                    if (window.confirm(`Deseja excluir/desativar o contato "${editingMember.displayName || editingMember.name}" a partir do mês atual? Ele continuará visível no histórico anterior.`)) {
+                    if (window.confirm(`Deseja excluir "${editingMember.displayName || editingMember.name}" do bolão a partir deste mês? Ele não contará mais dali pra frente, a menos que você adicione novamente.`)) {
                       await deleteMember(editingMember);
                       handleCloseEdit();
                     }
                   }}
                   className="w-full bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 py-2 rounded-lg text-xs font-bold transition cursor-pointer flex items-center justify-center gap-1.5"
                 >
-                  <span>🗑️</span> Excluir Contato (Manter Histórico)
+                  <span>🗑️</span> Excluir Contato
                 </button>
               </div>
             </form>

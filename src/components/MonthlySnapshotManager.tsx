@@ -23,9 +23,15 @@ export default function MonthlySnapshotManager() {
 
   const loadData = async () => {
     setLoading(true);
-    // Carregar Master List de membros
+    // Carregar Master List de membros (sem documentos recusados/duplicados)
     const membersSnap = await getDocs(collection(db, 'members'));
-    setAllMembers(sortMembersAsc(membersSnap.docs.map(d => ({ id: d.id, ...d.data() }))));
+    setAllMembers(
+      sortMembersAsc(
+        membersSnap.docs
+          .map(d => ({ id: d.id, ...d.data() } as any))
+          .filter(m => m.rejected !== true && m.status !== 'recusado')
+      )
+    );
 
     // Carregar Snapshot do mês
     const snapRef = doc(db, 'monthly_snapshots', selectedMonth);

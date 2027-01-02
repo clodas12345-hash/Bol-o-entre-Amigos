@@ -13,6 +13,7 @@ import {
 import { db } from '../lib/firebase';
 import { usePool } from '../lib/PoolContext';
 import { useToast } from './NotificationManager';
+import { isPrincipalLotofacilPoolCheck, isPaymentInActivePool } from '../lib/participantUtils';
 import { formatFirstAndLastName, normalizeBrazilianPhoneDigits } from '../lib/formatters';
 import {
   sendAppNotification,
@@ -44,17 +45,11 @@ export default function PixReceiptReminderBanner({ user, userData }: PixReceiptR
     activePool?.lotteryType || (selectedModality === 'megasena' ? 'megasena' : 'lotofacil');
   const activePoolId =
     activePool?.id || (activeLotteryType === 'megasena' ? 'default_megasena_pool' : 'default_lotofacil_pool');
-  const isPrincipalLotofacilPool =
-    activeLotteryType === 'lotofacil' &&
-    (activePoolId === 'default_lotofacil_pool' || Boolean(activePool?.name?.toLowerCase().includes('principal')));
+  const isPrincipalLotofacilPool = isPrincipalLotofacilPoolCheck(activePoolId, activeLotteryType, activePool?.name);
   const modalityLabel = activeLotteryType === 'megasena' ? 'Mega-Sena' : 'Lotofácil';
   const activePoolLabel = activePool?.name || `Bolão ${modalityLabel}`;
 
-  const isDocInActivePool = (item: any) => {
-    if (!item) return false;
-    if (item.poolId) return item.poolId === activePoolId;
-    return isPrincipalLotofacilPool && (!item.lotteryType || item.lotteryType === 'lotofacil');
-  };
+  const isDocInActivePool = (item: any) => isPaymentInActivePool(item, activePoolId, isPrincipalLotofacilPool);
   const currentMonthStr = useMemo(() => {
     const d = new Date();
     const m = String(d.getMonth() + 1).padStart(2, '0');

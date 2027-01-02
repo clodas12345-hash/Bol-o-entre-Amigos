@@ -2,8 +2,14 @@ import { useMemo } from 'react';
 import PageHeader from './PageHeader';
 import { usePool } from '../lib/PoolContext';
 import { useData } from '../lib/DataContext';
-import { isMemberActiveInMonth } from '../lib/formatters';
-import { getPoolQuotas, isConfirmedPaidPayment, paymentBelongsToMember } from '../lib/participantUtils';
+import { isMemberActiveInMonth, isHistoricalAutoPaidMonth } from '../lib/formatters';
+import {
+  getPoolQuotas,
+  isConfirmedPaidPayment,
+  paymentBelongsToMember,
+  isPrincipalLotofacilPoolCheck,
+  isPaymentInActivePool
+} from '../lib/participantUtils';
 
 export default function VisualChartsDashboard() {
   const { activePool, selectedModality } = usePool();
@@ -13,9 +19,7 @@ export default function VisualChartsDashboard() {
     activePool?.lotteryType || (selectedModality === 'megasena' ? 'megasena' : 'lotofacil');
   const activePoolId =
     activePool?.id || (activeLotteryType === 'megasena' ? 'default_megasena_pool' : 'default_lotofacil_pool');
-  const isPrincipalLotofacilPool =
-    activeLotteryType === 'lotofacil' &&
-    (activePoolId === 'default_lotofacil_pool' || Boolean(activePool?.name?.toLowerCase().includes('principal')));
+  const isPrincipalLotofacilPool = isPrincipalLotofacilPoolCheck(activePoolId, activeLotteryType, activePool?.name);
 
   const now = new Date();
   const currentMonthKey = `${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
@@ -39,14 +43,11 @@ export default function VisualChartsDashboard() {
   }, [allMembers, currentMonthKey, activePoolId, isPrincipalLotofacilPool]);
 
   const poolPayments = useMemo(() => {
-    return payments.filter(p => {
-      if (!isConfirmedPaidPayment(p)) return false;
-      if (p.poolId) return p.poolId === activePoolId;
-      return isPrincipalLotofacilPool && (!p.lotteryType || p.lotteryType === 'lotofacil');
-    });
+    return payments.filter(p => isConfirmedPaidPayment(p) && isPaymentInActivePool(p, activePoolId, isPrincipalLotofacilPool));
   }, [payments, activePoolId, isPrincipalLotofacilPool]);
 
   const isMemberPaidCurrentMonth = (member: any) => {
+    if (isHistoricalAutoPaidMonth(currentMonthKey)) return true;
     return poolPayments.some(p => p.month === currentMonthKey && paymentBelongsToMember(p, member));
   };
 
