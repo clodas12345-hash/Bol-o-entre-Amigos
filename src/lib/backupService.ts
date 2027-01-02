@@ -10,6 +10,7 @@ export const COLLECTIONS_TO_BACKUP = [
   'payments',
   'lotofacil_results',
   'megasena_results',
+  'special_pools',
   'chats',
   'polls'
 ];
@@ -177,6 +178,76 @@ export async function downloadFullBackup(): Promise<{ totalRecords: number; file
   const year = now.getFullYear();
   const fileName = `Backup_Bolão_Amigos_${day}_${month}_${year}.json`;
   
+  await downloadOrShareFile({
+    fileName,
+    content: jsonString,
+    mimeType: 'application/json'
+  });
+
+  recordBackupCompleted();
+
+  return { totalRecords, fileName };
+}
+
+function serializeValueForBackup(value: any): any {
+  if (value?.toDate && typeof value.toDate === 'function') {
+    return {
+      __type: 'timestamp',
+      seconds: value.seconds,
+      nanoseconds: value.nanoseconds
+    };
+  }
+  if (value instanceof Date) {
+    return {
+      __type: 'date',
+      value: value.toISOString()
+    };
+  }
+  return value;
+}
+
+export async function downloadInstantSnapshotBackup(
+  collectionsData: Record<string, any[]>
+): Promise<{ totalRecords: number; fileName: string }> {
+  const backupData: Record<string, any[]> = {
+    _metadata: [
+      {
+        id: 'meta',
+        data: {
+          app: 'Bolão Lotofácil & Mega-Sena Gestor',
+          exportedAt: new Date().toISOString(),
+          version: '2.1',
+          type: 'instant_local_snapshot'
+        }
+      }
+    ]
+  };
+
+  let totalRecords = 0;
+
+  for (const [colName, docs] of Object.entries(collectionsData)) {
+    if (!Array.isArray(docs)) continue;
+    backupData[colName] = docs.map((item, idx) => {
+      const id = String(item?.id || item?.uid || item?.docId || `${colName}_${idx}`);
+      const serializedData: Record<string, any> = {};
+      if (item && typeof item === 'object') {
+        for (const key in item) {
+          if (key === 'id') continue;
+          serializedData[key] = serializeValueForBackup(item[key]);
+        }
+      }
+      return { id, data: serializedData };
+    });
+    totalRecords += backupData[colName].length;
+  }
+
+  const jsonString = JSON.stringify(backupData, null, 2);
+  const now = new Date();
+  const day = String(now.getDate()).padStart(2, '0');
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const year = now.getFullYear();
+  const fileName = `Backup_Bolao_Amigos_${day}_${month}_${year}.json`;
+
   await downloadOrShareFile({
     fileName,
     content: jsonString,

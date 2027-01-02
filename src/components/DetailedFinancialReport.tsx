@@ -11,7 +11,8 @@ import {
   isPrincipalLotofacilPoolCheck,
   isPaymentInActivePool,
   getPoolQuotas,
-  getPoolPaymentState
+  getPoolPaymentState,
+  isLifetimeProtectedMember
 } from '../lib/participantUtils';
 import { useToast } from './NotificationManager';
 import PixPaymentArea from './PixPaymentArea';
@@ -477,6 +478,10 @@ export default function DetailedFinancialReport() {
   };
 
   const handleDeleteMemberPermanently = async (m: any) => {
+    if (isLifetimeProtectedMember(m)) {
+      addToast('O membro vitalício "Bolão da LotoFacil" não pode ser excluído.', 'error');
+      return;
+    }
     const memberName = m.displayName || m.resolvedName || m.name || 'Participante';
     if (!window.confirm(`Deseja excluir "${memberName}" do bolão a partir de ${monthKey}? Ele não contará mais dali pra frente, a menos que você adicione novamente.`)) {
       return;

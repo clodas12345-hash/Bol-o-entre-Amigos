@@ -11,7 +11,7 @@ import {
 } from 'firebase/firestore';
 import { db, isQuotaError } from './firebase';
 import { normalizeBrazilianPhoneDigits } from './formatters';
-import { phonesMatch } from './participantUtils';
+import { phonesMatch, isLifetimeProtectedMember, isBolaoLotofacilName, LIFETIME_LOTOFACIL_MEMBER_ID } from './participantUtils';
 import { MEGASENA_PRICES, calculateGamePrize } from './prizes';
 
 export type SpecialPoolStatus = 'open' | 'closed';
@@ -28,6 +28,8 @@ export interface SpecialPoolParticipant {
   paidAt?: string | null;
   receiptNote?: string | null;
   notes?: string | null;
+  fundingSource?: 'lotofacil_prizes' | 'member' | null;
+  prizeFundUsed?: number;
   addedAt: string;
 }
 
@@ -224,8 +226,133 @@ export function participantAlreadyInSpecialPool(
     if (normPhone && p.phone && phonesMatch(p.phone, normPhone)) {
       return true;
     }
+    if (
+      (candidate.linkedMemberId === LIFETIME_LOTOFACIL_MEMBER_ID || isBolaoLotofacilName(candidate.displayName)) &&
+      (isLifetimeProtectedMember(p) || p.fundingSource === 'lotofacil_prizes' || isBolaoLotofacilName(p.displayName))
+    ) {
+      return true;
+    }
     return false;
   });
+}
+
+export interface LotofacilPrizeFundUsage {
+  poolId: string;
+  poolTitle: string;
+  participantId: string;
+  amountUsed: number;
+}
+
+export interface LotofacilPrizeFundStats {
+  totalPrizesEarned: number;
+  totalUsedInSpecialPools: number;
+  availableBalance: number;
+  usageBreakdown: LotofacilPrizeFundUsage[];
+}
+
+export function isParticipantFundedByLotofacilPrizes(p?: Partial<SpecialPoolParticipant> | null): boolean {
+  if (!p) return false;
+  return Boolean(
+    p.fundingSource === 'lotofacil_prizes' ||
+    p.linkedMemberId === LIFETIME_LOTOFACIL_MEMBER_ID ||
+    isBolaoLotofacilName(p.displayName) ||
+    isLifetimeProtectedMember(p)
+  );
+}
+
+/**
+ * Calcula o saldo real de prêmios do Bolão da LotoFacil e quanto já foi abatido
+ * em todos os bolões especiais (abertos ou encerrados).
+ */
+export function computeLotofacilPrizeFundStats(params: {
+  allGames: any[];
+  lotofacilResults: any[];
+  specialPools: SpecialPool[];
+  exclude?: { poolId?: string; participantId?: string };
+}): LotofacilPrizeFundStats {
+  const { allGames = [], lotofacilResults = [], specialPools = [], exclude } = params;
+
+  // 1. Soma todos os prêmios oficiais dos jogos da Lotofácil (mesma lógica do FinancialDashboard)
+  const seenIds = new Set<string>();
+  let totalPrizesEarned = 0;
+
+  for (const game of allGames) {
+    if (!game) continue;
+    const gIsMega =
+      game.lotteryType === 'megasena' ||
+      game.type === 'megasena' ||
+      game.poolId === 'default_megasena_pool';
+    if (gIsMega) continue;
+
+    if (game.id) {
+      if (seenIds.has(game.id)) continue;
+      seenIds.add(game.id);
+    }
+
+    const rawContest = String(game.contestNumber || game.contest || '');
+    const m = rawContest.match(/\d{3,6}/);
+    const contestNumber = typeof game.contestNumber === 'number' && game.contestNumber > 0
+      ? game.contestNumber
+      : m ? Number(m[0]) : null;
+
+    const targetResult = contestNumber
+      ? lotofacilResults.find((r: any) => Number(r.contest) === contestNumber)
+      : null;
+
+    const savedPrize = Number(game.prizeAmount || game.customPrize || game.prize || 0);
+    if (targetResult && Array.isArray(targetResult.numbers) && targetResult.numbers.length > 0) {
+      const resDrawn = targetResult.numbers.map((n: any) => Number(n));
+      const gameNumbers: number[] = Array.isArray(game.numbers)
+        ? game.numbers.map((n: any) => Number(n))
+        : [];
+      const prizeInfo = calculateGamePrize(gameNumbers, resDrawn, game.customPrize, targetResult);
+      totalPrizesEarned += Number(prizeInfo?.prizeAmount) || 0;
+    } else {
+      totalPrizesEarned += savedPrize;
+    }
+  }
+
+  // 2. Soma tudo o que já foi abatido pelo membro "Bolão da LotoFacil" nos bolões especiais
+  let totalUsedInSpecialPools = 0;
+  const usageBreakdown: LotofacilPrizeFundUsage[] = [];
+
+  for (const pool of specialPools) {
+    if (!pool || !Array.isArray(pool.participants)) continue;
+    for (const p of pool.participants) {
+      if (!isParticipantFundedByLotofacilPrizes(p)) continue;
+      if (
+        exclude?.poolId &&
+        exclude?.participantId &&
+        pool.id === exclude.poolId &&
+        p.id === exclude.participantId
+      ) {
+        continue;
+      }
+      const used = typeof p.prizeFundUsed === 'number'
+        ? Math.max(0, p.prizeFundUsed)
+        : Math.max(0, Number(p.amountPaid) || 0);
+      if (used > 0) {
+        totalUsedInSpecialPools += used;
+        usageBreakdown.push({
+          poolId: pool.id,
+          poolTitle: pool.title || `Bolão Especial ${pool.year}`,
+          participantId: p.id,
+          amountUsed: used
+        });
+      }
+    }
+  }
+
+  const roundedEarned = Math.round(totalPrizesEarned * 100) / 100;
+  const roundedUsed = Math.round(totalUsedInSpecialPools * 100) / 100;
+  const availableBalance = Math.max(0, Math.round((roundedEarned - roundedUsed) * 100) / 100);
+
+  return {
+    totalPrizesEarned: roundedEarned,
+    totalUsedInSpecialPools: roundedUsed,
+    availableBalance,
+    usageBreakdown
+  };
 }
 
 function readLocalCache(): SpecialPool[] {

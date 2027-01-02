@@ -14,7 +14,14 @@
         "quotas": { "type": "number" },
         "notes": { "type": "string" },
         "paymentStatus": { "type": "string", "enum": ["Pago", "Pendente"] },
-        "approved": { "type": "boolean" }
+        "approved": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "archived": { "type": "boolean" },
+        "rejected": { "type": "boolean" },
+        "status": { "type": "string" },
+        "lifetimeMember": { "type": "boolean" },
+        "isProtectedFundMember": { "type": "boolean" },
+        "isSystemFund": { "type": "boolean" }
       },
       "required": ["uid", "email", "role"]
     },
@@ -31,6 +38,13 @@
         "notes": { "type": "string" },
         "paymentStatus": { "type": "string", "enum": ["Pago", "Pendente"] },
         "approved": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "archived": { "type": "boolean" },
+        "rejected": { "type": "boolean" },
+        "status": { "type": "string" },
+        "lifetimeMember": { "type": "boolean" },
+        "isProtectedFundMember": { "type": "boolean" },
+        "isSystemFund": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["displayName"]

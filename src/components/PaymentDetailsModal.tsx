@@ -3,7 +3,7 @@ import { doc, updateDoc, addDoc, collection, serverTimestamp, arrayUnion } from 
 import { db, auth } from '../lib/firebase';
 import { useToast } from './NotificationManager';
 import { formatFirstAndLastName, normalizeBrazilianPhoneDigits } from '../lib/formatters';
-import { updateLinkedMemberDocs, paymentBelongsToMember } from '../lib/participantUtils';
+import { updateLinkedMemberDocs, paymentBelongsToMember, isLifetimeProtectedMember } from '../lib/participantUtils';
 import { useData } from '../lib/DataContext';
 import { usePool } from '../lib/PoolContext';
 import PaymentThankYouWhatsAppModal, { PaymentThankYouPayload } from './PaymentThankYouWhatsAppModal';
@@ -233,6 +233,10 @@ export default function PaymentDetailsModal({
   };
 
   const handleDeleteMember = async () => {
+    if (isLifetimeProtectedMember(matchedMember) || isLifetimeProtectedMember(payment)) {
+      addToast('O membro vitalício "Bolão da LotoFacil" não pode ser excluído.', 'error');
+      return;
+    }
     const memberId = payment.memberId || payment.userId || matchedMember?.id;
     const memberName = displayName;
     const targetMonth = payment.month || `${String(new Date().getMonth() + 1).padStart(2, '0')}/${new Date().getFullYear()}`;
@@ -626,14 +630,20 @@ export default function PaymentDetailsModal({
 
         {/* Rodapé da Modal */}
         <div className="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
-          <button
-            type="button"
-            disabled={isUpdating}
-            onClick={handleDeleteMember}
-            className="px-4 py-2.5 rounded-xl bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 font-bold text-xs transition shadow-2xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-          >
-            <span>🗑️</span> Excluir Membro
-          </button>
+          {isLifetimeProtectedMember(matchedMember) || isLifetimeProtectedMember(payment) ? (
+            <span className="px-3 py-2 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[11px]">
+              Membro vitalício protegido
+            </span>
+          ) : (
+            <button
+              type="button"
+              disabled={isUpdating}
+              onClick={handleDeleteMember}
+              className="px-4 py-2.5 rounded-xl bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 font-bold text-xs transition shadow-2xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <span>🗑️</span> Excluir Membro
+            </button>
+          )}
           <button
             type="button"
             onClick={onClose}

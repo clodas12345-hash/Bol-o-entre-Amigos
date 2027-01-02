@@ -90,6 +90,10 @@ export default function TenDayGamePlanner({
   const [isFetchingNext, setIsFetchingNext] = useState<boolean>(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
 
+  // Estimativa de custo total do ciclo (dezenas x jogos por concurso x concursos planejados)
+  const [estimateDozens, setEstimateDozens] = useState<number>(stats.minNumbers);
+  const [estimateGamesPerContest, setEstimateGamesPerContest] = useState<number>(1);
+
   // Sugestão automática de concurso inicial baseada na busca ao vivo, último sorteio salvo ou maior aposta cadastrada
   const suggestedStartContest = useMemo(() => {
     if (liveNextInfo?.nextContest && liveNextInfo.nextContest > 0) {
@@ -198,6 +202,7 @@ export default function TenDayGamePlanner({
   useEffect(() => {
     setLiveNextInfo(null);
     setHasEditedContest(false);
+    setEstimateDozens(isMegaSena ? MEGASENA_STATS.minNumbers : LOTOFACIL_STATS.minNumbers);
     void fetchNextContestFromCaixa(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lotteryType]);
@@ -272,6 +277,25 @@ export default function TenDayGamePlanner({
       existingGames: poolGames
     });
   }, [parsedStartDate, parsedEndDate, startContestNum, targetDrawDaysCount, lotteryType, customBlockedDates, poolGames]);
+
+  const estimateDozenOptions = useMemo(() => {
+    const list: number[] = [];
+    for (let n = stats.minNumbers; n <= stats.maxNumbers; n++) {
+      list.push(n);
+    }
+    return list;
+  }, [stats.minNumbers, stats.maxNumbers]);
+
+  const safeEstimateDozens = estimateDozenOptions.includes(estimateDozens) ? estimateDozens : stats.minNumbers;
+  const safeEstimateGamesPerContest = Math.max(1, Math.min(999, Math.floor(Number(estimateGamesPerContest) || 1)));
+  const estimateUnitPrice = prices[safeEstimateDozens] || (isMegaSena ? 6.0 : 3.5);
+  const estimateCostPerContest = estimateUnitPrice * safeEstimateGamesPerContest;
+  const estimateTotalCycleCost = estimateCostPerContest * plan.summary.totalDrawDays;
+  const estimateMissingCount = useMemo(
+    () => plan.validDays.filter((d) => d.existingGamesCount === 0).length,
+    [plan.validDays]
+  );
+  const estimateMissingCost = estimateCostPerContest * estimateMissingCount;
 
   // Mantém o input de Data final sempre sincronizado visualmente quando estiver no modo por quantidade de dias
   const displayedEndDateStr = useMemo(() => {
@@ -765,6 +789,66 @@ export default function TenDayGamePlanner({
           <span className="text-[11px] text-slate-500">
             {plan.summary.totalCalendarSpanDays} dias corridos · {plan.summary.totalSkippedDays} sem sorteio/feriado
           </span>
+        </div>
+
+        {/* Estimativa de valor total do ciclo */}
+        <div className="pt-2.5 border-t border-slate-200/70 flex flex-col lg:flex-row lg:items-end justify-between gap-3">
+          <div className="grid grid-cols-2 sm:flex sm:items-end gap-2.5">
+            <div className="min-w-[160px]">
+              <label
+                htmlFor="planner-estimate-dozens"
+                className="block text-[11px] font-semibold text-slate-600 mb-1"
+              >
+                Dezenas por aposta
+              </label>
+              <select
+                id="planner-estimate-dozens"
+                value={safeEstimateDozens}
+                onChange={(e) => setEstimateDozens(Number(e.target.value))}
+                className="w-full h-9 px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-900 focus:outline-none focus:border-slate-400 cursor-pointer tabular-nums"
+              >
+                {estimateDozenOptions.map((qty) => (
+                  <option key={qty} value={qty}>
+                    {qty} dez. (R$ {(prices[qty] || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="sm:w-28">
+              <label
+                htmlFor="planner-estimate-games"
+                className="block text-[11px] font-semibold text-slate-600 mb-1"
+              >
+                Jogos/conc.
+              </label>
+              <input
+                id="planner-estimate-games"
+                type="number"
+                min={1}
+                max={999}
+                value={safeEstimateGamesPerContest}
+                onChange={(e) => setEstimateGamesPerContest(Math.max(1, Math.min(999, parseInt(e.target.value, 10) || 1)))}
+                className="w-full h-9 px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-bold text-slate-900 focus:outline-none focus:border-slate-400 tabular-nums"
+              />
+            </div>
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200/80 px-3 py-2 flex flex-col sm:items-end tabular-nums">
+            <span className="text-[11px] font-medium text-slate-500">
+              Valor total estimado ({plan.summary.totalDrawDays} conc. × {safeEstimateGamesPerContest} {safeEstimateGamesPerContest === 1 ? 'jogo' : 'jogos'})
+            </span>
+            <div className="flex items-baseline flex-wrap sm:justify-end gap-x-2">
+              <span className="text-sm font-extrabold text-emerald-700">
+                R$ {estimateTotalCycleCost.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              </span>
+              {estimateMissingCount > 0 && estimateMissingCount < plan.summary.totalDrawDays && (
+                <span className="text-[11px] text-slate-500">
+                  ({estimateMissingCount} sem aposta: R$ {estimateMissingCost.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
+                </span>
+              )}
+            </div>
+          </div>
         </div>
       </div>
 

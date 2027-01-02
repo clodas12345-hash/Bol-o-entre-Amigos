@@ -50,6 +50,29 @@ service cloud.firestore {
     function isValidMemberWrite(data) {
       return isNonNegativeNumberOrNull(data, 'quotas');
     }
+    function isProtectedLifetimeDoc(id, data) {
+      return id == 'bolao_da_lotofacil_vitalicio'
+        || (data != null && (
+          ('lifetimeMember' in data && data.lifetimeMember == true)
+          || ('isProtectedFundMember' in data && data.isProtectedFundMember == true)
+        ));
+    }
+    function isValidLifetimeState(data) {
+      return (!('active' in data) || data.active == true)
+        && (!('archived' in data) || data.archived == false)
+        && (!('rejected' in data) || data.rejected == false)
+        && (!('approved' in data) || data.approved == true)
+        && (!('status' in data) || !(data.status in ['inativo', 'recusado']))
+        && (!('lifetimeMember' in data) || data.lifetimeMember == true)
+        && (!('isProtectedFundMember' in data) || data.isProtectedFundMember == true);
+    }
+    function isAllowedMemberCreate(id, nextData) {
+      return !isProtectedLifetimeDoc(id, nextData) || isValidLifetimeState(nextData);
+    }
+    function isAllowedMemberUpdate(id, existingData, nextData) {
+      return (!isProtectedLifetimeDoc(id, existingData) && !isProtectedLifetimeDoc(id, nextData))
+        || isValidLifetimeState(nextData);
+    }
     function isValidPool(data) {
       return isValidLotteryType(data)
         && (!('name' in data) || data.name == null || (data.name is string && data.name.size() <= 160));
@@ -81,17 +104,19 @@ service cloud.firestore {
         && (!('message' in data) || data.message == null || (data.message is string && data.message.size() <= 2000));
     }
 
-    // Users & Members (preserva login por celular; exclusão restrita a administrador autenticado)
+    // Users & Members (preserva login por celular; membro vitalício Bolão da LotoFacil blindado contra exclusão/desativação)
     match /users/{uid} {
       allow read: if true;
-      allow create, update: if isValidId(uid) && isValidMemberWrite(request.resource.data);
-      allow delete: if isValidId(uid) && isAdmin();
+      allow create: if isValidId(uid) && isValidMemberWrite(request.resource.data) && isAllowedMemberCreate(uid, request.resource.data);
+      allow update: if isValidId(uid) && isValidMemberWrite(request.resource.data) && isAllowedMemberUpdate(uid, resource.data, request.resource.data);
+      allow delete: if isValidId(uid) && isAdmin() && !isProtectedLifetimeDoc(uid, resource.data);
     }
 
     match /members/{memberId} {
       allow read: if true;
-      allow create, update: if isValidId(memberId) && isValidMemberWrite(request.resource.data);
-      allow delete: if isValidId(memberId) && isAdmin();
+      allow create: if isValidId(memberId) && isValidMemberWrite(request.resource.data) && isAllowedMemberCreate(memberId, request.resource.data);
+      allow update: if isValidId(memberId) && isValidMemberWrite(request.resource.data) && isAllowedMemberUpdate(memberId, resource.data, request.resource.data);
+      allow delete: if isValidId(memberId) && isAdmin() && !isProtectedLifetimeDoc(memberId, resource.data);
     }
 
     // Pools & Games

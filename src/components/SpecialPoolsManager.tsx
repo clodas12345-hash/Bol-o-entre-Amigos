@@ -51,6 +51,12 @@ import {
 import { normalizeGameNumbersKey } from '../lib/UploadContext';
 import { MEGASENA_PRICES } from '../lib/prizes';
 import {
+  LIFETIME_LOTOFACIL_MEMBER_ID,
+  LIFETIME_LOTOFACIL_MEMBER_NAME,
+  isBolaoLotofacilName,
+  isLifetimeProtectedMember
+} from '../lib/participantUtils';
+import {
   SpecialPool,
   SpecialPoolParticipant,
   SpecialPoolBet,
@@ -63,7 +69,9 @@ import {
   computeParticipantFinancials,
   computeSpecialPoolSummary,
   evaluateSpecialPoolResults,
-  participantAlreadyInSpecialPool
+  participantAlreadyInSpecialPool,
+  computeLotofacilPrizeFundStats,
+  isParticipantFundedByLotofacilPrizes
 } from '../lib/specialPoolsService';
 
 interface UploadedBetCandidate {
@@ -109,7 +117,7 @@ const parseBRLInput = (raw: string): number => {
 const formatDezena = (n: number) => String(n).padStart(2, '0');
 
 export default function SpecialPoolsManager() {
-  const { members: annualMembers } = useData();
+  const { members: annualMembers, games: allGames, lotofacilResults = [] } = useData();
   const { isAdmin, isCounselor } = usePermissions();
   const canManage = isAdmin || isCounselor;
   const { addToast } = useToast();
@@ -381,9 +389,22 @@ export default function SpecialPoolsManager() {
   const activeAnnualMembers = useMemo(
     () =>
       annualMembers
-        .filter(m => m.approved !== false && m.rejected !== true && m.active !== false && m.status !== 'inativo' && m.status !== 'recusado')
+        .filter(m =>
+          isLifetimeProtectedMember(m) ||
+          (m.approved !== false && m.rejected !== true && m.active !== false && m.status !== 'inativo' && m.status !== 'recusado')
+        )
         .sort((a, b) => (a.displayName || '').localeCompare(b.displayName || '', 'pt-BR', { sensitivity: 'base' })),
     [annualMembers]
+  );
+
+  const prizeFundStats = useMemo(
+    () =>
+      computeLotofacilPrizeFundStats({
+        allGames,
+        lotofacilResults,
+        specialPools: pools
+      }),
+    [allGames, lotofacilResults, pools]
   );
 
   useEffect(() => {
@@ -594,28 +615,65 @@ export default function SpecialPoolsManager() {
 
       const newEntries: SpecialPoolParticipant[] = [];
       let skipped = 0;
+      let usedPrizeInBatch = 0;
+      let lotofacilAddedMsg = '';
 
       for (const id of selectedIds) {
         const member = activeAnnualMembers.find(m => m.id === id);
         if (!member) continue;
-        if (participantAlreadyInSpecialPool(activePool, { linkedMemberId: member.id, phone: member.phone })) {
+        const isFundMember = isLifetimeProtectedMember(member);
+        if (
+          participantAlreadyInSpecialPool(activePool, {
+            linkedMemberId: member.id,
+            phone: member.phone,
+            displayName: member.displayName || member.name
+          })
+        ) {
           skipped++;
           continue;
         }
         const quotas = Math.max(1, parseInt(selectedAnnualMap[id] || '1', 10) || 1);
         const due = quotas * activePool.quotaValue;
-        newEntries.push({
-          id: `sp_p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          linkedMemberId: member.id,
-          source: 'annual',
-          displayName: (member.displayName || member.name || 'Participante').trim(),
-          phone: normalizeBrazilianPhoneDigits(member.phone || ''),
-          quotas,
-          amountPaid: due,
-          paymentStatus: 'Pago',
-          paidAt: nowIso,
-          addedAt: nowIso
-        });
+
+        if (isFundMember) {
+          const available = Math.max(0, prizeFundStats.availableBalance - usedPrizeInBatch);
+          const funded = Math.round(Math.min(due, available) * 100) / 100;
+          usedPrizeInBatch += funded;
+          const remainingAfter = Math.max(0, Math.round((available - funded) * 100) / 100);
+          const pStatus: 'Pago' | 'Parcial' | 'Pendente' =
+            funded >= due && due > 0 ? 'Pago' : funded > 0 ? 'Parcial' : 'Pendente';
+          lotofacilAddedMsg = funded > 0
+            ? ` Abatido ${formatBRL(funded)} dos prêmios do ${LIFETIME_LOTOFACIL_MEMBER_NAME} (saldo restante: ${formatBRL(remainingAfter)}).`
+            : ` Sem saldo de prêmios no ${LIFETIME_LOTOFACIL_MEMBER_NAME} (adicionado como Pendente).`;
+          newEntries.push({
+            id: `sp_p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            linkedMemberId: LIFETIME_LOTOFACIL_MEMBER_ID,
+            source: 'annual',
+            displayName: LIFETIME_LOTOFACIL_MEMBER_NAME,
+            phone: '',
+            quotas,
+            amountPaid: funded,
+            paymentStatus: pStatus,
+            paidAt: funded > 0 ? nowIso : null,
+            fundingSource: 'lotofacil_prizes',
+            prizeFundUsed: funded,
+            receiptNote: funded > 0 ? `Pago com saldo de prêmios do ${LIFETIME_LOTOFACIL_MEMBER_NAME}` : null,
+            addedAt: nowIso
+          });
+        } else {
+          newEntries.push({
+            id: `sp_p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            linkedMemberId: member.id,
+            source: 'annual',
+            displayName: (member.displayName || member.name || 'Participante').trim(),
+            phone: normalizeBrazilianPhoneDigits(member.phone || ''),
+            quotas,
+            amountPaid: due,
+            paymentStatus: 'Pago',
+            paidAt: nowIso,
+            addedAt: nowIso
+          });
+        }
       }
 
       if (newEntries.length === 0) {
@@ -628,9 +686,9 @@ export default function SpecialPoolsManager() {
           participants: [...activePool.participants, ...newEntries]
         });
         addToast(
-          newEntries.length === 1
-            ? `${newEntries[0].displayName} adicionado(a) com cota(s) paga(s)!`
-            : `${newEntries.length} participante(s) adicionado(s) com cotas pagas!${skipped > 0 ? ` (${skipped} já estava(m))` : ''}`,
+          (newEntries.length === 1
+            ? `${newEntries[0].displayName} adicionado(a)!`
+            : `${newEntries.length} participante(s) adicionado(s)!${skipped > 0 ? ` (${skipped} já estava(m))` : ''}`) + lotofacilAddedMsg,
           'success'
         );
         setShowAddParticipant(false);
@@ -648,32 +706,74 @@ export default function SpecialPoolsManager() {
       addToast('Informe o nome do participante externo ou use a agenda.', 'error');
       return;
     }
-    const cleanPhone = extPhone.trim() ? normalizeBrazilianPhoneDigits(extPhone) : '';
+    const isExtFundMember = isBolaoLotofacilName(extName);
+    const cleanPhone = isExtFundMember ? '' : (extPhone.trim() ? normalizeBrazilianPhoneDigits(extPhone) : '');
+    if (
+      isExtFundMember &&
+      participantAlreadyInSpecialPool(activePool, {
+        linkedMemberId: LIFETIME_LOTOFACIL_MEMBER_ID,
+        displayName: LIFETIME_LOTOFACIL_MEMBER_NAME
+      })
+    ) {
+      addToast(`"${LIFETIME_LOTOFACIL_MEMBER_NAME}" já está inscrito neste bolão especial!`, 'info');
+      return;
+    }
     if (cleanPhone && participantAlreadyInSpecialPool(activePool, { phone: cleanPhone })) {
       addToast('Este telefone já está inscrito neste bolão especial!', 'error');
       return;
     }
     const quotas = Math.max(1, parseInt(extQuotas, 10) || 1);
     const due = quotas * activePool.quotaValue;
-    const entry: SpecialPoolParticipant = {
-      id: `sp_p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      linkedMemberId: null,
-      source: 'external',
-      displayName: extName.trim(),
-      phone: cleanPhone,
-      quotas,
-      amountPaid: due,
-      paymentStatus: 'Pago',
-      paidAt: nowIso,
-      notes: extNotes.trim() || null,
-      addedAt: nowIso
-    };
+
+    let entry: SpecialPoolParticipant;
+    let successMsg: string;
+
+    if (isExtFundMember) {
+      const funded = Math.round(Math.min(due, prizeFundStats.availableBalance) * 100) / 100;
+      const remainingAfter = Math.max(0, Math.round((prizeFundStats.availableBalance - funded) * 100) / 100);
+      const pStatus: 'Pago' | 'Parcial' | 'Pendente' =
+        funded >= due && due > 0 ? 'Pago' : funded > 0 ? 'Parcial' : 'Pendente';
+      entry = {
+        id: `sp_p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        linkedMemberId: LIFETIME_LOTOFACIL_MEMBER_ID,
+        source: 'annual',
+        displayName: LIFETIME_LOTOFACIL_MEMBER_NAME,
+        phone: '',
+        quotas,
+        amountPaid: funded,
+        paymentStatus: pStatus,
+        paidAt: funded > 0 ? nowIso : null,
+        fundingSource: 'lotofacil_prizes',
+        prizeFundUsed: funded,
+        receiptNote: funded > 0 ? `Pago com saldo de prêmios do ${LIFETIME_LOTOFACIL_MEMBER_NAME}` : null,
+        notes: extNotes.trim() || null,
+        addedAt: nowIso
+      };
+      successMsg = funded > 0
+        ? `${LIFETIME_LOTOFACIL_MEMBER_NAME} adicionado! Abatido ${formatBRL(funded)} dos prêmios (saldo restante: ${formatBRL(remainingAfter)}).`
+        : `${LIFETIME_LOTOFACIL_MEMBER_NAME} adicionado como Pendente (sem saldo de prêmios disponível).`;
+    } else {
+      entry = {
+        id: `sp_p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        linkedMemberId: null,
+        source: 'external',
+        displayName: extName.trim(),
+        phone: cleanPhone,
+        quotas,
+        amountPaid: due,
+        paymentStatus: 'Pago',
+        paidAt: nowIso,
+        notes: extNotes.trim() || null,
+        addedAt: nowIso
+      };
+      successMsg = `${entry.displayName} adicionado(a) com cota(s) paga(s)!`;
+    }
 
     try {
       await updateSpecialPool(activePool.id, {
         participants: [...activePool.participants, entry]
       });
-      addToast(`${entry.displayName} adicionado(a) com cota(s) paga(s)!`, 'success');
+      addToast(successMsg, 'success');
       setShowAddParticipant(false);
       setExtName('');
       setExtPhone('');
@@ -693,6 +793,7 @@ export default function SpecialPoolsManager() {
     const due = quotas * activePool.quotaValue;
     const status: 'Pago' | 'Parcial' | 'Pendente' = paid >= due ? 'Pago' : paid > 0 ? 'Parcial' : 'Pendente';
 
+    const isFundParticipant = isParticipantFundedByLotofacilPrizes(editingParticipant);
     const updatedList = activePool.participants.map(p =>
       p.id === editingParticipant.id
         ? {
@@ -701,6 +802,7 @@ export default function SpecialPoolsManager() {
             amountPaid: paid,
             paymentStatus: status,
             paidAt: paid > 0 ? (p.paidAt || new Date().toISOString()) : null,
+            ...(isFundParticipant ? { fundingSource: 'lotofacil_prizes' as const, prizeFundUsed: paid } : {}),
             receiptNote: editPReceiptNote.trim() || null,
             notes: editPNotes.trim() || null
           }
@@ -725,8 +827,28 @@ export default function SpecialPoolsManager() {
 
     const currentFin = computeParticipantFinancials(p, activePool.quotaValue);
     const nextDue = nextQuotas * activePool.quotaValue;
-    // Se já estava quitado (padrão do bolão especial), acompanha o valor total pago automaticamente
-    const nextPaid = currentFin.status === 'Pago' ? nextDue : Math.max(0, Number(p.amountPaid) || 0);
+    const isFundParticipant = isParticipantFundedByLotofacilPrizes(p);
+
+    let nextPaid: number;
+    let nextPrizeUsed: number | undefined;
+    let toastMsg = `${p.displayName}: ${nextQuotas} cota(s) (${formatBRL(nextDue)})`;
+
+    if (isFundParticipant) {
+      const availExclSelf = computeLotofacilPrizeFundStats({
+        allGames,
+        lotofacilResults,
+        specialPools: pools,
+        exclude: { poolId: activePool.id, participantId: p.id }
+      }).availableBalance;
+      nextPrizeUsed = Math.round(Math.min(nextDue, availExclSelf) * 100) / 100;
+      nextPaid = nextPrizeUsed;
+      const remAfter = Math.max(0, Math.round((availExclSelf - nextPrizeUsed) * 100) / 100);
+      toastMsg = `${p.displayName}: ${nextQuotas} cota(s) • Abatido ${formatBRL(nextPrizeUsed)} (saldo restante: ${formatBRL(remAfter)})`;
+    } else {
+      // Se já estava quitado (padrão do bolão especial), acompanha o valor total pago automaticamente
+      nextPaid = currentFin.status === 'Pago' ? nextDue : Math.max(0, Number(p.amountPaid) || 0);
+    }
+
     const nextStatus: 'Pago' | 'Parcial' | 'Pendente' =
       nextPaid >= nextDue && nextDue > 0 ? 'Pago' : nextPaid > 0 ? 'Parcial' : 'Pendente';
 
@@ -737,7 +859,12 @@ export default function SpecialPoolsManager() {
             quotas: nextQuotas,
             amountPaid: nextPaid,
             paymentStatus: nextStatus,
-            paidAt: nextPaid > 0 ? (item.paidAt || new Date().toISOString()) : null
+            paidAt: nextPaid > 0 ? (item.paidAt || new Date().toISOString()) : null,
+            ...(isFundParticipant ? {
+              fundingSource: 'lotofacil_prizes' as const,
+              prizeFundUsed: nextPrizeUsed,
+              receiptNote: (nextPrizeUsed || 0) > 0 ? `Pago com saldo de prêmios do ${LIFETIME_LOTOFACIL_MEMBER_NAME}` : null
+            } : {})
           }
         : item
     );
@@ -745,7 +872,7 @@ export default function SpecialPoolsManager() {
     setUpdatingQuotaParticipantId(p.id);
     try {
       await updateSpecialPool(activePool.id, { participants: updatedList });
-      addToast(`${p.displayName}: ${nextQuotas} cota(s) (${formatBRL(nextDue)})`, 'success');
+      addToast(toastMsg, 'success');
     } catch {
       addToast('Erro ao atualizar cotas.', 'error');
     } finally {
@@ -756,14 +883,46 @@ export default function SpecialPoolsManager() {
   const handleMarkParticipantFullPaid = async (p: SpecialPoolParticipant) => {
     if (!activePool || isClosed) return;
     const due = (Number(p.quotas) || 1) * activePool.quotaValue;
+    const isFundParticipant = isParticipantFundedByLotofacilPrizes(p);
+    let nextPaid = due;
+    let nextStatus: 'Pago' | 'Parcial' | 'Pendente' = 'Pago';
+    let toastMsg = `Pagamento integral de ${p.displayName} confirmado!`;
+
+    if (isFundParticipant) {
+      const availExclSelf = computeLotofacilPrizeFundStats({
+        allGames,
+        lotofacilResults,
+        specialPools: pools,
+        exclude: { poolId: activePool.id, participantId: p.id }
+      }).availableBalance;
+      nextPaid = Math.round(Math.min(due, availExclSelf) * 100) / 100;
+      if (nextPaid <= 0) {
+        addToast(`Sem saldo de prêmios disponível no ${LIFETIME_LOTOFACIL_MEMBER_NAME} para abater.`, 'info');
+        return;
+      }
+      nextStatus = nextPaid >= due && due > 0 ? 'Pago' : 'Parcial';
+      const remAfter = Math.max(0, Math.round((availExclSelf - nextPaid) * 100) / 100);
+      toastMsg = `Abatido ${formatBRL(nextPaid)} dos prêmios do ${LIFETIME_LOTOFACIL_MEMBER_NAME} (saldo restante: ${formatBRL(remAfter)}).`;
+    }
+
     const updatedList = activePool.participants.map(item =>
       item.id === p.id
-        ? { ...item, amountPaid: due, paymentStatus: 'Pago' as const, paidAt: new Date().toISOString() }
+        ? {
+            ...item,
+            amountPaid: nextPaid,
+            paymentStatus: nextStatus,
+            paidAt: nextPaid > 0 ? new Date().toISOString() : null,
+            ...(isFundParticipant ? {
+              fundingSource: 'lotofacil_prizes' as const,
+              prizeFundUsed: nextPaid,
+              receiptNote: `Pago com saldo de prêmios do ${LIFETIME_LOTOFACIL_MEMBER_NAME}`
+            } : {})
+          }
         : item
     );
     try {
       await updateSpecialPool(activePool.id, { participants: updatedList });
-      addToast(`Pagamento integral de ${p.displayName} confirmado!`, 'success');
+      addToast(toastMsg, 'success');
     } catch {
       addToast('Erro ao registrar pagamento.', 'error');
     }
@@ -771,9 +930,13 @@ export default function SpecialPoolsManager() {
 
   const handleRemoveParticipant = async (p: SpecialPoolParticipant) => {
     if (!activePool || isClosed) return;
+    const isFundParticipant = isParticipantFundedByLotofacilPrizes(p);
+    const refundAmount = typeof p.prizeFundUsed === 'number' ? p.prizeFundUsed : (Number(p.amountPaid) || 0);
     setConfirmDialog({
-      title: 'Remover participante do evento',
-      message: `Remover "${p.displayName}" de ${activePool.title}? Isso não afeta o cadastro do bolão anual.`,
+      title: 'Remover participante deste bolão especial',
+      message: isFundParticipant
+        ? `Remover "${p.displayName}" de ${activePool.title}? O membro vitalício continua salvo no bolão e o valor abatido (${formatBRL(refundAmount)}) voltará automaticamente para o saldo de prêmios.`
+        : `Remover "${p.displayName}" de ${activePool.title}? Isso não afeta o cadastro do bolão anual.`,
       onConfirm: async () => {
         const nextParticipants = activePool.participants.filter(item => item.id !== p.id);
         const nextBets = activePool.bets.map(b => ({
@@ -781,7 +944,12 @@ export default function SpecialPoolsManager() {
           participantIds: b.participantIds.filter(id => id !== p.id)
         }));
         await updateSpecialPool(activePool.id, { participants: nextParticipants, bets: nextBets });
-        addToast(`${p.displayName} removido(a) do bolão especial.`, 'info');
+        addToast(
+          isFundParticipant
+            ? `${p.displayName} removido deste bolão especial. Saldo de ${formatBRL(refundAmount)} devolvido aos prêmios.`
+            : `${p.displayName} removido(a) do bolão especial.`,
+          'info'
+        );
       }
     });
   };
@@ -1357,11 +1525,17 @@ export default function SpecialPoolsManager() {
                       <div className="space-y-1 min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-bold text-slate-900 text-sm">{p.displayName}</span>
-                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                            p.source === 'external' ? 'bg-amber-50 text-amber-800 border border-amber-200' : 'bg-blue-50 text-blue-700 border border-blue-200'
-                          }`}>
-                            {p.source === 'external' ? 'Externo' : 'Do Bolão Anual'}
-                          </span>
+                          {isParticipantFundedByLotofacilPrizes(p) ? (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-emerald-50 text-emerald-800 border border-emerald-200">
+                              Vitalício • Prêmios Lotofácil
+                            </span>
+                          ) : (
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                              p.source === 'external' ? 'bg-amber-50 text-amber-800 border border-amber-200' : 'bg-blue-50 text-blue-700 border border-blue-200'
+                            }`}>
+                              {p.source === 'external' ? 'Externo' : 'Do Bolão Anual'}
+                            </span>
+                          )}
                           <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
                             fin.status === 'Pago'
                               ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
@@ -1376,6 +1550,11 @@ export default function SpecialPoolsManager() {
                           {p.phone && <span className="font-mono">{formatPhoneDisplay(p.phone)}</span>}
                           <span><strong>{fin.quotas}</strong> cota(s) = <strong>{formatBRL(fin.amountDue)}</strong></span>
                           <span>Pago: <strong className="text-emerald-700">{formatBRL(fin.amountPaid)}</strong></span>
+                          {isParticipantFundedByLotofacilPrizes(p) && (
+                            <span className="text-purple-700 font-semibold">
+                              Saldo prêmios restante: {formatBRL(prizeFundStats.availableBalance)}
+                            </span>
+                          )}
                           {fin.amountPending > 0 && <span>Falta: <strong className="text-rose-600">{formatBRL(fin.amountPending)}</strong></span>}
                           {prize > 0 && <span>Prêmio estimado: <strong className="text-purple-700">{formatBRL(prize)}</strong></span>}
                         </div>
@@ -1957,7 +2136,18 @@ export default function SpecialPoolsManager() {
                       </div>
 
                       <input type="text" required placeholder="Nome completo *" value={extName} onChange={e => setExtName(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2.5 text-xs" />
-                      <input type="tel" placeholder="WhatsApp / Celular (com DDD)" value={extPhone} onChange={e => setExtPhone(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2.5 text-xs" />
+                      {isBolaoLotofacilName(extName) && (() => {
+                        const duePreview = Math.max(1, parseInt(extQuotas, 10) || 1) * activePool.quotaValue;
+                        const deductPreview = Math.round(Math.min(duePreview, prizeFundStats.availableBalance) * 100) / 100;
+                        const remPreview = Math.max(0, Math.round((prizeFundStats.availableBalance - deductPreview) * 100) / 100);
+                        return (
+                          <div className="text-[11px] text-emerald-950 bg-emerald-50 border border-emerald-300 p-2.5 rounded-xl space-y-0.5 tabular-nums">
+                            <p className="font-black">Pagamento automático via Prêmios do {LIFETIME_LOTOFACIL_MEMBER_NAME}</p>
+                            <p>Saldo disponível: <strong>{formatBRL(prizeFundStats.availableBalance)}</strong> • Abatimento: <strong>{formatBRL(deductPreview)}</strong> • Restará: <strong>{formatBRL(remPreview)}</strong></p>
+                          </div>
+                        );
+                      })()}
+                      <input type="tel" placeholder="WhatsApp / Celular (com DDD)" value={extPhone} onChange={e => setExtPhone(e.target.value)} disabled={isBolaoLotofacilName(extName)} className="w-full border border-slate-300 rounded-xl p-2.5 text-xs disabled:bg-slate-100" />
                       <div className="grid grid-cols-2 gap-2">
                         <div>
                           <label className="block text-[10px] font-bold text-slate-600 mb-1">Cotas</label>
@@ -1975,15 +2165,21 @@ export default function SpecialPoolsManager() {
                           />
                         </div>
                         <div>
-                          <label className="block text-[10px] font-bold text-slate-600 mb-1">Total Pago (automático)</label>
+                          <label className="block text-[10px] font-bold text-slate-600 mb-1">
+                            {isBolaoLotofacilName(extName) ? 'Abatido dos Prêmios' : 'Total Pago (automático)'}
+                          </label>
                           <div className="w-full border border-emerald-200 bg-emerald-50 text-emerald-900 rounded-xl p-2 text-xs font-black">
-                            {formatBRL(Math.max(1, parseInt(extQuotas, 10) || 1) * activePool.quotaValue)}
+                            {isBolaoLotofacilName(extName)
+                              ? formatBRL(Math.min(Math.max(1, parseInt(extQuotas, 10) || 1) * activePool.quotaValue, prizeFundStats.availableBalance))
+                              : formatBRL(Math.max(1, parseInt(extQuotas, 10) || 1) * activePool.quotaValue)}
                           </div>
                         </div>
                       </div>
                       <input type="text" placeholder="Observações (opcional)" value={extNotes} onChange={e => setExtNotes(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2.5 text-xs" />
                       <p className="text-[10px] text-amber-800 bg-amber-50 p-2 rounded-lg">
-                        Entra automaticamente como <strong>Pago</strong> e fica salvo <strong>somente</strong> neste bolão especial.
+                        {isBolaoLotofacilName(extName)
+                          ? <>Membro vitalício vinculado: o valor pago será <strong>abatido automaticamente</strong> do saldo de prêmios do <strong>{LIFETIME_LOTOFACIL_MEMBER_NAME}</strong>.</>
+                          : <>Entra automaticamente como <strong>Pago</strong> e fica salvo <strong>somente</strong> neste bolão especial.</>}
                       </p>
                     </>
                   ) : (
@@ -2079,9 +2275,18 @@ export default function SpecialPoolsManager() {
                                     }
                                   />
                                   <div className="min-w-0">
-                                    <div className="text-xs font-bold text-slate-900 truncate">{m.displayName}</div>
+                                    <div className="text-xs font-bold text-slate-900 truncate flex items-center gap-1.5">
+                                      <span>{m.displayName}</span>
+                                      {isLifetimeProtectedMember(m) && (
+                                        <span className="text-[9px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-full uppercase shrink-0">
+                                          Vitalício
+                                        </span>
+                                      )}
+                                    </div>
                                     <div className="text-[10px] text-slate-500 truncate">
-                                      {m.phone ? formatPhoneDisplay(m.phone) : 'Sem telefone'}
+                                      {isLifetimeProtectedMember(m)
+                                        ? `Saldo de prêmios disponível: ${formatBRL(prizeFundStats.availableBalance)}`
+                                        : (m.phone ? formatPhoneDisplay(m.phone) : 'Sem telefone')}
                                       {already ? ' • Já no bolão' : ''}
                                     </div>
                                   </div>

@@ -6,6 +6,78 @@ export type CanonicalRole = 'admin' | 'counselor' | 'participant';
 export const ADMIN_EMAIL = 'clodas12345@gmail.com';
 export const ADMIN_PHONE_NORMALIZED = '5511953292570';
 
+export const LIFETIME_LOTOFACIL_MEMBER_ID = 'bolao_da_lotofacil_vitalicio';
+export const LIFETIME_LOTOFACIL_MEMBER_NAME = 'Bolão da LotoFacil';
+
+/**
+ * Normaliza um nome para comparação sem acentos, minúsculo e sem espaços extras.
+ */
+export function normalizeNameKey(name?: string | null): string {
+  return String(name || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Verifica se o nome corresponde ao fundo vitalício "Bolão da LotoFacil".
+ */
+export function isBolaoLotofacilName(name?: string | null): boolean {
+  return normalizeNameKey(name) === 'bolao da lotofacil';
+}
+
+/**
+ * Indica se o participante é o membro vitalício protegido "Bolão da LotoFacil"
+ * que nunca pode ser excluído ou desativado.
+ */
+export function isLifetimeProtectedMember(member?: any): boolean {
+  if (!member) return false;
+  if (
+    member.id === LIFETIME_LOTOFACIL_MEMBER_ID ||
+    member.uid === LIFETIME_LOTOFACIL_MEMBER_ID ||
+    member.userDocId === LIFETIME_LOTOFACIL_MEMBER_ID ||
+    member.memberDocId === LIFETIME_LOTOFACIL_MEMBER_ID ||
+    member.linkedMemberId === LIFETIME_LOTOFACIL_MEMBER_ID
+  ) {
+    return true;
+  }
+  if (member.lifetimeMember === true || member.isProtectedFundMember === true) {
+    return true;
+  }
+  return isBolaoLotofacilName(member.displayName || member.name || member.memberName);
+}
+
+/**
+ * Documento canônico do membro vitalício "Bolão da LotoFacil".
+ */
+export function createLifetimeLotofacilMemberDoc(overrides: Record<string, any> = {}): Record<string, any> {
+  return {
+    id: LIFETIME_LOTOFACIL_MEMBER_ID,
+    uid: LIFETIME_LOTOFACIL_MEMBER_ID,
+    memberDocId: LIFETIME_LOTOFACIL_MEMBER_ID,
+    collectionName: 'members',
+    displayName: LIFETIME_LOTOFACIL_MEMBER_NAME,
+    name: LIFETIME_LOTOFACIL_MEMBER_NAME,
+    phone: '',
+    email: '',
+    role: 'participant',
+    quotas: 1,
+    approved: true,
+    active: true,
+    archived: false,
+    rejected: false,
+    status: 'ativo',
+    lifetimeMember: true,
+    isProtectedFundMember: true,
+    isSystemFund: true,
+    paymentStatus: 'Pago',
+    lastPaidMonth: '',
+    ...overrides
+  };
+}
+
 /**
  * Padroniza qualquer variação histórica de papel para o conjunto canônico:
  * 'admin' | 'counselor' | 'participant'.
@@ -287,13 +359,39 @@ export async function updateLinkedMemberDocs(
   member: any,
   patch: Record<string, any>
 ): Promise<{ updatedCount: number; errors: any[] }> {
+  const safePatch = { ...patch };
+  if (isLifetimeProtectedMember(member)) {
+    const blocksDeactivation =
+      safePatch.active === false ||
+      safePatch.archived === true ||
+      safePatch.rejected === true ||
+      safePatch.approved === false ||
+      safePatch.status === 'inativo' ||
+      safePatch.status === 'recusado';
+    delete safePatch.active;
+    delete safePatch.archived;
+    delete safePatch.rejected;
+    delete safePatch.approved;
+    delete safePatch.removedMonth;
+    delete safePatch.removedAt;
+    if (safePatch.status === 'inativo' || safePatch.status === 'recusado') {
+      delete safePatch.status;
+    }
+    if (blocksDeactivation && Object.keys(safePatch).length === 0) {
+      return {
+        updatedCount: 0,
+        errors: [{ target: { col: 'members', id: LIFETIME_LOTOFACIL_MEMBER_ID }, err: new Error(`O membro vitalício "${LIFETIME_LOTOFACIL_MEMBER_NAME}" não pode ser excluído ou desativado.`) }]
+      };
+    }
+  }
+
   const targets = getLinkedDocTargets(member);
   const errors: any[] = [];
   let updatedCount = 0;
 
   for (const t of targets) {
     try {
-      await updateDoc(doc(db, t.col, t.id), patch);
+      await updateDoc(doc(db, t.col, t.id), safePatch);
       updatedCount++;
     } catch (err: any) {
       // Ignora not-found em espelho antigo, registra outros erros
@@ -313,6 +411,13 @@ export async function deleteLinkedMemberDocs(
   db: Firestore,
   member: any
 ): Promise<{ deletedCount: number; errors: any[] }> {
+  if (isLifetimeProtectedMember(member)) {
+    return {
+      deletedCount: 0,
+      errors: [{ target: { col: 'members', id: LIFETIME_LOTOFACIL_MEMBER_ID }, err: new Error(`O membro vitalício "${LIFETIME_LOTOFACIL_MEMBER_NAME}" não pode ser excluído.`) }]
+    };
+  }
+
   const targets = getLinkedDocTargets(member);
   const errors: any[] = [];
   let deletedCount = 0;
@@ -541,9 +646,10 @@ export function mergeParticipantsLists(
   const ingest = (rawItem: any, defaultCol?: 'users' | 'members') => {
     if (!rawItem || !rawItem.id) return;
     const item = rawItem.collectionName || !defaultCol ? rawItem : { ...rawItem, collectionName: defaultCol };
-    // Ignora documentos fantasma vazios e documentos recusados/duplicados já higienizados
+    // Ignora documentos fantasma vazios e documentos recusados/duplicados já higienizados (nunca ignora o membro vitalício)
     if (isPhantomDoc(item)) return;
-    if (item.rejected === true || item.status === 'recusado') return;
+    const isLifetime = isLifetimeProtectedMember(item);
+    if (!isLifetime && (item.rejected === true || item.status === 'recusado')) return;
     const idx = findMatchIndex(item);
     if (idx === -1) {
       const role = normalizeRole(item.role);
@@ -555,13 +661,43 @@ export function mergeParticipantsLists(
         ...item,
         role,
         phone: normalizeBrazilianPhoneDigits(item.phone || '') || '',
-        displayName: (item.displayName || item.name || '').trim(),
+        displayName: (isLifetime ? LIFETIME_LOTOFACIL_MEMBER_NAME : (item.displayName || item.name || '')).trim(),
+        ...(isLifetime ? {
+          name: LIFETIME_LOTOFACIL_MEMBER_NAME,
+          approved: true,
+          active: true,
+          archived: false,
+          rejected: false,
+          status: 'ativo',
+          lifetimeMember: true,
+          isProtectedFundMember: true,
+          isSystemFund: true,
+          paymentStatus: 'Pago'
+        } : {}),
         userDocId: item.collectionName === 'users' && !item.isLocalOnly ? item.id : item.userDocId,
         memberDocId: item.collectionName === 'members' && !item.isLocalOnly ? item.id : item.memberDocId,
         linkedDocs
       });
     } else {
-      result[idx] = mergeTwoMemberDocs(result[idx], item);
+      const merged = mergeTwoMemberDocs(result[idx], item);
+      if (isLifetimeProtectedMember(merged)) {
+        result[idx] = {
+          ...merged,
+          displayName: LIFETIME_LOTOFACIL_MEMBER_NAME,
+          name: LIFETIME_LOTOFACIL_MEMBER_NAME,
+          approved: true,
+          active: true,
+          archived: false,
+          rejected: false,
+          status: 'ativo',
+          lifetimeMember: true,
+          isProtectedFundMember: true,
+          isSystemFund: true,
+          paymentStatus: 'Pago'
+        };
+      } else {
+        result[idx] = merged;
+      }
     }
   };
 
@@ -569,6 +705,15 @@ export function mergeParticipantsLists(
   membersList.forEach(item => ingest(item, 'members'));
   usersList.forEach(item => ingest(item, 'users'));
   localList.forEach(item => ingest(item));
+
+  // Garante que o membro vitalício "Bolão da LotoFacil" sempre exista na lista
+  if (!result.some(m => isLifetimeProtectedMember(m))) {
+    result.push(
+      createLifetimeLotofacilMemberDoc({
+        linkedDocs: [{ col: 'members', id: LIFETIME_LOTOFACIL_MEMBER_ID }]
+      })
+    );
+  }
 
   return result;
 }

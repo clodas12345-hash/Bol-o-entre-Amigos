@@ -1,11 +1,16 @@
-import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
-import { collection, onSnapshot, query, orderBy, limit } from 'firebase/firestore';
+import React, { createContext, useContext, useState, useEffect, useMemo, useRef } from 'react';
+import { collection, onSnapshot, query, orderBy, limit, doc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db, isQuotaError, handleFirestoreError, OperationType } from './firebase';
 import { usePool } from './PoolContext';
 import { usePermissions } from './PermissionsContext';
 import { useToast } from '../components/NotificationManager';
 import { fetchLotteryResultDirectly } from './apiHelper';
-import { mergeParticipantsLists } from './participantUtils';
+import {
+  mergeParticipantsLists,
+  LIFETIME_LOTOFACIL_MEMBER_ID,
+  createLifetimeLotofacilMemberDoc,
+  isLifetimeProtectedMember
+} from './participantUtils';
 
 export interface CollectionCapacity {
   key: string;
@@ -93,6 +98,7 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
   const [isSyncing, setIsSyncing] = useState(false);
   const [gamesReady, setGamesReady] = useState(false);
   const [localMembersVersion, setLocalMembersVersion] = useState(0);
+  const ensuredLifetimeRef = useRef(false);
 
   const { setIsQuotaExceeded } = usePool();
   const { isAdmin } = usePermissions();
@@ -153,6 +159,8 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
       // Se um participante voltou a ser explicitamente aprovado no servidor, não fica oculto localmente
       const reapprovedIds = new Set<string>();
       const filtered = list.filter(m => {
+        // O membro vitalício "Bolão da LotoFacil" nunca pode ser filtrado ou excluído
+        if (isLifetimeProtectedMember(m)) return true;
         const isRejectedOnServer = m.rejected === true || m.status === 'recusado';
         if (isRejectedOnServer) return false;
         const linkedIds = [m.id, m.userDocId, m.memberDocId].filter(Boolean).map(String);
@@ -214,6 +222,23 @@ export function DataProvider({ children, userId }: { children: React.ReactNode; 
 
     const unsubMembers = onSnapshot(collection(db, 'members'), (mSnap) => {
       membersData = mSnap.docs.map(d => ({ id: d.id, collectionName: 'members', ...d.data() }));
+      if (!ensuredLifetimeRef.current) {
+        ensuredLifetimeRef.current = true;
+        const existsInCloud = membersData.some(m => isLifetimeProtectedMember(m));
+        if (!existsInCloud) {
+          void setDoc(
+            doc(db, 'members', LIFETIME_LOTOFACIL_MEMBER_ID),
+            {
+              ...createLifetimeLotofacilMemberDoc(),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp()
+            },
+            { merge: true }
+          ).catch(err => {
+            console.warn('[Sync] Não foi possível gravar membro vitalício na nuvem agora:', err);
+          });
+        }
+      }
       updateCombined();
     }, (err) => {
       console.warn('[Sync] Erro no snapshot de members:', err);

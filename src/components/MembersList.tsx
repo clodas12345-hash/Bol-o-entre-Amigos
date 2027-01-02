@@ -15,7 +15,8 @@ import {
   getSnapshotDocIdForPool,
   isPrincipalLotofacilPoolCheck,
   isPaymentInActivePool,
-  normalizeRole
+  normalizeRole,
+  isLifetimeProtectedMember
 } from '../lib/participantUtils';
 import { useNavigate, useLocation, Navigate } from 'react-router-dom';
 import { usePool } from '../lib/PoolContext';
@@ -145,6 +146,7 @@ export default function MembersList() {
   }, [payments, activePoolId, isPrincipalLotofacilPool]);
 
   const isMemberPaidInMonth = (member: any, targetMonthKey: string) => {
+    if (isLifetimeProtectedMember(member)) return true;
     if (isHistoricalAutoPaidMonth(targetMonthKey)) return true;
 
     const paidInPoolRecords = poolPayments.some(p =>
@@ -892,6 +894,10 @@ export default function MembersList() {
   };
 
   const rejectJoinRequest = async (member: any) => {
+    if (isLifetimeProtectedMember(member)) {
+      addToast('O membro vitalício "Bolão da LotoFacil" não pode ser excluído.', 'error');
+      return;
+    }
     if (!isAdmin) {
       addToast('Apenas administradores podem recusar solicitações.', 'error');
       return;
@@ -962,6 +968,10 @@ export default function MembersList() {
   };
 
   const deleteMember = async (member: any) => {
+    if (isLifetimeProtectedMember(member)) {
+      addToast('O membro vitalício "Bolão da LotoFacil" não pode ser excluído.', 'error');
+      return;
+    }
     if (!isAdmin) {
       addToast('Apenas administradores podem excluir membros.', 'error');
       return;
@@ -1250,10 +1260,11 @@ export default function MembersList() {
   const approvedMembers = useMemo(() => {
     return sortedMembers.filter(
       m =>
-        m.approved !== false &&
-        m.rejected !== true &&
-        m.status !== 'recusado' &&
-        isMemberActiveInMonth(m, monthKey)
+        isLifetimeProtectedMember(m) ||
+        (m.approved !== false &&
+          m.rejected !== true &&
+          m.status !== 'recusado' &&
+          isMemberActiveInMonth(m, monthKey))
     );
   }, [sortedMembers, monthKey]);
 
@@ -2190,6 +2201,11 @@ export default function MembersList() {
                           <div className="min-w-0">
                             <div className="font-semibold text-slate-900 text-sm truncate flex items-center gap-1.5">
                               {memberName}
+                              {isLifetimeProtectedMember(member) && (
+                                <span className="text-[9px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-full uppercase shrink-0">
+                                  Vitalício
+                                </span>
+                              )}
                               {member.isLocalOnly && (
                                 <span className="text-[9px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded-full uppercase">
                                   Dispositivo
@@ -2660,18 +2676,24 @@ export default function MembersList() {
                     {isSavingEdit ? 'Salvando...' : 'Salvar Alterações'}
                   </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (window.confirm(`Deseja excluir "${editingMember.displayName || editingMember.name}" do bolão a partir deste mês? Ele não contará mais dali pra frente, a menos que você adicione novamente.`)) {
-                      await deleteMember(editingMember);
-                      handleCloseEdit();
-                    }
-                  }}
-                  className="w-full bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 py-2 rounded-lg text-xs font-bold transition cursor-pointer flex items-center justify-center gap-1.5"
-                >
-                  <span>🗑️</span> Excluir Contato
-                </button>
+                {isLifetimeProtectedMember(editingMember) ? (
+                  <div className="w-full bg-emerald-50 text-emerald-800 border border-emerald-200 py-2 px-3 rounded-lg text-[11px] font-bold text-center">
+                    Membro vitalício protegido — não pode ser excluído
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (window.confirm(`Deseja excluir "${editingMember.displayName || editingMember.name}" do bolão a partir deste mês? Ele não contará mais dali pra frente, a menos que você adicione novamente.`)) {
+                        await deleteMember(editingMember);
+                        handleCloseEdit();
+                      }
+                    }}
+                    className="w-full bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 py-2 rounded-lg text-xs font-bold transition cursor-pointer flex items-center justify-center gap-1.5"
+                  >
+                    <span>🗑️</span> Excluir Contato
+                  </button>
+                )}
               </div>
             </form>
           </div>

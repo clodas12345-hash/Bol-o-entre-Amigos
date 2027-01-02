@@ -11,6 +11,9 @@ import { extractContestNumber, parseDateSafely } from './GameHistory';
 import { useToast } from './NotificationManager';
 import PaymentThankYouWhatsAppModal, { PaymentThankYouPayload } from './PaymentThankYouWhatsAppModal';
 import ScheduledPixManager from './ScheduledPixManager';
+import { subscribeSpecialPools, computeLotofacilPrizeFundStats, SpecialPool } from '../lib/specialPoolsService';
+import { downloadInstantSnapshotBackup } from '../lib/backupService';
+import { Copy, Check, MessageCircle, Download, Loader2 } from 'lucide-react';
 
 export const evaluateGamePrize = (game: any, savedResultsList: any[] = []): number => {
   const contestNumber = extractContestNumber(game.contestNumber || game.contest);
@@ -34,7 +37,7 @@ export const evaluateGamePrize = (game: any, savedResultsList: any[] = []): numb
 };
 
 export default function FinancialDashboard() {
-  const { activePool } = usePool();
+  const { activePool, pools } = usePool();
   const { isMobile } = useResponsiveLayout();
   const { addToast } = useToast();
   const [selectedYear, setSelectedYear] = useState(new Date().getFullYear().toString());
@@ -54,6 +57,14 @@ export default function FinancialDashboard() {
   const [pendingItems, setPendingItems] = useState<any[]>([]);
   const [isQuickValidating, setIsQuickValidating] = useState<boolean>(false);
   const [thankYouQueue, setThankYouQueue] = useState<PaymentThankYouPayload[]>([]);
+  const [specialPools, setSpecialPools] = useState<SpecialPool[]>([]);
+  const [copiedSummary, setCopiedSummary] = useState(false);
+  const [isExportingBackup, setIsExportingBackup] = useState(false);
+
+  useEffect(() => {
+    const unsub = subscribeSpecialPools(setSpecialPools);
+    return () => unsub();
+  }, []);
 
   useEffect(() => {
     const unsub = onSnapshot(collection(db, 'pending_receipts'), (snap) => {
@@ -343,8 +354,20 @@ export default function FinancialDashboard() {
     return payments.reduce((sum: number, p: any) => sum + (Number(p.amount) || 0), 0);
   }, [payments]);
 
+  const prizeFundStats = useMemo(
+    () =>
+      computeLotofacilPrizeFundStats({
+        allGames,
+        lotofacilResults,
+        specialPools
+      }),
+    [allGames, lotofacilResults, specialPools]
+  );
+
+  const usedPrizeInSpecial = !isMegaSena ? prizeFundStats.totalUsedInSpecialPools : 0;
+
   const allTimeArrecadado = Math.max(allPaymentsTotal, paidMembersTotal);
-  const allTimeSaldo = allTimeArrecadado + allTimePrizes - allTimeApostasCost;
+  const allTimeSaldo = allTimeArrecadado + allTimePrizes - allTimeApostasCost - usedPrizeInSpecial;
 
   // Valores ativos de exibição de acordo com a aba de escopo selecionada
   const isCurrentMonthScope = viewScope === 'current_month';
@@ -356,6 +379,108 @@ export default function FinancialDashboard() {
   const displayWinningCount = isCurrentMonthScope 
     ? currentMonthGames.filter(g => g.isWinning).length 
     : processedGames.filter(g => g.isWinning).length;
+
+  const formatBRL = (val: number) =>
+    `R$ ${Number(val || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+  const whatsappSummaryText = useMemo(() => {
+    const modalityLabel = isMegaSena ? 'Mega-Sena' : 'Lotofácil';
+    const scopeLabel = isCurrentMonthScope
+      ? `Mês Vigente (${currentMonthStr})`
+      : 'Acumulado Histórico Geral';
+    const todayStr = new Date().toLocaleDateString('pt-BR');
+
+    const lines: string[] = [
+      `*Prestação de Contas — ${modalityLabel}*`,
+      `Período: ${scopeLabel}`,
+      '',
+      `Arrecadado: ${formatBRL(displayArrecadado)}`,
+      `Gasto em apostas: ${formatBRL(displayApostas)} (${displayGamesCount} ${displayGamesCount === 1 ? 'jogo' : 'jogos'})`,
+      `Prêmios ganhos: ${formatBRL(displayPrizes)} (${displayWinningCount} ${displayWinningCount === 1 ? 'premiado' : 'premiados'})`
+    ];
+
+    if (!isMegaSena && usedPrizeInSpecial > 0) {
+      if (isCurrentMonthScope) {
+        lines.push(
+          '',
+          `Fundo Bolão da LotoFacil (acumulado):`,
+          `• Abatido em bolões especiais: - ${formatBRL(usedPrizeInSpecial)}`,
+          `• Saldo de prêmios restante: ${formatBRL(prizeFundStats.availableBalance)}`
+        );
+      } else {
+        lines.push(
+          `Abatido em bolões especiais: - ${formatBRL(usedPrizeInSpecial)}`,
+          `Prêmios restantes (Bolão da LotoFacil): ${formatBRL(prizeFundStats.availableBalance)}`
+        );
+      }
+    }
+
+    lines.push(
+      '',
+      `*Saldo líquido:* ${formatBRL(displaySaldo)}`,
+      '',
+      `Atualizado em ${todayStr}`
+    );
+
+    return lines.join('\n');
+  }, [
+    isMegaSena,
+    isCurrentMonthScope,
+    currentMonthStr,
+    displayArrecadado,
+    displayApostas,
+    displayGamesCount,
+    displayPrizes,
+    displayWinningCount,
+    usedPrizeInSpecial,
+    prizeFundStats.availableBalance,
+    displaySaldo
+  ]);
+
+  const whatsappSummaryUrl = `https://api.whatsapp.com/send?text=${encodeURIComponent(whatsappSummaryText)}`;
+
+  const handleCopySummary = async () => {
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(whatsappSummaryText);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = whatsappSummaryText;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+      }
+      setCopiedSummary(true);
+      addToast?.('Prestação de contas copiada! Pronto para colar no WhatsApp.', 'success');
+      window.setTimeout(() => setCopiedSummary(false), 2500);
+    } catch {
+      addToast?.('Não foi possível copiar o resumo automaticamente.', 'error');
+    }
+  };
+
+  const handleInstantJsonBackup = async () => {
+    setIsExportingBackup(true);
+    try {
+      const { totalRecords } = await downloadInstantSnapshotBackup({
+        pools,
+        games: allGames,
+        members,
+        payments,
+        lotofacil_results: lotofacilResults,
+        megasena_results: megasenaResults,
+        special_pools: specialPools
+      });
+      addToast?.(`Backup JSON salvo (${totalRecords} registros).`, 'success');
+    } catch {
+      addToast?.('Erro ao gerar o arquivo de backup JSON.', 'error');
+    } finally {
+      setIsExportingBackup(false);
+    }
+  };
 
   // Montagem dinâmica dos meses para o gráfico anual
   const monthsNames = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
@@ -629,6 +754,67 @@ export default function FinancialDashboard() {
           <div className="text-[10px] text-purple-100 font-semibold mt-0.5">
             {displayGamesCount} {displayGamesCount === 1 ? 'aposta cadastrada' : 'apostas cadastradas'}
           </div>
+        </div>
+      </div>
+
+      {!isMegaSena && usedPrizeInSpecial > 0 && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-950 tabular-nums">
+          <div>
+            <span className="font-bold">Saldo de Prêmios — Bolão da LotoFacil:</span>{' '}
+            <span>Ganhos: R$ {prizeFundStats.totalPrizesEarned.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</span>
+            <span className="mx-1.5 text-amber-400">·</span>
+            <span className="text-rose-700 font-semibold">
+              Abatido em bolões especiais: - R$ {usedPrizeInSpecial.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+            </span>
+          </div>
+          <span className="font-black text-emerald-800 whitespace-nowrap">
+            Restante: R$ {prizeFundStats.availableBalance.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+          </span>
+        </div>
+      )}
+
+      {/* Ações rápidas: Prestação de contas WhatsApp + Backup JSON */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-50 border border-slate-200/80 rounded-xl px-3 py-2.5">
+        <span className="text-xs font-semibold text-slate-600">
+          Compartilhar &amp; Segurança
+        </span>
+        <div className="flex items-center flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={handleCopySummary}
+            className="h-9 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            {copiedSummary ? (
+              <Check className="w-3.5 h-3.5 text-emerald-600" />
+            ) : (
+              <Copy className="w-3.5 h-3.5 text-slate-500" />
+            )}
+            <span>{copiedSummary ? 'Copiado!' : 'Copiar Resumo'}</span>
+          </button>
+
+          <a
+            href={whatsappSummaryUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="h-9 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition inline-flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <MessageCircle className="w-3.5 h-3.5" />
+            <span>Enviar no WhatsApp</span>
+          </a>
+
+          <button
+            type="button"
+            disabled={isExportingBackup}
+            onClick={() => void handleInstantJsonBackup()}
+            className="h-9 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60"
+          >
+            {isExportingBackup ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-500" />
+            ) : (
+              <Download className="w-3.5 h-3.5 text-slate-500" />
+            )}
+            <span>{isExportingBackup ? 'Gerando...' : 'Backup JSON'}</span>
+          </button>
         </div>
       </div>
 

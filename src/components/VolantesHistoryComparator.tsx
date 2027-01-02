@@ -3,6 +3,7 @@ import { calculateGamePrize, LOTOFACIL_PRICES, MEGASENA_PRICES } from '../lib/pr
 import { useToast } from './NotificationManager';
 import { fetchLotteryResultDirectly } from '../lib/apiHelper';
 import { usePermissions } from '../lib/PermissionsContext';
+import { useData } from '../lib/DataContext';
 import { formatAnyDateBR } from '../lib/formatters';
 
 interface VolantesHistoryComparatorProps {
@@ -23,8 +24,17 @@ interface ContestInfo {
   prize14Winners?: number;
   prize14Amount?: number;
   prize13Winners?: number;
+  prize13Amount?: number;
   prize12Winners?: number;
+  prize12Amount?: number;
   prize11Winners?: number;
+  prize11Amount?: number;
+  prize6Winners?: number;
+  prize6Amount?: number;
+  prize5Winners?: number;
+  prize5Amount?: number;
+  prize4Winners?: number;
+  prize4Amount?: number;
   isFuture?: boolean;
 }
 
@@ -50,11 +60,13 @@ export default function VolantesHistoryComparator({
   onClose,
   onOpenPrizeSplit
 }: VolantesHistoryComparatorProps) {
-  const effectiveIsMega = isMegaSena || games.some(g => g.lotteryType === 'megasena' || g.type === 'megasena' || g.poolId === 'default_megasena_pool');
+  const effectiveIsMega = isMegaSena;
   const modalityKey: 'megasena' | 'lotofacil' = effectiveIsMega ? 'megasena' : 'lotofacil';
   const expectedDrawnCount = effectiveIsMega ? 6 : 15;
   const { addToast } = useToast();
   const { isAdmin, isCounselor } = usePermissions();
+  const { lotofacilResults = [], megasenaResults = [] } = useData();
+  const savedResultsList = effectiveIsMega ? megasenaResults : lotofacilResults;
   const isAdminOrCounselor = isAdmin || isCounselor;
   const [isLoading, setIsLoading] = useState(false);
   const [contestsCache, setContestsCache] = useState<Record<number, ContestInfo>>({});
@@ -64,44 +76,49 @@ export default function VolantesHistoryComparator({
   const [manualContestOverrides, setManualContestOverrides] = useState<Record<string, number>>({});
   const [selectedReceiptUrl, setSelectedReceiptUrl] = useState<string | null>(null);
 
-  // Mapeia todos os números de concursos únicos mencionados nos jogos
+  const mapApiResultToContestInfo = (data: any): ContestInfo => ({
+    contest: Number(data.contest),
+    date: data.date,
+    numbers: (data.numbers || []).map((n: any) => Number(n)),
+    accumulated: data.accumulated,
+    prize15Winners: data.prize15Winners,
+    prize15Amount: data.prize15Amount,
+    prize14Winners: data.prize14Winners,
+    prize14Amount: data.prize14Amount,
+    prize13Winners: data.prize13Winners,
+    prize13Amount: data.prize13Amount,
+    prize12Winners: data.prize12Winners,
+    prize12Amount: data.prize12Amount,
+    prize11Winners: data.prize11Winners,
+    prize11Amount: data.prize11Amount,
+    prize6Winners: data.prize6Winners,
+    prize6Amount: data.prize6Amount,
+    prize5Winners: data.prize5Winners,
+    prize5Amount: data.prize5Amount,
+    prize4Winners: data.prize4Winners,
+    prize4Amount: data.prize4Amount,
+  });
+
+  // Mapeia todos os números de concursos únicos mencionados nos jogos (inclui contestNumber)
   const uniqueContestNumbers = useMemo(() => {
     const set = new Set<number>();
     games.forEach(g => {
-      const c = extractContestNumber(g.contest);
-      if (c && c > 1000) {
+      const c = extractContestNumber(g.contestNumber || g.contest);
+      if (c && c > 0) {
         set.add(c);
       }
     });
     return Array.from(set).sort((a, b) => b - a);
   }, [games]);
 
+  const uniqueContestKey = uniqueContestNumbers.join(',');
+
   // Função para buscar um concurso específico na API da Caixa
   const fetchContestData = async (contestNum: number): Promise<ContestInfo | null> => {
     try {
       const data = await fetchLotteryResultDirectly(modalityKey, contestNum);
       if (data && Array.isArray(data.numbers) && data.numbers.length === expectedDrawnCount) {
-        return {
-          contest: data.contest,
-          date: data.date,
-          numbers: data.numbers,
-          accumulated: data.accumulated,
-          prize15Winners: data.prize15Winners,
-          prize15Amount: data.prize15Amount,
-          prize14Winners: data.prize14Winners,
-          prize14Amount: data.prize14Amount,
-          prize13Winners: data.prize13Winners,
-          prize12Winners: data.prize12Winners,
-          prize11Winners: data.prize11Winners,
-          ...(effectiveIsMega ? {
-            prize6Winners: (data as any).prize6Winners,
-            prize6Amount: (data as any).prize6Amount,
-            prize5Winners: (data as any).prize5Winners,
-            prize5Amount: (data as any).prize5Amount,
-            prize4Winners: (data as any).prize4Winners,
-            prize4Amount: (data as any).prize4Amount,
-          } : {})
-        } as ContestInfo;
+        return mapApiResultToContestInfo(data);
       }
     } catch (e) {
       console.warn(`Erro ao buscar dados do concurso ${contestNum}:`, e);
@@ -114,27 +131,7 @@ export default function VolantesHistoryComparator({
     try {
       const data = await fetchLotteryResultDirectly(modalityKey, 'latest');
       if (data && Array.isArray(data.numbers) && data.numbers.length === expectedDrawnCount) {
-        const info: ContestInfo = {
-          contest: data.contest,
-          date: data.date,
-          numbers: data.numbers,
-          accumulated: data.accumulated,
-          prize15Winners: data.prize15Winners,
-          prize15Amount: data.prize15Amount,
-          prize14Winners: data.prize14Winners,
-          prize14Amount: data.prize14Amount,
-          prize13Winners: data.prize13Winners,
-          prize12Winners: data.prize12Winners,
-          prize11Winners: data.prize11Winners,
-          ...(effectiveIsMega ? {
-            prize6Winners: (data as any).prize6Winners,
-            prize6Amount: (data as any).prize6Amount,
-            prize5Winners: (data as any).prize5Winners,
-            prize5Amount: (data as any).prize5Amount,
-            prize4Winners: (data as any).prize4Winners,
-            prize4Amount: (data as any).prize4Amount,
-          } : {})
-        } as ContestInfo;
+        const info = mapApiResultToContestInfo(data);
         setLatestCaixaContest(info);
         setContestsCache(prev => ({ ...prev, [info.contest]: info }));
         return info;
@@ -145,54 +142,79 @@ export default function VolantesHistoryComparator({
     return null;
   };
 
-  // Carrega automaticamente todos os concursos necessários
+  // Carrega automaticamente os resultados salvos no app e completa apenas o que faltar na API da Caixa
   const runAutoComparison = async () => {
     setIsLoading(true);
-    addToast('⚡ Varredura iniciada: Cruzando todas as apostas com os concursos oficiais da Caixa...', 'info');
-    const timeoutId = setTimeout(() => setIsLoading(false), 3500);
     try {
-      // 1. Puxa o mais recente
+      // 1. Aproveita imediatamente os resultados oficiais já carregados em memória
+      const newCache: Record<number, ContestInfo> = {};
+      savedResultsList.forEach((r: any) => {
+        const cNum = Number(r?.contest);
+        if (cNum > 0 && Array.isArray(r?.numbers) && r.numbers.length === expectedDrawnCount) {
+          newCache[cNum] = mapApiResultToContestInfo(r);
+        }
+      });
+
+      if (Object.keys(newCache).length > 0) {
+        setContestsCache(prev => ({ ...prev, ...newCache }));
+      }
+
+      // 2. Puxa o mais recente da Caixa
       const latest = await fetchLatestCaixa();
+      if (latest) {
+        newCache[latest.contest] = latest;
+      }
 
-      // 2. Para cada concurso único identificado nos volantes
-      const neededContests = [...uniqueContestNumbers];
-      const newCache: Record<number, ContestInfo> = { ...(latest ? { [latest.contest]: latest } : {}) };
+      // 3. Busca na Caixa apenas concursos ausentes no cache local
+      const missingContests = uniqueContestNumbers.filter(cNum => {
+        const cached = newCache[cNum];
+        if (!cached) return true;
+        // Se for um sorteio premiável salvo sem rateio detalhado, tenta enriquecer pela API
+        if (effectiveIsMega) {
+          return !(Number(cached.prize4Amount) > 0);
+        }
+        return !(Number(cached.prize11Amount) > 0) && !(Number(cached.prize14Amount) > 0);
+      });
 
-      await Promise.all(
-        neededContests.map(async (cNum) => {
-          if (newCache[cNum]) return;
-          const info = await fetchContestData(cNum);
-          if (info) {
-            newCache[cNum] = info;
-          } else if (latest && cNum > latest.contest) {
-            // Concurso futuro ainda não apurado pela Caixa
-            newCache[cNum] = {
-              contest: cNum,
-              numbers: [],
-              isFuture: true
-            };
-          }
-        })
-      );
+      // Evita rajada simultânea muito grande na API externa
+      const BATCH_SIZE = 8;
+      for (let i = 0; i < missingContests.length; i += BATCH_SIZE) {
+        const batch = missingContests.slice(i, i + BATCH_SIZE);
+        await Promise.all(
+          batch.map(async (cNum) => {
+            const info = await fetchContestData(cNum);
+            if (info) {
+              newCache[cNum] = info;
+            } else if (latest && cNum > latest.contest) {
+              newCache[cNum] = {
+                contest: cNum,
+                numbers: [],
+                isFuture: true
+              };
+            }
+          })
+        );
+      }
 
       setContestsCache(prev => ({ ...prev, ...newCache }));
       addToast('✅ Varredura concluída! Todas as apostas foram conferidas.', 'success');
     } catch (err) {
       console.error(err);
+      addToast('Não foi possível concluir parte da varredura na Caixa. Usando resultados salvos.', 'info');
     } finally {
-      clearTimeout(timeoutId);
       setIsLoading(false);
     }
   };
 
   useEffect(() => {
-    runAutoComparison();
-  }, [uniqueContestNumbers]);
+    void runAutoComparison();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [uniqueContestKey, effectiveIsMega]);
 
   // Avaliação Jogo a Jogo com o concurso correto
   const auditedGames = useMemo(() => {
     return games.map((game, idx) => {
-      const explicitNum = manualContestOverrides[game.id] || extractContestNumber(game.contest);
+      const explicitNum = manualContestOverrides[game.id] || extractContestNumber(game.contestNumber || game.contest);
       const targetContestNum = explicitNum || (latestCaixaContest ? latestCaixaContest.contest : null);
 
       const contestData = targetContestNum ? contestsCache[targetContestNum] : null;
@@ -206,7 +228,7 @@ export default function VolantesHistoryComparator({
       const gameIsMega = game.lotteryType === 'megasena' || game.type === 'megasena' || game.poolId === 'default_megasena_pool' || effectiveIsMega;
       const prizeInfo = !isFuture && drawnNumbers.length === expectedDrawnCount
         ? calculateGamePrize(gameNumbers, drawnNumbers, game.customPrize, contestData)
-        : { hits: 0, prizeAmount: 0, isWinner: false, badgeColor: 'bg-gray-100 text-gray-500' };
+        : { hits: 0, prizeAmount: Number(game.customPrize) || 0, isWinner: Number(game.customPrize) > 0, badgeColor: 'bg-gray-100 text-gray-500' };
 
       const cost = game.totalCost || (gameIsMega ? (MEGASENA_PRICES[gameNumbers.length] || 6.00) : (LOTOFACIL_PRICES[gameNumbers.length] || 3.50));
 
@@ -222,7 +244,7 @@ export default function VolantesHistoryComparator({
         cost
       };
     });
-  }, [games, contestsCache, manualContestOverrides, latestCaixaContest]);
+  }, [games, contestsCache, manualContestOverrides, latestCaixaContest, effectiveIsMega, expectedDrawnCount]);
 
   // Filtros aplicados
   const filteredAuditedGames = useMemo(() => {
@@ -249,6 +271,9 @@ export default function VolantesHistoryComparator({
     const hits13 = auditedGames.filter(g => g.prizeInfo.hits === 13).length;
     const hits12 = auditedGames.filter(g => g.prizeInfo.hits === 12).length;
     const hits11 = auditedGames.filter(g => g.prizeInfo.hits === 11).length;
+    const hits6 = auditedGames.filter(g => g.prizeInfo.hits === 6).length;
+    const hits5 = auditedGames.filter(g => g.prizeInfo.hits === 5).length;
+    const hits4 = auditedGames.filter(g => g.prizeInfo.hits === 4).length;
 
     const totalPaidQuotas = members
       .filter(m => m.paymentStatus === 'Pago')
@@ -268,14 +293,18 @@ export default function VolantesHistoryComparator({
       hits13,
       hits12,
       hits11,
+      hits6,
+      hits5,
+      hits4,
       totalPaidQuotas,
       prizePerQuota
     };
   }, [auditedGames, members]);
 
-  // Copia relatório de conferência para WhatsApp
-  const handleCopyWhatsAppReport = () => {
-    let report = `🍀 *AUDITORIA AUTOMÁTICA DE VOLANTES - BOLÃO LOTOFÁCIL*\n\n`;
+  // Monta relatório de conferência para WhatsApp
+  const whatsappReportText = useMemo(() => {
+    const lotTitle = effectiveIsMega ? 'MEGA-SENA' : 'LOTOFÁCIL';
+    let report = `🍀 *AUDITORIA AUTOMÁTICA DE VOLANTES - BOLÃO ${lotTitle}*\n\n`;
     report += `📊 *RESUMO GERAL:*\n`;
     report += `• Total de Apostas: ${stats.totalGames} volantes\n`;
     report += `• Volantes Premiados: ${stats.totalWinners} (${stats.winRate}% de acerto)\n`;
@@ -288,16 +317,24 @@ export default function VolantesHistoryComparator({
     }
 
     report += `\n🎯 *DETALHAMENTO DOS ACERTOS:*\n`;
-    if (stats.hits15 > 0) report += `🏆 15 Pontos: ${stats.hits15} aposta(s)\n`;
-    if (stats.hits14 > 0) report += `🥈 14 Pontos: ${stats.hits14} aposta(s)\n`;
-    if (stats.hits13 > 0) report += `🥉 13 Pontos: ${stats.hits13} aposta(s) (R$ 35 cada)\n`;
-    if (stats.hits12 > 0) report += `✨ 12 Pontos: ${stats.hits12} aposta(s) (R$ 14 cada)\n`;
-    if (stats.hits11 > 0) report += `🍀 11 Pontos: ${stats.hits11} aposta(s) (R$ 7 cada)\n`;
+    if (effectiveIsMega) {
+      if (stats.hits6 > 0) report += `🏆 Sena (6 pts): ${stats.hits6} aposta(s)\n`;
+      if (stats.hits5 > 0) report += `🥈 Quina (5 pts): ${stats.hits5} aposta(s)\n`;
+      if (stats.hits4 > 0) report += `🍀 Quadra (4 pts): ${stats.hits4} aposta(s)\n`;
+    } else {
+      if (stats.hits15 > 0) report += `🏆 15 Pontos: ${stats.hits15} aposta(s)\n`;
+      if (stats.hits14 > 0) report += `🥈 14 Pontos: ${stats.hits14} aposta(s)\n`;
+      if (stats.hits13 > 0) report += `🥉 13 Pontos: ${stats.hits13} aposta(s)\n`;
+      if (stats.hits12 > 0) report += `✨ 12 Pontos: ${stats.hits12} aposta(s)\n`;
+      if (stats.hits11 > 0) report += `🍀 11 Pontos: ${stats.hits11} aposta(s)\n`;
+    }
 
     report += `\n📝 *VOLANTES PREMIADOS:*\n`;
     const winners = auditedGames.filter(g => g.prizeInfo.isWinner);
     if (winners.length === 0) {
-      report += `Nenhum volante atingiu 11+ pontos ainda.\n`;
+      report += effectiveIsMega
+        ? `Nenhum volante atingiu Quadra/Quina/Sena ainda.\n`
+        : `Nenhum volante atingiu 11+ pontos ainda.\n`;
     } else {
       winners.forEach(w => {
         report += `• ${w.contest || `Jogo #${w.gameIndex}`}: *${w.prizeInfo.hits} ACERTOS* ➔ R$ ${w.prizeInfo.prizeAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}\n`;
@@ -305,9 +342,10 @@ export default function VolantesHistoryComparator({
     }
 
     report += `\n_Conferência oficial sincronizada com a Caixa Econômica Federal._`;
+    return report;
+  }, [effectiveIsMega, stats, auditedGames]);
 
-    window.open(`https://api.whatsapp.com/send?text=${encodeURIComponent(report)}`, '_blank', 'noopener,noreferrer');
-  };
+  const whatsappReportUrl = `https://api.whatsapp.com/send?text=${encodeURIComponent(whatsappReportText)}`;
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -358,14 +396,15 @@ export default function VolantesHistoryComparator({
             </button>
 
             {isAdminOrCounselor && (
-              <button
-                type="button"
-                onClick={handleCopyWhatsAppReport}
-                className="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold px-3 py-2 rounded-xl transition flex items-center gap-1.5 cursor-pointer shadow-sm"
+              <a
+                href={whatsappReportUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold px-3 py-2 rounded-xl transition flex items-center gap-1.5 shadow-sm"
                 title="Enviar resumo de auditoria para o WhatsApp"
               >
                 <span>📢</span> WhatsApp
-              </button>
+              </a>
             )}
 
             <button
@@ -409,7 +448,7 @@ export default function VolantesHistoryComparator({
                 <span className="text-xs font-black text-emerald-600">({stats.winRate}%)</span>
               </div>
               <span className="text-[11px] text-emerald-700 block mt-0.5">
-                11 a 15 acertos
+                {effectiveIsMega ? 'Quadra, Quina ou Sena' : '11 a 15 acertos'}
               </span>
             </div>
 
@@ -446,21 +485,37 @@ export default function VolantesHistoryComparator({
               <span>📊</span> Resumo por Faixa de Pontos:
             </span>
             <div className="flex flex-wrap items-center gap-2">
-              <span className={`px-2.5 py-1 rounded-lg font-bold ${stats.hits15 > 0 ? 'bg-purple-600 text-white shadow-xs' : 'bg-gray-200 text-gray-500'}`}>
-                🏆 15 pts: <strong>{stats.hits15}</strong>
-              </span>
-              <span className={`px-2.5 py-1 rounded-lg font-bold ${stats.hits14 > 0 ? 'bg-blue-600 text-white shadow-xs' : 'bg-gray-200 text-gray-500'}`}>
-                🥈 14 pts: <strong>{stats.hits14}</strong>
-              </span>
-              <span className={`px-2.5 py-1 rounded-lg font-bold ${stats.hits13 > 0 ? 'bg-emerald-600 text-white shadow-xs' : 'bg-gray-200 text-gray-500'}`}>
-                🥉 13 pts: <strong>{stats.hits13}</strong>
-              </span>
-              <span className={`px-2.5 py-1 rounded-lg font-bold ${stats.hits12 > 0 ? 'bg-emerald-600 text-white shadow-xs' : 'bg-gray-200 text-gray-500'}`}>
-                ✨ 12 pts: <strong>{stats.hits12}</strong>
-              </span>
-              <span className={`px-2.5 py-1 rounded-lg font-bold ${stats.hits11 > 0 ? 'bg-emerald-600 text-white shadow-xs' : 'bg-gray-200 text-gray-500'}`}>
-                🍀 11 pts: <strong>{stats.hits11}</strong>
-              </span>
+              {effectiveIsMega ? (
+                <>
+                  <span className={`px-2.5 py-1 rounded-lg font-bold ${stats.hits6 > 0 ? 'bg-purple-600 text-white shadow-xs' : 'bg-gray-200 text-gray-500'}`}>
+                    🏆 Sena (6): <strong>{stats.hits6}</strong>
+                  </span>
+                  <span className={`px-2.5 py-1 rounded-lg font-bold ${stats.hits5 > 0 ? 'bg-blue-600 text-white shadow-xs' : 'bg-gray-200 text-gray-500'}`}>
+                    🥈 Quina (5): <strong>{stats.hits5}</strong>
+                  </span>
+                  <span className={`px-2.5 py-1 rounded-lg font-bold ${stats.hits4 > 0 ? 'bg-emerald-600 text-white shadow-xs' : 'bg-gray-200 text-gray-500'}`}>
+                    🍀 Quadra (4): <strong>{stats.hits4}</strong>
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className={`px-2.5 py-1 rounded-lg font-bold ${stats.hits15 > 0 ? 'bg-purple-600 text-white shadow-xs' : 'bg-gray-200 text-gray-500'}`}>
+                    🏆 15 pts: <strong>{stats.hits15}</strong>
+                  </span>
+                  <span className={`px-2.5 py-1 rounded-lg font-bold ${stats.hits14 > 0 ? 'bg-blue-600 text-white shadow-xs' : 'bg-gray-200 text-gray-500'}`}>
+                    🥈 14 pts: <strong>{stats.hits14}</strong>
+                  </span>
+                  <span className={`px-2.5 py-1 rounded-lg font-bold ${stats.hits13 > 0 ? 'bg-emerald-600 text-white shadow-xs' : 'bg-gray-200 text-gray-500'}`}>
+                    🥉 13 pts: <strong>{stats.hits13}</strong>
+                  </span>
+                  <span className={`px-2.5 py-1 rounded-lg font-bold ${stats.hits12 > 0 ? 'bg-emerald-600 text-white shadow-xs' : 'bg-gray-200 text-gray-500'}`}>
+                    ✨ 12 pts: <strong>{stats.hits12}</strong>
+                  </span>
+                  <span className={`px-2.5 py-1 rounded-lg font-bold ${stats.hits11 > 0 ? 'bg-emerald-600 text-white shadow-xs' : 'bg-gray-200 text-gray-500'}`}>
+                    🍀 11 pts: <strong>{stats.hits11}</strong>
+                  </span>
+                </>
+              )}
             </div>
           </div>
 
