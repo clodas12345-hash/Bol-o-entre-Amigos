@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { collection, doc, updateDoc, getDoc, getDocs, query, where, setDoc, addDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
 import { db, isQuotaError, auth } from '../lib/firebase';
 import { formatFirstAndLastName, formatPhoneDisplay, getWhatsAppCobrarUrl, calculatePendingMonths, isMemberActiveInMonth, normalizeBrazilianPhoneDigits, resolveMemberDisplayName } from '../lib/formatters';
@@ -41,6 +42,7 @@ export default function DetailedFinancialReport() {
   const { activePool, selectedModality, setIsQuotaExceeded } = usePool();
   const { can } = usePermissions();
   const { payments, members: syncMembers } = useData();
+  const navigate = useNavigate();
 
   const activeLotteryType: 'lotofacil' | 'megasena' =
     activePool?.lotteryType || (selectedModality === 'megasena' ? 'megasena' : 'lotofacil');
@@ -679,18 +681,7 @@ export default function DetailedFinancialReport() {
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  try {
-                    const tabBtn = document.querySelector('[data-tab="members"]') || document.querySelector('button:has-text("Participantes")') || Array.from(document.querySelectorAll('button')).find(el => el.textContent?.includes('Participantes'));
-                    if (tabBtn) {
-                      (tabBtn as HTMLElement).click();
-                    } else {
-                      window.location.href = '/?tab=members';
-                    }
-                  } catch {
-                    window.location.href = '/';
-                  }
-                }}
+                onClick={() => navigate('/contatos')}
                 className="h-10 px-3.5 rounded-xl bg-slate-900 hover:bg-black text-white font-semibold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer shadow-xs active:scale-[0.98] whitespace-nowrap shrink-0"
                 title="Cadastrar ou gerenciar membros"
               >
