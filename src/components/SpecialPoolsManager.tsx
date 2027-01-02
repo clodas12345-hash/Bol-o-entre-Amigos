@@ -1,7 +1,9 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Sparkles,
   Plus,
+  Upload,
+  Loader2,
   Users,
   Ticket,
   Trophy,
@@ -18,13 +20,28 @@ import {
   MessageCircle,
   Edit3
 } from 'lucide-react';
+import { Capacitor } from '@capacitor/core';
 import { useData } from '../lib/DataContext';
 import { usePermissions } from '../lib/PermissionsContext';
 import { useToast } from './NotificationManager';
 import SafeModal from './SafeModal';
 import LiveManualChecker, { LiveCheckerTicket } from './LiveManualChecker';
 import { formatPhoneDisplay, normalizeBrazilianPhoneDigits } from '../lib/formatters';
-import { fetchLotteryResultDirectly } from '../lib/apiHelper';
+import {
+  fetchLotteryResultDirectly,
+  getApiUrl,
+  isExternalBackendConfigured,
+  safeFetchJson
+} from '../lib/apiHelper';
+import {
+  ACCEPT_PDF_AND_ANY_IMAGE,
+  compressImage,
+  isAnyImageFile,
+  isPdfFile,
+  readFileAsDataUrl,
+  inferImageMimeType
+} from '../lib/imageUtils';
+import { normalizeGameNumbersKey } from '../lib/UploadContext';
 import { MEGASENA_PRICES } from '../lib/prizes';
 import {
   SpecialPool,
@@ -40,6 +57,17 @@ import {
   evaluateSpecialPoolResults,
   participantAlreadyInSpecialPool
 } from '../lib/specialPoolsService';
+
+interface UploadedBetCandidate {
+  tempId: string;
+  label: string;
+  numbers: number[];
+  cost: number;
+  sourceFileName: string;
+  isDuplicate: boolean;
+  duplicateReason?: string;
+  selected: boolean;
+}
 
 const formatBRL = (value: number) =>
   `R$ ${(Number(value) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -94,6 +122,16 @@ export default function SpecialPoolsManager() {
   const [betNumbers, setBetNumbers] = useState<number[]>([]);
   const [betPasteText, setBetPasteText] = useState('');
   const [betParticipantIds, setBetParticipantIds] = useState<string[]>([]);
+
+  // Upload de comprovantes (foto/PDF) via OCR para o bolão especial
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const [showUploadBets, setShowUploadBets] = useState(false);
+  const [isProcessingUpload, setIsProcessingUpload] = useState(false);
+  const [uploadStatusText, setUploadStatusText] = useState('');
+  const [uploadError, setUploadError] = useState('');
+  const [uploadParticipantIds, setUploadParticipantIds] = useState<string[]>([]);
+  const [uploadedCandidates, setUploadedCandidates] = useState<UploadedBetCandidate[]>([]);
+  const [isSavingUploadedBets, setIsSavingUploadedBets] = useState(false);
 
   // Conferência de resultado
   const [resContest, setResContest] = useState('');
@@ -412,6 +450,254 @@ export default function SpecialPoolsManager() {
         addToast('Aposta removida.', 'info');
       }
     });
+  };
+
+  const handleOpenUploadBets = () => {
+    if (!activePool || isClosed) return;
+    setUploadError('');
+    setUploadStatusText('');
+    setUploadedCandidates([]);
+    setUploadParticipantIds(activePool.participants.map(p => p.id));
+    setShowUploadBets(true);
+  };
+
+  const extractOcrNumbersArray = (g: any): any[] => {
+    if (Array.isArray(g)) return g;
+    if (g && typeof g === 'object') {
+      if (Array.isArray(g.numbers)) return g.numbers;
+      if (Array.isArray(g.dezenas)) return g.dezenas;
+      if (Array.isArray(g.game)) return g.game;
+      if (Array.isArray(g.jogo)) return g.jogo;
+      for (const key of Object.keys(g)) {
+        if (Array.isArray(g[key]) && g[key].length >= 5) return g[key];
+      }
+    }
+    return [];
+  };
+
+  const handleProcessReceiptFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0 || !activePool || isClosed) return;
+
+    if (Capacitor.isNativePlatform() && !isExternalBackendConfigured()) {
+      setUploadError('Backend externo não configurado (VITE_API_URL ausente). Configure a URL pública do servidor no build do APK.');
+      return;
+    }
+
+    const files = Array.from(fileList);
+    setIsProcessingUpload(true);
+    setUploadError('');
+
+    const existingPoolKeys = new Set(
+      activePool.bets.map(b => normalizeGameNumbersKey(b.numbers)).filter(Boolean)
+    );
+    const batchSeenKeys = new Set(
+      uploadedCandidates.map(c => normalizeGameNumbersKey(c.numbers)).filter(Boolean)
+    );
+
+    const newlyParsed: UploadedBetCandidate[] = [];
+    const fileErrors: string[] = [];
+    let nextLabelIdx = activePool.bets.length + uploadedCandidates.length + 1;
+
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const fileName = file.name || `arquivo_${i + 1}`;
+        setUploadStatusText(`Lendo arquivo ${i + 1} de ${files.length} (${fileName})...`);
+
+        try {
+          let base64Data = '';
+          let mimeType = file.type || 'image/jpeg';
+
+          if (isAnyImageFile(file)) {
+            try {
+              base64Data = await compressImage(file, 1024, 0.6, 15000);
+              mimeType = 'image/jpeg';
+            } catch {
+              const rawDataUrl = await readFileAsDataUrl(file, 12000);
+              const inferred = inferImageMimeType(file);
+              const normRes = await safeFetchJson<{ success: boolean; dataUrl?: string; mimeType?: string }>(
+                getApiUrl('/api/lotofacil/normalize-image'),
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    imageBase64: rawDataUrl,
+                    fileName,
+                    mimeType: inferred
+                  })
+                },
+                15000
+              );
+              if (normRes.success && normRes.data?.dataUrl) {
+                base64Data = normRes.data.dataUrl;
+                mimeType = normRes.data.mimeType || 'image/jpeg';
+              } else {
+                base64Data = rawDataUrl;
+                mimeType = inferred;
+              }
+            }
+          } else if (isPdfFile(file)) {
+            base64Data = await readFileAsDataUrl(file, 12000);
+            mimeType = 'application/pdf';
+          } else {
+            fileErrors.push(`${fileName}: formato não suportado. Envie foto ou PDF.`);
+            continue;
+          }
+
+          if (!base64Data) {
+            fileErrors.push(`${fileName}: não foi possível ler o conteúdo.`);
+            continue;
+          }
+
+          setUploadStatusText(`Analisando comprovante ${i + 1} de ${files.length} (${fileName})...`);
+
+          const ocrRes = await safeFetchJson<any>(
+            getApiUrl('/api/megasena/ocr-receipt'),
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ images: [{ base64: base64Data, mimeType }] })
+            },
+            28000
+          );
+
+          if (!ocrRes.success || !ocrRes.data?.success || !Array.isArray(ocrRes.data?.games)) {
+            const msg = ocrRes.data?.message || ocrRes.message || 'Nenhuma aposta reconhecida no comprovante.';
+            fileErrors.push(`${fileName}: ${msg}`);
+            continue;
+          }
+
+          const rawGames = ocrRes.data.games;
+          let validFromFile = 0;
+
+          for (const raw of rawGames) {
+            const nums = extractOcrNumbersArray(raw)
+              .map((n: any) => Number(n))
+              .filter((n: number) => Number.isInteger(n) && n >= 1 && n <= 60);
+            const validation = validateMegaViradaBet(nums);
+            if (!validation.valid) continue;
+
+            const key = normalizeGameNumbersKey(validation.normalized);
+            const alreadyInPool = existingPoolKeys.has(key);
+            const alreadyInBatch = batchSeenKeys.has(key);
+            const isDuplicate = alreadyInPool || alreadyInBatch;
+
+            batchSeenKeys.add(key);
+            validFromFile++;
+
+            newlyParsed.push({
+              tempId: `sp_up_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`,
+              label: `Jogo ${String(nextLabelIdx++).padStart(2, '0')}`,
+              numbers: validation.normalized,
+              cost: validation.cost,
+              sourceFileName: fileName,
+              isDuplicate,
+              duplicateReason: alreadyInPool
+                ? 'Já registrada neste bolão'
+                : alreadyInBatch
+                  ? 'Duplicada neste envio'
+                  : undefined,
+              selected: !isDuplicate
+            });
+          }
+
+          if (validFromFile === 0) {
+            fileErrors.push(`${fileName}: nenhuma aposta válida de 6 a 20 dezenas (01 a 60) encontrada.`);
+          }
+        } catch (fileErr: any) {
+          fileErrors.push(`${fileName}: ${fileErr?.message || 'falha ao processar arquivo.'}`);
+        }
+      }
+
+      if (newlyParsed.length > 0) {
+        setUploadedCandidates(prev => [...prev, ...newlyParsed]);
+        const freshCount = newlyParsed.filter(c => !c.isDuplicate).length;
+        const dupCount = newlyParsed.length - freshCount;
+        addToast(
+          dupCount > 0
+            ? `${freshCount} aposta(s) nova(s) lida(s) e ${dupCount} duplicada(s) identificada(s).`
+            : `${freshCount} aposta(s) lida(s) do comprovante! Revise antes de salvar.`,
+          'success'
+        );
+      }
+
+      if (fileErrors.length > 0) {
+        setUploadError(fileErrors.join(' | '));
+      }
+    } finally {
+      setIsProcessingUpload(false);
+      setUploadStatusText('');
+      if (uploadInputRef.current) uploadInputRef.current.value = '';
+    }
+  };
+
+  const handleConfirmUploadedBets = async () => {
+    if (!activePool || isClosed || isSavingUploadedBets) return;
+
+    const selected = uploadedCandidates.filter(c => c.selected && !c.isDuplicate);
+    if (selected.length === 0) {
+      addToast('Selecione ao menos uma aposta nova para salvar.', 'error');
+      return;
+    }
+
+    if (activePool.participants.length > 0 && uploadParticipantIds.length === 0) {
+      addToast('Selecione ao menos um participante para vincular às apostas.', 'error');
+      return;
+    }
+
+    setIsSavingUploadedBets(true);
+    try {
+      const existingKeys = new Set(
+        activePool.bets.map(b => normalizeGameNumbersKey(b.numbers)).filter(Boolean)
+      );
+
+      const newBets: SpecialPoolBet[] = [];
+      let skippedDuplicates = 0;
+      const nowIso = new Date().toISOString();
+
+      for (const candidate of selected) {
+        const validation = validateMegaViradaBet(candidate.numbers);
+        if (!validation.valid) continue;
+        const key = normalizeGameNumbersKey(validation.normalized);
+        if (existingKeys.has(key)) {
+          skippedDuplicates++;
+          continue;
+        }
+        existingKeys.add(key);
+        newBets.push({
+          id: `sp_b_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          label: candidate.label.trim() || `Jogo ${String(activePool.bets.length + newBets.length + 1).padStart(2, '0')}`,
+          numbers: validation.normalized,
+          cost: validation.cost,
+          participantIds: uploadParticipantIds,
+          createdAt: nowIso
+        });
+      }
+
+      if (newBets.length === 0) {
+        addToast('Todas as apostas selecionadas já estavam cadastradas neste bolão.', 'info');
+        return;
+      }
+
+      await updateSpecialPool(activePool.id, {
+        bets: [...activePool.bets, ...newBets]
+      });
+
+      const ignoredTotal = skippedDuplicates + uploadedCandidates.filter(c => c.isDuplicate).length;
+      addToast(
+        ignoredTotal > 0
+          ? `${newBets.length} aposta(s) salva(s)! (${ignoredTotal} duplicada(s) ignorada(s))`
+          : `${newBets.length} aposta(s) salva(s) em ${activePool.title}!`,
+        'success'
+      );
+      setShowUploadBets(false);
+      setUploadedCandidates([]);
+    } catch (err) {
+      console.error(err);
+      addToast('Erro ao salvar apostas do comprovante.', 'error');
+    } finally {
+      setIsSavingUploadedBets(false);
+    }
   };
 
   const handleFetchOfficialResult = async () => {
@@ -749,13 +1035,22 @@ export default function SpecialPoolsManager() {
                 <p className="text-[11px] text-slate-500">Custo oficial Caixa calculado automaticamente • Vincule quem participa de cada jogo.</p>
               </div>
               {canManage && !isClosed && (
-                <button
-                  type="button"
-                  onClick={handleOpenAddBet}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-xs cursor-pointer"
-                >
-                  <Plus size={14} /> Nova Aposta
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleOpenUploadBets}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-300 text-xs font-black shadow-xs cursor-pointer"
+                  >
+                    <Upload size={14} /> Upload Comprovante
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleOpenAddBet}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-xs cursor-pointer"
+                  >
+                    <Plus size={14} /> Nova Aposta
+                  </button>
+                </div>
               )}
             </div>
 
@@ -1216,6 +1511,228 @@ export default function SpecialPoolsManager() {
             </form>
           </SafeModal>
         )}
+
+        {/* MODAL: UPLOAD DE COMPROVANTES (FOTO/PDF) */}
+        {showUploadBets && (() => {
+          const selectedNewCount = uploadedCandidates.filter(c => c.selected && !c.isDuplicate).length;
+          const selectedNewTotal = uploadedCandidates
+            .filter(c => c.selected && !c.isDuplicate)
+            .reduce((acc, c) => acc + c.cost, 0);
+          return (
+            <SafeModal
+              maxWidthClass="max-w-2xl"
+              onBackdropClick={() => {
+                if (!isProcessingUpload && !isSavingUploadedBets) setShowUploadBets(false);
+              }}
+            >
+              <div className="px-5 pt-4 pb-3 border-b shrink-0 flex justify-between items-center">
+                <div className="pr-2">
+                  <h3 className="font-black text-slate-900 text-sm">Upload de Apostas — {activePool.title}</h3>
+                  <p className="text-[11px] text-slate-500">Envie foto ou PDF do comprovante da Caixa. As apostas ficam isoladas neste bolão especial.</p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isProcessingUpload || isSavingUploadedBets}
+                  onClick={() => setShowUploadBets(false)}
+                  className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer shrink-0 disabled:opacity-40"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div className="modal-safe-body px-5 py-4 space-y-4">
+                <input
+                  ref={uploadInputRef}
+                  type="file"
+                  multiple
+                  accept={ACCEPT_PDF_AND_ANY_IMAGE}
+                  className="hidden"
+                  onChange={e => handleProcessReceiptFiles(e.target.files)}
+                />
+
+                <button
+                  type="button"
+                  disabled={isProcessingUpload || isSavingUploadedBets}
+                  onClick={() => uploadInputRef.current?.click()}
+                  className="w-full border-2 border-dashed border-emerald-300 hover:border-emerald-500 bg-emerald-50/60 hover:bg-emerald-50 rounded-2xl p-5 flex flex-col items-center justify-center gap-2 text-center transition cursor-pointer disabled:opacity-60"
+                >
+                  {isProcessingUpload ? (
+                    <>
+                      <Loader2 size={24} className="text-emerald-700 animate-spin" />
+                      <span className="text-xs font-bold text-emerald-900">{uploadStatusText || 'Analisando comprovante...'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Upload size={24} className="text-emerald-700" />
+                      <span className="text-xs font-black text-emerald-900">
+                        {uploadedCandidates.length > 0 ? 'Adicionar mais fotos ou PDFs' : 'Selecionar fotos ou PDFs dos comprovantes'}
+                      </span>
+                      <span className="text-[11px] text-emerald-800/80">
+                        Aceita JPG, PNG, HEIC, WEBP ou PDF (vários arquivos por vez)
+                      </span>
+                    </>
+                  )}
+                </button>
+
+                {uploadError && (
+                  <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-800 flex items-start gap-2">
+                    <AlertCircle size={15} className="shrink-0 mt-0.5 text-rose-600" />
+                    <span>{uploadError}</span>
+                  </div>
+                )}
+
+                {uploadedCandidates.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-bold text-slate-800">
+                        Apostas lidas ({uploadedCandidates.length})
+                      </span>
+                      <span className="text-[11px] font-bold text-emerald-800">
+                        Selecionadas: {selectedNewCount} • Total: {formatBRL(selectedNewTotal)}
+                      </span>
+                    </div>
+
+                    <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                      {uploadedCandidates.map(c => (
+                        <div
+                          key={c.tempId}
+                          className={`border rounded-xl p-3 space-y-2 ${
+                            c.isDuplicate
+                              ? 'border-amber-200 bg-amber-50/70'
+                              : c.selected
+                                ? 'border-emerald-300 bg-white'
+                                : 'border-slate-200 bg-slate-50 opacity-75'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-900">
+                              <input
+                                type="checkbox"
+                                checked={c.selected && !c.isDuplicate}
+                                disabled={c.isDuplicate}
+                                onChange={() =>
+                                  setUploadedCandidates(prev =>
+                                    prev.map(item =>
+                                      item.tempId === c.tempId ? { ...item, selected: !item.selected } : item
+                                    )
+                                  )
+                                }
+                              />
+                              <span>{c.label}</span>
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700">
+                                {c.numbers.length} dezenas
+                              </span>
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                {formatBRL(c.cost)}
+                              </span>
+                              {c.isDuplicate && (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-200 text-amber-950">
+                                  {c.duplicateReason || 'Duplicada'}
+                                </span>
+                              )}
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setUploadedCandidates(prev => prev.filter(item => item.tempId !== c.tempId))
+                              }
+                              className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                              title="Remover da prévia"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+
+                          <div className="flex flex-wrap gap-1">
+                            {c.numbers.map(n => (
+                              <span
+                                key={n}
+                                className="w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-black tabular-nums bg-slate-100 text-slate-800 border border-slate-200"
+                              >
+                                {formatDezena(n)}
+                              </span>
+                            ))}
+                          </div>
+
+                          <div className="text-[10px] text-slate-500 truncate">
+                            Arquivo: {c.sourceFileName}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {activePool.participants.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-slate-800">
+                        Vincular participantes ({uploadParticipantIds.length}/{activePool.participants.length})
+                      </span>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setUploadParticipantIds(activePool.participants.map(p => p.id))}
+                          className="text-[11px] font-bold text-emerald-700 hover:underline cursor-pointer"
+                        >
+                          Marcar todos
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setUploadParticipantIds([])}
+                          className="text-[11px] font-bold text-slate-500 hover:underline cursor-pointer"
+                        >
+                          Limpar
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-36 overflow-y-auto border border-slate-200 rounded-xl p-2">
+                      {activePool.participants.map(p => {
+                        const checked = uploadParticipantIds.includes(p.id);
+                        return (
+                          <label key={p.id} className="flex items-center gap-2 text-xs p-1.5 rounded-lg hover:bg-slate-50 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setUploadParticipantIds(prev =>
+                                  checked ? prev.filter(id => id !== p.id) : [...prev, p.id]
+                                )
+                              }
+                            />
+                            <span className="font-semibold text-slate-800 truncate">{p.displayName}</span>
+                            <span className="text-[10px] text-slate-500 ml-auto">{p.quotas}c</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="modal-safe-footer px-5 py-3 border-t bg-white flex gap-2">
+                <button
+                  type="button"
+                  disabled={isProcessingUpload || isSavingUploadedBets}
+                  onClick={() => setShowUploadBets(false)}
+                  className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={isProcessingUpload || isSavingUploadedBets || selectedNewCount === 0}
+                  onClick={handleConfirmUploadedBets}
+                  className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer disabled:opacity-50"
+                >
+                  {isSavingUploadedBets
+                    ? 'Salvando...'
+                    : `Salvar ${selectedNewCount} aposta(s)`}
+                </button>
+              </div>
+            </SafeModal>
+          );
+        })()}
 
         {/* MODAL DE CONFIRMAÇÃO */}
         {confirmDialog && (

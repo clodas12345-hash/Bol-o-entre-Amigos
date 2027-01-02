@@ -93,6 +93,7 @@ jobs:
             exit $EXIT_CODE
           fi
           tail -n 15 /tmp/gradle-build.log
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/BolaoAmigos.apk
 
       - name: Verificar Fingerprint da Assinatura do APK
         continue-on-error: true
@@ -109,5 +110,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: BolaoAmigos
+          path: android/app/build/outputs/apk/debug/BolaoAmigos.apk
