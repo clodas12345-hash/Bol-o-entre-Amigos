@@ -77,11 +77,11 @@ export default function MembersList() {
   if (!can('members_view')) {
     return <Navigate to="/" replace />;
   }
-  const canCreateMember = can('members_create');
-  const canEditMember = can('members_edit');
-  const canDeleteMember = can('members_delete');
-  const canTogglePayment = can('members_toggle_payment');
-  const canSendReminder = isAdminOrCounselor && can('members_send_reminder');
+  const canCreateMember = isAdmin || isCounselor || can('members_create');
+  const canEditMember = isAdmin || isCounselor || can('members_edit');
+  const canDeleteMember = isAdmin || isCounselor || can('members_delete');
+  const canTogglePayment = isAdmin || isCounselor || can('members_toggle_payment');
+  const canSendReminder = isAdminOrCounselor || can('members_send_reminder');
 
   const navigate = useNavigate();
   const location = useLocation();
@@ -1051,6 +1051,10 @@ export default function MembersList() {
     e.preventDefault();
     if (!newDisplayName.trim()) {
       addToast('O nome do participante é obrigatório.', 'error');
+      return;
+    }
+    if (!newPhone.trim()) {
+      addToast('O número de WhatsApp / Telefone é obrigatório.', 'error');
       return;
     }
 
