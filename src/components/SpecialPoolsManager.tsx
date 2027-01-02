@@ -86,6 +86,25 @@ interface AgendaContactItem {
 const formatBRL = (value: number) =>
   `R$ ${(Number(value) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
+const formatBRLInputValue = (value: number): string => {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  return formatBRL(num);
+};
+
+const parseBRLInput = (raw: string): number => {
+  const cleaned = String(raw || '').replace(/[^\d.,]/g, '').trim();
+  if (!cleaned) return 0;
+  if (cleaned.includes(',')) {
+    return Math.max(0, Number(cleaned.replace(/\./g, '').replace(',', '.')) || 0);
+  }
+  const dots = (cleaned.match(/\./g) || []).length;
+  if (dots > 1) {
+    return Math.max(0, Number(cleaned.replace(/\./g, '')) || 0);
+  }
+  return Math.max(0, Number(cleaned) || 0);
+};
+
 const formatDezena = (n: number) => String(n).padStart(2, '0');
 
 export default function SpecialPoolsManager() {
@@ -283,9 +302,9 @@ export default function SpecialPoolsManager() {
       (activePool.contestNumber ? detectedResults[Number(activePool.contestNumber)] : undefined);
     setResContest(effective?.contest ? String(effective.contest) : (activePool.contestNumber ? String(activePool.contestNumber) : ''));
     setResDrawnText(effective?.drawnNumbers?.map(formatDezena).join(' ') || '');
-    setResPrize4(effective?.prize4Amount ? String(effective.prize4Amount) : '');
-    setResPrize5(effective?.prize5Amount ? String(effective.prize5Amount) : '');
-    setResPrize6(effective?.prize6Amount ? String(effective.prize6Amount) : '');
+    setResPrize4(effective?.prize4Amount ? formatBRLInputValue(effective.prize4Amount) : '');
+    setResPrize5(effective?.prize5Amount ? formatBRLInputValue(effective.prize5Amount) : '');
+    setResPrize6(effective?.prize6Amount ? formatBRLInputValue(effective.prize6Amount) : '');
   }, [activePool?.id, detectedResults]);
 
   const isClosed = activePool?.status === 'closed';
@@ -1019,9 +1038,9 @@ export default function SpecialPoolsManager() {
         return;
       }
       setResDrawnText(data.numbers.map((n: number) => formatDezena(n)).join(' '));
-      if (Number(data.prize4Amount) > 0) setResPrize4(String(data.prize4Amount));
-      if (Number(data.prize5Amount) > 0) setResPrize5(String(data.prize5Amount));
-      if (Number(data.prize6Amount) > 0) setResPrize6(String(data.prize6Amount));
+      if (Number(data.prize4Amount) > 0) setResPrize4(formatBRLInputValue(Number(data.prize4Amount)));
+      if (Number(data.prize5Amount) > 0) setResPrize5(formatBRLInputValue(Number(data.prize5Amount)));
+      if (Number(data.prize6Amount) > 0) setResPrize6(formatBRLInputValue(Number(data.prize6Amount)));
       addToast(`Resultado oficial do concurso #${data.contest} carregado!`, 'success');
     } catch {
       addToast('Não foi possível consultar a API da Caixa agora. Preencha manualmente se já houver sorteio.', 'error');
@@ -1053,9 +1072,9 @@ export default function SpecialPoolsManager() {
         officialResult: {
           contest: resContest ? Number(resContest) : null,
           drawnNumbers: nums,
-          prize4Amount: Math.max(0, Number(String(resPrize4).replace(',', '.')) || 0),
-          prize5Amount: Math.max(0, Number(String(resPrize5).replace(',', '.')) || 0),
-          prize6Amount: Math.max(0, Number(String(resPrize6).replace(',', '.')) || 0),
+          prize4Amount: parseBRLInput(resPrize4),
+          prize5Amount: parseBRLInput(resPrize5),
+          prize6Amount: parseBRLInput(resPrize6),
           checkedAt: new Date().toISOString()
         }
       });
@@ -1395,9 +1414,6 @@ export default function SpecialPoolsManager() {
               <div className="space-y-3">
                 {activePool.bets.map(bet => {
                   const res = evaluation.betResults.find(r => r.bet.id === bet.id);
-                  const joinedNames = activePool.participants
-                    .filter(p => bet.participantIds.length === 0 || bet.participantIds.includes(p.id))
-                    .map(p => p.displayName);
                   return (
                     <div key={bet.id} className="border border-slate-200 rounded-xl p-3.5 space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1445,11 +1461,6 @@ export default function SpecialPoolsManager() {
                             </span>
                           );
                         })}
-                      </div>
-
-                      <div className="text-[11px] text-slate-600 pt-1 border-t border-slate-100">
-                        <strong>Participantes ({joinedNames.length}):</strong>{' '}
-                        {joinedNames.length > 0 ? joinedNames.join(', ') : 'Nenhum selecionado'}
                       </div>
                     </div>
                   );
@@ -1513,20 +1524,12 @@ export default function SpecialPoolsManager() {
                 maxSelectable={6}
                 maxNumber={60}
                 isMegaSena={true}
-                tickets={activePool.bets.map((b): LiveCheckerTicket => {
-                  const joinedNames = activePool.participants
-                    .filter(p => b.participantIds.length === 0 || b.participantIds.includes(p.id))
-                    .map(p => p.displayName)
-                    .filter(Boolean)
-                    .join(', ');
-                  return {
-                    id: b.id,
-                    label: b.label || 'Aposta',
-                    contestLabel: `${b.numbers.length} dezenas`,
-                    subtitle: joinedNames ? `Participantes: ${joinedNames}` : undefined,
-                    numbers: b.numbers
-                  };
-                })}
+                tickets={activePool.bets.map((b): LiveCheckerTicket => ({
+                  id: b.id,
+                  label: b.label || 'Aposta',
+                  contestLabel: `${b.numbers.length} dezenas`,
+                  numbers: b.numbers
+                }))}
                 emptyScopeMessage="Nenhuma aposta registrada neste bolão especial ainda."
                 shareTitle={activePool.title}
                 contestLabel={
@@ -1541,15 +1544,39 @@ export default function SpecialPoolsManager() {
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <div>
                   <label className="block text-[11px] font-bold text-slate-700 mb-1">Rateio Quadra (R$ oficial)</label>
-                  <input type="text" placeholder="0,00" value={resPrize4} onChange={e => setResPrize4(e.target.value)} className="w-full border border-slate-300 rounded-lg p-2 text-xs bg-white" />
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    placeholder="R$ 0,00"
+                    value={resPrize4}
+                    onChange={e => setResPrize4(e.target.value)}
+                    onBlur={() => setResPrize4(formatBRLInputValue(parseBRLInput(resPrize4)))}
+                    className="w-full border border-slate-300 rounded-lg p-2 text-xs font-semibold tabular-nums bg-white"
+                  />
                 </div>
                 <div>
                   <label className="block text-[11px] font-bold text-slate-700 mb-1">Rateio Quina (R$ oficial)</label>
-                  <input type="text" placeholder="0,00" value={resPrize5} onChange={e => setResPrize5(e.target.value)} className="w-full border border-slate-300 rounded-lg p-2 text-xs bg-white" />
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    placeholder="R$ 0,00"
+                    value={resPrize5}
+                    onChange={e => setResPrize5(e.target.value)}
+                    onBlur={() => setResPrize5(formatBRLInputValue(parseBRLInput(resPrize5)))}
+                    className="w-full border border-slate-300 rounded-lg p-2 text-xs font-semibold tabular-nums bg-white"
+                  />
                 </div>
                 <div>
                   <label className="block text-[11px] font-bold text-slate-700 mb-1">Rateio Sena (R$ oficial)</label>
-                  <input type="text" placeholder="0,00" value={resPrize6} onChange={e => setResPrize6(e.target.value)} className="w-full border border-slate-300 rounded-lg p-2 text-xs bg-white" />
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    placeholder="R$ 0,00"
+                    value={resPrize6}
+                    onChange={e => setResPrize6(e.target.value)}
+                    onBlur={() => setResPrize6(formatBRLInputValue(parseBRLInput(resPrize6)))}
+                    className="w-full border border-slate-300 rounded-lg p-2 text-xs font-semibold tabular-nums bg-white"
+                  />
                 </div>
               </div>
 
