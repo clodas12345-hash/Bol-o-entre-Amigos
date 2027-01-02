@@ -21,7 +21,8 @@ import {
   MessageCircle,
   Edit3,
   BookUser,
-  Search
+  Search,
+  Lightbulb
 } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { Contacts } from '@capacitor-community/contacts';
@@ -116,13 +117,13 @@ export default function SpecialPoolsManager() {
   const [pools, setPools] = useState<SpecialPool[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedPoolId, setSelectedPoolId] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'participants' | 'bets' | 'results' | 'summary'>('participants');
+  const [activeTab, setActiveTab] = useState<'participants' | 'bets' | 'palpites' | 'results' | 'summary'>('participants');
 
   // Modal: novo bolão especial
   const [showCreateModal, setShowCreateModal] = useState(false);
   const currentYear = new Date().getFullYear();
   const [newYear, setNewYear] = useState<number>(currentYear);
-  const [newTitle, setNewTitle] = useState(`Mega da Virada ${currentYear}`);
+  const [newTitle, setNewTitle] = useState(`Bolão Especial ${currentYear}`);
   const [newQuotaValue, setNewQuotaValue] = useState<string>('50');
   const [newContestNumber, setNewContestNumber] = useState<string>('');
   const [newDrawDate, setNewDrawDate] = useState<string>(`${currentYear}-12-31`);
@@ -164,6 +165,96 @@ export default function SpecialPoolsManager() {
   const [betNumbers, setBetNumbers] = useState<number[]>([]);
   const [betPasteText, setBetPasteText] = useState('');
   const [betParticipantIds, setBetParticipantIds] = useState<string[]>([]);
+
+  // Palpites por participante (proporcional às cotas)
+  const [selectedPalpiteParticipantId, setSelectedPalpiteParticipantId] = useState<string>('');
+  const [palpiteNumbers, setPalpiteNumbers] = useState<number[]>([]);
+  const [palpitePasteText, setPalpitePasteText] = useState('');
+  const [isSubmittingPalpite, setIsSubmittingPalpite] = useState(false);
+
+  const togglePalpiteNumber = (n: number) => {
+    setPalpiteNumbers(prev => {
+      if (prev.includes(n)) return prev.filter(x => x !== n);
+      if (prev.length >= 20) {
+        addToast('Máximo de 20 dezenas por palpite.', 'info');
+        return prev;
+      }
+      return [...prev, n].sort((a, b) => a - b);
+    });
+  };
+
+  const applyPastePalpiteNumbers = () => {
+    const parsed = palpitePasteText
+      .split(/[\s,;.\-]+/)
+      .map(s => Number(s.trim()))
+      .filter(n => Number.isInteger(n) && n >= 1 && n <= 60);
+    const unique = Array.from(new Set(parsed)).sort((a, b) => a - b).slice(0, 20);
+    if (unique.length === 0) {
+      addToast('Nenhuma dezena válida (01 a 60) encontrada.', 'error');
+      return;
+    }
+    setPalpiteNumbers(unique);
+    addToast(`${unique.length} dezenas aplicadas no palpite.`, 'success');
+  };
+
+  const handleSaveParticipantPalpite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activePool || isClosed || isSubmittingPalpite) return;
+    if (!selectedPalpiteParticipantId) {
+      addToast('Selecione quem está enviando o palpite.', 'error');
+      return;
+    }
+
+    const participant = activePool.participants.find(p => p.id === selectedPalpiteParticipantId);
+    if (!participant) {
+      addToast('Participante não encontrado.', 'error');
+      return;
+    }
+
+    const allowedQuotas = Math.max(1, Number(participant.quotas) || 1);
+    const existingPalpitesCount = activePool.bets.filter(
+      b => b.participantIds.length === 1 && b.participantIds[0] === participant.id
+    ).length;
+
+    if (existingPalpitesCount >= allowedQuotas) {
+      addToast(
+        `${participant.displayName} possui ${allowedQuotas} cota(s) e já enviou ${existingPalpitesCount} palpite(s) (limite atingido).`,
+        'error'
+      );
+      return;
+    }
+
+    const validation = validateMegaViradaBet(palpiteNumbers);
+    if (!validation.valid) {
+      addToast(validation.error || 'Palpite inválido (escolha de 6 a 20 dezenas).', 'error');
+      return;
+    }
+
+    setIsSubmittingPalpite(true);
+    try {
+      const newBet: SpecialPoolBet = {
+        id: `sp_b_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        label: `Palpite de ${participant.displayName} (${existingPalpitesCount + 1}ª cota)`,
+        numbers: validation.normalized,
+        cost: validation.cost,
+        participantIds: [participant.id],
+        createdAt: new Date().toISOString()
+      };
+
+      await updateSpecialPool(activePool.id, {
+        bets: [...activePool.bets, newBet]
+      });
+
+      addToast(`Palpite de ${participant.displayName} registrado com sucesso!`, 'success');
+      setPalpiteNumbers([]);
+      setPalpitePasteText('');
+    } catch (err) {
+      console.error(err);
+      addToast('Erro ao salvar palpite.', 'error');
+    } finally {
+      setIsSubmittingPalpite(false);
+    }
+  };
 
   // Upload de comprovantes (foto/PDF) via OCR para o bolão especial
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -1206,6 +1297,7 @@ export default function SpecialPoolsManager() {
           {[
             { id: 'participants', label: `Participantes (${summary.totalParticipants})`, icon: Users },
             { id: 'bets', label: `Apostas (${summary.totalBetsCount})`, icon: Ticket },
+            { id: 'palpites', label: 'Palpites por Cota', icon: Lightbulb },
             { id: 'results', label: 'Conferir Resultado', icon: Trophy },
             { id: 'summary', label: 'Resumo & Valores', icon: DollarSign }
           ].map(t => {
@@ -1469,6 +1561,140 @@ export default function SpecialPoolsManager() {
             )}
           </div>
         )}
+
+        {/* ABA 3: PALPITES POR COTA */}
+        {activeTab === 'palpites' && (() => {
+          const selectedParticipant = activePool.participants.find(p => p.id === selectedPalpiteParticipantId);
+          const quotas = selectedParticipant ? Math.max(1, Number(selectedParticipant.quotas) || 1) : 1;
+          const sentCount = selectedParticipant
+            ? activePool.bets.filter(b => b.participantIds.length === 1 && b.participantIds[0] === selectedParticipant.id).length
+            : 0;
+          const remaining = Math.max(0, quotas - sentCount);
+          const currentBetCost = MEGASENA_PRICES[palpiteNumbers.length] || 0;
+
+          return (
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4 shadow-xs">
+              <div>
+                <h2 className="font-black text-slate-900 text-sm flex items-center gap-1.5">
+                  <Lightbulb size={16} className="text-amber-500" /> Envio de Palpites por Cota
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  Cada participante pode enviar 1 palpite de dezenas para cada cota que possui (ex: quem tem 2 cotas pode enviar até 2 palpites).
+                </p>
+              </div>
+
+              {activePool.participants.length === 0 ? (
+                <div className="text-center py-10 text-slate-500 text-xs">
+                  Cadastre participantes na aba Participantes antes de enviar palpites.
+                </div>
+              ) : (
+                <form onSubmit={handleSaveParticipantPalpite} className="space-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">Selecionar Participante *</label>
+                      <select
+                        required
+                        value={selectedPalpiteParticipantId}
+                        onChange={e => {
+                          setSelectedPalpiteParticipantId(e.target.value);
+                          setPalpiteNumbers([]);
+                        }}
+                        className="w-full border border-slate-300 rounded-xl p-2.5 text-xs bg-white font-bold"
+                      >
+                        <option value="">Seu nome na lista...</option>
+                        {sortedParticipants.map(p => {
+                          const q = Math.max(1, Number(p.quotas) || 1);
+                          const sent = activePool.bets.filter(b => b.participantIds.length === 1 && b.participantIds[0] === p.id).length;
+                          return (
+                            <option key={p.id} value={p.id}>
+                              {p.displayName} ({q} cota(s) • {sent}/{q} palpite(s) enviados)
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+
+                    {selectedParticipant && (
+                      <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs flex flex-col justify-center">
+                        <div className="font-bold text-amber-900">
+                          Cotas: {quotas} • Palpites enviados: {sentCount}/{quotas}
+                        </div>
+                        <div className={`text-[11px] font-semibold ${remaining > 0 ? 'text-emerald-800' : 'text-rose-700'}`}>
+                          {remaining > 0 ? `Você ainda pode enviar ${remaining} palpite(s).` : 'Limite de cotas atingido.'}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {selectedParticipant && remaining > 0 && !isClosed && (
+                    <div className="space-y-3 bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div className="flex gap-1.5">
+                          <input
+                            type="text"
+                            placeholder="Colar dezenas (ex: 05 12 23 34 45 58)"
+                            value={palpitePasteText}
+                            onChange={e => setPalpitePasteText(e.target.value)}
+                            className="flex-1 border border-slate-300 rounded-xl p-2 text-xs font-mono bg-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={applyPastePalpiteNumbers}
+                            className="px-3 rounded-xl bg-slate-800 text-white text-xs font-bold cursor-pointer"
+                          >
+                            Aplicar
+                          </button>
+                        </div>
+                        <div className="text-[11px] text-slate-500 flex items-center">
+                          Escolha de 6 a 20 dezenas (01 a 60) clicando nos números abaixo.
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-10 gap-1.5">
+                        {Array.from({ length: 60 }, (_, idx) => idx + 1).map(n => {
+                          const selected = palpiteNumbers.includes(n);
+                          return (
+                            <button
+                              key={n}
+                              type="button"
+                              onClick={() => togglePalpiteNumber(n)}
+                              className={`h-8 rounded-lg text-xs font-bold tabular-nums transition cursor-pointer ${
+                                selected
+                                  ? 'bg-amber-500 text-emerald-950 shadow-xs ring-2 ring-emerald-700'
+                                  : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200'
+                              }`}
+                            >
+                              {formatDezena(n)}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200 rounded-xl p-3 text-xs">
+                        <span><strong>{palpiteNumbers.length}</strong> dezena(s) selecionada(s)</span>
+                        <span className="font-black text-slate-900">
+                          Custo oficial Caixa: {currentBetCost > 0 ? formatBRL(currentBetCost) : 'Selecione 6 a 20 dezenas'}
+                        </span>
+                      </div>
+
+                      {canManage && (
+                        <div className="flex justify-end pt-1">
+                          <button
+                            type="submit"
+                            disabled={isSubmittingPalpite || palpiteNumbers.length < 6}
+                            className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer disabled:opacity-50"
+                          >
+                            {isSubmittingPalpite ? 'Enviando...' : 'Enviar Palpite'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </form>
+              )}
+            </div>
+          );
+        })()}
 
         {/* ABA 3: CONFERÊNCIA DE RESULTADO */}
         {activeTab === 'results' && (
@@ -2509,13 +2735,13 @@ export default function SpecialPoolsManager() {
             type="button"
             onClick={() => {
               setNewYear(currentYear);
-              setNewTitle(`Mega da Virada ${currentYear}`);
+              setNewTitle(`Bolão Especial ${currentYear}`);
               setNewDrawDate(`${currentYear}-12-31`);
               setShowCreateModal(true);
             }}
             className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-emerald-950 text-xs font-black shadow-md transition cursor-pointer"
           >
-            <Plus size={16} /> Abrir Mega da Virada
+            <Plus size={16} /> Novo Bolão
           </button>
         )}
       </div>
@@ -2635,7 +2861,7 @@ export default function SpecialPoolsManager() {
           <form onSubmit={handleCreatePool} className="flex flex-col flex-1 min-h-0">
             <div className="px-5 pt-4 pb-3 border-b shrink-0 flex justify-between items-center">
               <h3 className="font-black text-slate-900 text-sm flex items-center gap-1.5 pr-2">
-                <Sparkles size={16} className="text-amber-500 shrink-0" /> Abrir Novo Bolão Mega da Virada
+                <Sparkles size={16} className="text-amber-500 shrink-0" /> Abrir Novo Bolão
               </h3>
               <button type="button" onClick={() => setShowCreateModal(false)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer shrink-0">✕</button>
             </div>
@@ -2652,7 +2878,7 @@ export default function SpecialPoolsManager() {
                     onChange={e => {
                       const y = Number(e.target.value) || currentYear;
                       setNewYear(y);
-                      setNewTitle(`Mega da Virada ${y}`);
+                      setNewTitle(`Bolão Especial ${y}`);
                       setNewDrawDate(`${y}-12-31`);
                     }}
                     className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold"

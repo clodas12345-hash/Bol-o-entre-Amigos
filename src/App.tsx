@@ -67,6 +67,7 @@ import { PendingRequestsProvider, usePendingRequests } from './lib/PendingReques
 import { formatFirstAndLastName, normalizeBrazilianPhoneDigits } from './lib/formatters';
 import { ADMIN_EMAIL, isAdminPhoneExact, normalizeRole } from './lib/participantUtils';
 import SpecialPoolsManager from './components/SpecialPoolsManager';
+import { subscribeSpecialPools, SpecialPool } from './lib/specialPoolsService';
 import { PermissionKey } from './lib/permissions';
 import { fetchLotteryResultDirectly } from './lib/apiHelper';
 import { checkAndNotifyWinningGamesForResult, checkScheduledPix, startScheduledPixCronService } from './lib/autoNotificationService';
@@ -487,6 +488,18 @@ function Layout({ children, user, userData, isAdmin, onSignOut, onUpdateUserData
   const [showPermissionBanner, setShowPermissionBanner] = useState(false);
   const [showPermissionGuide, setShowPermissionGuide] = useState(false);
   const [unreadChatCount, setUnreadChatCount] = useState(0);
+
+  const [specialPools, setSpecialPools] = useState<SpecialPool[]>([]);
+  useEffect(() => {
+    const unsub = subscribeSpecialPools((pools) => {
+      setSpecialPools(pools);
+    });
+    return () => unsub();
+  }, []);
+
+  const activeSpecialPoolsCount = useMemo(() => {
+    return specialPools.filter(p => p.status === 'open').length;
+  }, [specialPools]);
 
   // Solicita a permissão de notificação em tempo de execução (Android 13+ / One UI)
   useEffect(() => {
@@ -1114,6 +1127,19 @@ function Layout({ children, user, userData, isAdmin, onSignOut, onUpdateUserData
               >
                 <span>🌟</span> Mega-Sena
               </button>
+              {activeSpecialPoolsCount > 0 && (
+                <button
+                  onClick={() => navigate('/boloes-especiais')}
+                  className={`px-2.5 py-0.5 rounded-md text-[11px] font-black transition cursor-pointer flex items-center gap-1 ${
+                    location.pathname === '/boloes-especiais'
+                      ? 'bg-amber-600 text-white shadow-sm'
+                      : 'bg-amber-500/20 text-amber-300 hover:bg-amber-500/30 border border-amber-500/30'
+                  }`}
+                  title="Abrir Bolão Especial Ativo"
+                >
+                  <span>🌟</span> Especial
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -1147,6 +1173,19 @@ function Layout({ children, user, userData, isAdmin, onSignOut, onUpdateUserData
               >
                 <span>🌟</span> Mega-Sena
               </button>
+              {activeSpecialPoolsCount > 0 && (
+                <button
+                  onClick={() => navigate('/boloes-especiais')}
+                  className={`px-3 py-1 rounded-lg text-xs font-black transition cursor-pointer flex items-center gap-1.5 ${
+                    location.pathname === '/boloes-especiais'
+                      ? 'bg-amber-600 text-white shadow-sm'
+                      : 'bg-amber-100 text-amber-900 hover:bg-amber-200 border border-amber-300'
+                  }`}
+                  title="Abrir Bolão Especial Ativo"
+                >
+                  <span>🌟</span> Especial
+                </button>
+              )}
             </div>
 
             <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap min-w-0">
