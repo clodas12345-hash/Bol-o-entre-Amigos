@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import { collection, doc, onSnapshot, setDoc, writeBatch, serverTimestamp, Timestamp } from 'firebase/firestore';
 import { db, isQuotaError } from '../lib/firebase';
 import { usePool } from '../lib/PoolContext';
@@ -6,6 +6,7 @@ import { useData } from '../lib/DataContext';
 import { useToast } from './NotificationManager';
 import { LOTOFACIL_PRICES, MEGASENA_PRICES, LOTOFACIL_STATS, MEGASENA_STATS } from '../lib/prizes';
 import { PRIME_NUMBERS, FRAME_NUMBERS } from './StatsThermometer';
+import { fetchLotteryResultDirectly } from '../lib/apiHelper';
 import {
   checkGameDuplicateInFirestore,
   fetchExistingGameSignaturesForContests,
@@ -20,6 +21,7 @@ import {
   generateTenDayDrawPlan,
   getStoredCustomBlockedDates,
   saveStoredCustomBlockedDates,
+  parseToYYYYMMDD,
   PlannedDrawDay
 } from '../lib/drawCalendar';
 import {
@@ -31,11 +33,12 @@ import {
   Sparkles,
   Check,
   Ban,
-  RotateCcw,
+  RefreshCw,
   Layers,
   ChevronDown,
   ChevronUp,
-  Info
+  Info,
+  Loader2
 } from 'lucide-react';
 
 interface TenDayGamePlannerProps {
@@ -43,6 +46,16 @@ interface TenDayGamePlannerProps {
   compact?: boolean;
   initialStartDateStr?: string;
   initialStartContest?: number;
+}
+
+interface LiveNextContestInfo {
+  lastContest: number;
+  nextContest: number;
+  lastDrawDate?: string;
+  nextDrawDate?: string;
+  nextDrawDateISO?: string | null;
+  nextEstimatedPrize?: number;
+  accumulated?: boolean;
 }
 
 export default function TenDayGamePlanner({
@@ -61,6 +74,7 @@ export default function TenDayGamePlanner({
   const prices = isMegaSena ? MEGASENA_PRICES : LOTOFACIL_PRICES;
 
   const [customBlockedDates, setCustomBlockedDates] = useState<CustomBlockedDatesMap>(() => getStoredCustomBlockedDates());
+  const [planningMode, setPlanningMode] = useState<'by_days' | 'by_end_date'>('by_days');
   const [targetDrawDaysCount, setTargetDrawDaysCount] = useState<number>(10);
   const [viewMode, setViewMode] = useState<'valid_only' | 'timeline'>('timeline');
   const [startDateStr, setStartDateStr] = useState<string>(() => {
@@ -68,9 +82,19 @@ export default function TenDayGamePlanner({
     const next = getNextDrawDate(new Date(), lotteryType);
     return formatDateToYYYYMMDD(next.date);
   });
+  const [endDateStr, setEndDateStr] = useState<string>('');
+  const [hasEditedStartDate, setHasEditedStartDate] = useState<boolean>(Boolean(initialStartDateStr));
 
-  // Sugestão automática de concurso inicial baseada no último sorteio ou maior aposta cadastrada
+  // Dados buscados diretamente da Caixa / APIs de contingência
+  const [liveNextInfo, setLiveNextInfo] = useState<LiveNextContestInfo | null>(null);
+  const [isFetchingNext, setIsFetchingNext] = useState<boolean>(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+
+  // Sugestão automática de concurso inicial baseada na busca ao vivo, último sorteio salvo ou maior aposta cadastrada
   const suggestedStartContest = useMemo(() => {
+    if (liveNextInfo?.nextContest && liveNextInfo.nextContest > 0) {
+      return liveNextInfo.nextContest;
+    }
     if (initialStartContest && initialStartContest > 0) {
       return initialStartContest;
     }
@@ -92,7 +116,7 @@ export default function TenDayGamePlanner({
       return maxGameContest + 1;
     }
     return isMegaSena ? 2800 : 3835;
-  }, [initialStartContest, activePool?.currentContest, games, isMegaSena, latestLotofacil, latestMegasena]);
+  }, [liveNextInfo, initialStartContest, activePool?.currentContest, games, isMegaSena, latestLotofacil, latestMegasena]);
 
   const [startContestInput, setStartContestInput] = useState<string>(() => String(suggestedStartContest));
   const [hasEditedContest, setHasEditedContest] = useState(false);
@@ -102,6 +126,81 @@ export default function TenDayGamePlanner({
       setStartContestInput(String(suggestedStartContest));
     }
   }, [suggestedStartContest, hasEditedContest]);
+
+  const fetchNextContestFromCaixa = useCallback(async (isManual = false) => {
+    setIsFetchingNext(true);
+    setFetchError(null);
+    try {
+      const res = await fetchLotteryResultDirectly(lotteryType, 'latest');
+      if (res && Number(res.contest) > 0) {
+        const nextContest = Number(res.contest) + 1;
+        const nextDrawDateISO = parseToYYYYMMDD(res.nextDrawDate);
+        const info: LiveNextContestInfo = {
+          lastContest: Number(res.contest),
+          nextContest,
+          lastDrawDate: res.date,
+          nextDrawDate: res.nextDrawDate,
+          nextDrawDateISO,
+          nextEstimatedPrize: Number(res.nextEstimatedPrize) || 0,
+          accumulated: Boolean(res.accumulated)
+        };
+        setLiveNextInfo(info);
+
+        if (isManual || (!hasEditedContest && !initialStartContest)) {
+          setHasEditedContest(false);
+          setStartContestInput(String(nextContest));
+        }
+        if (nextDrawDateISO && (isManual || (!hasEditedStartDate && !initialStartDateStr))) {
+          setStartDateStr(nextDrawDateISO);
+          setHasEditedStartDate(false);
+          if (isManual && endDateStr && endDateStr < nextDrawDateISO) {
+            setEndDateStr(nextDrawDateISO);
+          }
+        }
+        if (isManual) {
+          addToast(
+            `Próximo concurso atualizado: #${nextContest}${res.nextDrawDate ? ` (${res.nextDrawDate})` : ''}.`,
+            'success'
+          );
+        }
+      } else {
+        const fallbackMsg = 'Não foi possível consultar a Caixa agora. Usando último dado salvo.';
+        setFetchError(fallbackMsg);
+        if (isManual) {
+          setHasEditedContest(false);
+          setStartContestInput(String(suggestedStartContest));
+          addToast(fallbackMsg, 'info');
+        }
+      }
+    } catch {
+      const fallbackMsg = 'Não foi possível consultar a Caixa agora. Usando último dado salvo.';
+      setFetchError(fallbackMsg);
+      if (isManual) {
+        setHasEditedContest(false);
+        setStartContestInput(String(suggestedStartContest));
+        addToast(fallbackMsg, 'info');
+      }
+    } finally {
+      setIsFetchingNext(false);
+    }
+  }, [
+    lotteryType,
+    hasEditedContest,
+    hasEditedStartDate,
+    initialStartContest,
+    initialStartDateStr,
+    endDateStr,
+    suggestedStartContest,
+    addToast
+  ]);
+
+  // Busca automaticamente os dados do próximo concurso ao abrir ou trocar de modalidade
+  useEffect(() => {
+    setLiveNextInfo(null);
+    setHasEditedContest(false);
+    void fetchNextContestFromCaixa(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lotteryType]);
 
   // Escuta bloqueios extras de calendário no Firestore (system_config/draw_calendar_overrides)
   useEffect(() => {
@@ -129,7 +228,7 @@ export default function TenDayGamePlanner({
   const [blockReasonInput, setBlockReasonInput] = useState('Feriado / Sem Sorteio Caixa');
   const [isSavingBlock, setIsSavingBlock] = useState(false);
 
-  // Estado para Gerador em Lote (Teimosinha para os 10 concursos)
+  // Estado para Gerador em Lote (Teimosinha para os concursos do ciclo)
   const [showBatchGenerator, setShowBatchGenerator] = useState(false);
   const [selectedNumbers, setSelectedNumbers] = useState<number[]>([]);
   const [batchTargetMode, setBatchTargetMode] = useState<'missing_only' | 'all_days'>('missing_only');
@@ -153,18 +252,68 @@ export default function TenDayGamePlanner({
     return isNaN(dt.getTime()) ? new Date() : dt;
   }, [startDateStr]);
 
+  const parsedEndDate = useMemo(() => {
+    if (planningMode !== 'by_end_date' || !endDateStr || !endDateStr.includes('-')) return undefined;
+    const [y, m, d] = endDateStr.split('-').map(Number);
+    const dt = new Date(y, (m || 1) - 1, d || 1, 12, 0, 0);
+    return isNaN(dt.getTime()) ? undefined : dt;
+  }, [planningMode, endDateStr]);
+
   const startContestNum = Math.max(1, parseInt(startContestInput, 10) || suggestedStartContest);
 
   const plan = useMemo(() => {
     return generateTenDayDrawPlan({
       startDate: parsedStartDate,
+      endDate: parsedEndDate,
       startContestNumber: startContestNum,
       targetDrawDaysCount,
       lotteryType,
       customBlockedDates,
       existingGames: poolGames
     });
-  }, [parsedStartDate, startContestNum, targetDrawDaysCount, lotteryType, customBlockedDates, poolGames]);
+  }, [parsedStartDate, parsedEndDate, startContestNum, targetDrawDaysCount, lotteryType, customBlockedDates, poolGames]);
+
+  // Mantém o input de Data final sempre sincronizado visualmente quando estiver no modo por quantidade de dias
+  const displayedEndDateStr = useMemo(() => {
+    if (planningMode === 'by_end_date' && endDateStr) {
+      return endDateStr;
+    }
+    const lastDay = plan.validDays[plan.validDays.length - 1];
+    if (lastDay?.dateKey) return lastDay.dateKey;
+    return startDateStr;
+  }, [planningMode, endDateStr, plan.validDays, startDateStr]);
+
+  const handleStartDateChange = (newStart: string) => {
+    setHasEditedStartDate(true);
+    setStartDateStr(newStart);
+    if (planningMode === 'by_end_date' && endDateStr && newStart && endDateStr < newStart) {
+      setEndDateStr(newStart);
+    }
+  };
+
+  const handleEndDateChange = (newEnd: string) => {
+    if (!newEnd) {
+      setPlanningMode('by_days');
+      setEndDateStr('');
+      return;
+    }
+    setPlanningMode('by_end_date');
+    if (startDateStr && newEnd < startDateStr) {
+      setEndDateStr(startDateStr);
+      addToast('A data final foi ajustada para não ser anterior à data inicial.', 'info');
+    } else {
+      setEndDateStr(newEnd);
+    }
+  };
+
+  const handlePresetDaysChange = (val: string) => {
+    if (val === 'custom') return;
+    const count = Number(val);
+    if (!Number.isFinite(count) || count <= 0) return;
+    setPlanningMode('by_days');
+    setTargetDrawDaysCount(count);
+    setEndDateStr('');
+  };
 
   const persistBlockedDates = async (nextMap: CustomBlockedDatesMap) => {
     setCustomBlockedDates(nextMap);
@@ -227,15 +376,21 @@ export default function TenDayGamePlanner({
 
   const buildChecklistText = () => {
     const modality = isMegaSena ? 'Mega-Sena' : 'Lotofácil';
-    let text = `📅 *ROTEIRO DE CONCURSOS — ${plan.summary.totalDrawDays} DIAS LETIVOS (${modality.toUpperCase()})*\n`;
-    text += `🎯 *Concursos:* #${plan.summary.startContest} ao #${plan.summary.endContest}\n`;
+    let text = `📅 *ROTEIRO DE CONCURSOS — ${plan.summary.totalDrawDays} ${plan.summary.totalDrawDays === 1 ? 'CONCURSO' : 'CONCURSOS'} (${modality.toUpperCase()})*\n`;
+    if (plan.validDays.length > 0) {
+      text += `🎯 *Concursos:* #${plan.summary.startContest} ao #${plan.summary.endContest}\n`;
+    }
     text += `🗓️ *Período:* ${plan.summary.startDateFormatted} até ${plan.summary.endDateFormatted} (${plan.summary.totalCalendarSpanDays} dias corridos)\n\n`;
 
-    text += `✅ *DIAS LETIVOS DE JOGOS:*\n`;
-    plan.validDays.forEach((d) => {
-      const statusLabel = d.existingGamesCount > 0 ? ` [${d.existingGamesCount} jogo(s)]` : '';
-      text += `${String(d.drawIndex).padStart(2, '0')}. ${d.shortDayName} ${d.dateFormatted} (${d.drawTime}) — *Conc. #${d.contestNumber}*${statusLabel}\n`;
-    });
+    if (plan.validDays.length > 0) {
+      text += `✅ *DIAS LETIVOS DE JOGOS (${plan.validDays.length}):*\n`;
+      plan.validDays.forEach((d) => {
+        const statusLabel = d.existingGamesCount > 0 ? ` [${d.existingGamesCount} jogo(s)]` : '';
+        text += `${String(d.drawIndex).padStart(2, '0')}. ${d.shortDayName} ${d.dateFormatted} (${d.drawTime}) — *Conc. #${d.contestNumber}*${statusLabel}\n`;
+      });
+    } else {
+      text += `⚠️ *Nenhum sorteio válido no período selecionado.*\n`;
+    }
 
     if (plan.skippedDays.length > 0) {
       text += `\n🚫 *DIAS ELIMINADOS NO PERÍODO (${plan.skippedDays.length}):*\n`;
@@ -244,14 +399,14 @@ export default function TenDayGamePlanner({
       });
     }
 
-    text += `\n📊 _Orientação automática baseada no calendário oficial da Caixa para prestação de contas de 10 em 10 dias._`;
+    text += `\n📊 _Orientação automática baseada no calendário oficial da Caixa._`;
     return text;
   };
 
   const handleCopyChecklist = async () => {
     try {
       await navigator.clipboard.writeText(buildChecklistText());
-      addToast('Roteiro dos 10 dias letivos copiado!', 'success');
+      addToast('Roteiro dos concursos copiado!', 'success');
     } catch {
       addToast('Não foi possível copiar automaticamente.', 'error');
     }
@@ -359,7 +514,7 @@ export default function TenDayGamePlanner({
           lotteryType,
           numbers: selectedNumbers,
           numbersKey,
-          contest: `Concurso #${day.contestNumber} (Ciclo 10D ${day.drawIndex}/${plan.validDays.length})`,
+          contest: `Concurso #${day.contestNumber} (Ciclo ${plan.validDays.length}D ${day.drawIndex}/${plan.validDays.length})`,
           contestNumber: day.contestNumber,
           month: day.monthRef,
           cost: unitPrice,
@@ -379,7 +534,7 @@ export default function TenDayGamePlanner({
         addToast(
           duplicateCount > 0
             ? `${savedCount} concurso(s) cadastrado(s) e ${duplicateCount} duplicata(s) ignorada(s).`
-            : `${savedCount} concurso(s) dos próximos dias letivos cadastrados com sucesso!`,
+            : `${savedCount} concurso(s) do ciclo cadastrados com sucesso!`,
           'success'
         );
         setShowBatchGenerator(false);
@@ -388,7 +543,7 @@ export default function TenDayGamePlanner({
         addToast('Todas as apostas selecionadas já estavam cadastradas nestes concursos.', 'info');
       }
     } catch (err: any) {
-      console.error('Erro ao salvar lote de 10 dias:', err);
+      console.error('Erro ao salvar lote do ciclo:', err);
       if (isQuotaError(err)) {
         setIsQuotaExceeded(true);
         addToast('Limite de cota diária atingido no banco.', 'error');
@@ -401,6 +556,10 @@ export default function TenDayGamePlanner({
   };
 
   const customBlockedEntries = Object.entries(customBlockedDates).sort(([a], [b]) => a.localeCompare(b));
+  const fallbackLatest = isMegaSena ? latestMegasena : latestLotofacil;
+  const displayNextDrawDate = liveNextInfo?.nextDrawDate || fallbackLatest?.nextDrawDate || '';
+  const displayPrize = liveNextInfo?.nextEstimatedPrize || Number(fallbackLatest?.nextEstimatedPrize) || 0;
+  const displayContestLabel = liveNextInfo?.nextContest || suggestedStartContest;
 
   return (
     <div className={`w-full space-y-4 ${compact ? '' : 'bg-white rounded-2xl border border-slate-200 p-4 sm:p-5'}`}>
@@ -409,11 +568,17 @@ export default function TenDayGamePlanner({
         <div className="space-y-1">
           <h3 className="font-bold text-slate-900 text-base sm:text-lg tracking-tight flex items-center gap-2">
             <CalendarCheck className="w-5 h-5 text-emerald-600 shrink-0" />
-            <span>Planejador de Concursos — {targetDrawDaysCount} Dias Letivos</span>
+            <span>
+              {planningMode === 'by_end_date'
+                ? `Planejador de Concursos — ${plan.summary.totalDrawDays} ${plan.summary.totalDrawDays === 1 ? 'Concurso' : 'Concursos'}`
+                : `Planejador de Concursos — ${targetDrawDaysCount} Dias Letivos`}
+            </span>
           </h3>
           <div className="flex items-center flex-wrap gap-x-2 gap-y-1 text-xs text-slate-500 tabular-nums">
             <span className="font-medium text-slate-800">
-              Conc. #{plan.summary.startContest} ao #{plan.summary.endContest}
+              {plan.validDays.length > 0
+                ? `Conc. #${plan.summary.startContest} ao #${plan.summary.endContest}`
+                : 'Nenhum sorteio no período'}
             </span>
             <span aria-hidden="true">·</span>
             <span>
@@ -451,64 +616,155 @@ export default function TenDayGamePlanner({
       </div>
 
       {/* Parâmetros do Planejamento */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 p-3.5 rounded-2xl border border-slate-200/70">
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-            Data inicial do ciclo
-          </label>
-          <input
-            type="date"
-            value={startDateStr}
-            onChange={(e) => setStartDateStr(e.target.value)}
-            className="w-full h-9 px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-900 focus:outline-none focus:border-slate-400 tabular-nums"
-          />
+      <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200/70 space-y-3">
+        {/* Linha de dados do próximo concurso Caixa */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-slate-200/70">
+          <div className="text-xs text-slate-700 tabular-nums space-y-0.5">
+            {isFetchingNext ? (
+              <span className="inline-flex items-center gap-1.5 font-medium text-slate-600">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+                Buscando dados do próximo concurso na Caixa...
+              </span>
+            ) : (
+              <div className="flex items-center flex-wrap gap-x-2 gap-y-0.5">
+                <span className="font-bold text-slate-900">
+                  Próximo {isMegaSena ? 'Mega-Sena' : 'Lotofácil'}: #{displayContestLabel}
+                </span>
+                {displayNextDrawDate && (
+                  <>
+                    <span aria-hidden="true" className="text-slate-300">·</span>
+                    <span className="font-medium text-slate-700">{displayNextDrawDate}</span>
+                  </>
+                )}
+                {displayPrize > 0 && (
+                  <>
+                    <span aria-hidden="true" className="text-slate-300">·</span>
+                    <span className="font-semibold text-emerald-700">
+                      Prêmio est. R$ {displayPrize.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                    </span>
+                  </>
+                )}
+                {liveNextInfo?.accumulated && (
+                  <span className="text-[11px] font-bold text-amber-700">(Acumulado)</span>
+                )}
+              </div>
+            )}
+            {fetchError && !isFetchingNext && (
+              <p className="text-[11px] text-amber-700">{fetchError}</p>
+            )}
+          </div>
+
+          <button
+            type="button"
+            disabled={isFetchingNext}
+            onClick={() => void fetchNextContestFromCaixa(true)}
+            className="h-8 px-3 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-800 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer self-start sm:self-center shrink-0 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isFetchingNext ? 'animate-spin' : ''}`} />
+            <span>Buscar da Caixa</span>
+          </button>
         </div>
 
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-            Concurso inicial (Caixa)
-          </label>
-          <div className="flex items-center gap-1.5">
+        {/* Inputs: Data inicial, Data final, Concurso inicial e Quantidade/Atalho */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Data inicial
+            </label>
             <input
-              type="number"
-              min={1}
-              value={startContestInput}
-              onChange={(e) => {
-                setHasEditedContest(true);
-                setStartContestInput(e.target.value);
-              }}
-              className="w-full h-9 px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-bold text-slate-900 focus:outline-none focus:border-slate-400 tabular-nums"
+              type="date"
+              value={startDateStr}
+              onChange={(e) => handleStartDateChange(e.target.value)}
+              className="w-full h-9 px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-900 focus:outline-none focus:border-slate-400 tabular-nums"
             />
-            {hasEditedContest && (
-              <button
-                type="button"
-                onClick={() => {
-                  setHasEditedContest(false);
-                  setStartContestInput(String(suggestedStartContest));
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Data final
+            </label>
+            <input
+              type="date"
+              min={startDateStr || undefined}
+              value={displayedEndDateStr}
+              onChange={(e) => handleEndDateChange(e.target.value)}
+              className={`w-full h-9 px-2.5 rounded-xl bg-white border text-xs font-semibold text-slate-900 focus:outline-none tabular-nums ${
+                planningMode === 'by_end_date'
+                  ? 'border-emerald-500 ring-1 ring-emerald-200'
+                  : 'border-slate-200 focus:border-slate-400'
+              }`}
+            />
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Concurso inicial (Caixa)
+            </label>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="number"
+                min={1}
+                placeholder={String(suggestedStartContest)}
+                value={startContestInput}
+                onChange={(e) => {
+                  setHasEditedContest(true);
+                  setStartContestInput(e.target.value);
                 }}
-                title="Sincronizar com próximo concurso automático"
-                className="h-9 px-2.5 rounded-xl bg-white border border-slate-200 text-slate-600 hover:text-slate-900 text-xs cursor-pointer shrink-0"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-              </button>
-            )}
+                className="w-full h-9 px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-bold text-slate-900 focus:outline-none focus:border-slate-400 tabular-nums"
+              />
+              {hasEditedContest && (
+                <button
+                  type="button"
+                  onClick={() => void fetchNextContestFromCaixa(true)}
+                  title="Sincronizar com próximo concurso da Caixa"
+                  className="h-9 px-2.5 rounded-xl bg-white border border-slate-200 text-slate-600 hover:text-slate-900 text-xs cursor-pointer shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Atalho de dias letivos
+            </label>
+            <select
+              value={planningMode === 'by_end_date' ? 'custom' : String(targetDrawDaysCount)}
+              onChange={(e) => handlePresetDaysChange(e.target.value)}
+              className="w-full h-9 px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-900 focus:outline-none focus:border-slate-400 cursor-pointer"
+            >
+              {planningMode === 'by_end_date' && (
+                <option value="custom">
+                  Pela data final ({plan.summary.totalDrawDays} conc.)
+                </option>
+              )}
+              <option value="5">5 dias letivos</option>
+              <option value="10">10 dias letivos (Decêndio)</option>
+              <option value="12">12 dias letivos</option>
+              <option value="15">15 dias letivos</option>
+              <option value="20">20 dias letivos</option>
+            </select>
           </div>
         </div>
 
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-            Dias letivos de sorteio
-          </label>
-          <select
-            value={targetDrawDaysCount}
-            onChange={(e) => setTargetDrawDaysCount(Number(e.target.value))}
-            className="w-full h-9 px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-900 focus:outline-none focus:border-slate-400 cursor-pointer"
-          >
-            <option value={5}>5 dias letivos</option>
-            <option value={10}>10 dias letivos (Decêndio)</option>
-            <option value={12}>12 dias letivos</option>
-            <option value={15}>15 dias letivos</option>
-          </select>
+        {/* Destaque do cálculo automático de concursos a fazer */}
+        <div className="pt-2.5 border-t border-slate-200/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs tabular-nums">
+          <div className="flex items-center flex-wrap gap-x-2.5 gap-y-1">
+            <span className="font-bold text-emerald-700 text-sm">
+              {plan.summary.totalDrawDays === 0
+                ? '0 concursos a fazer'
+                : `${plan.summary.totalDrawDays} ${plan.summary.totalDrawDays === 1 ? 'concurso a fazer' : 'concursos a fazer'}`}
+            </span>
+            <span className="text-slate-500">
+              {plan.validDays.length > 0
+                ? `(${plan.summary.startDateFormatted} até ${plan.summary.endDateFormatted} · Conc. #${plan.summary.startContest} ao #${plan.summary.endContest})`
+                : `(${plan.summary.startDateFormatted} até ${plan.summary.endDateFormatted})`}
+            </span>
+          </div>
+          <span className="text-[11px] text-slate-500">
+            {plan.summary.totalCalendarSpanDays} dias corridos · {plan.summary.totalSkippedDays} sem sorteio/feriado
+          </span>
         </div>
       </div>
 
@@ -535,7 +791,7 @@ export default function TenDayGamePlanner({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Somente {plan.validDays.length} Dias Letivos
+            Somente {plan.validDays.length} {plan.validDays.length === 1 ? 'Concurso' : 'Concursos'}
           </button>
         </div>
 
@@ -551,11 +807,12 @@ export default function TenDayGamePlanner({
 
           <button
             type="button"
+            disabled={plan.validDays.length === 0}
             onClick={() => setShowBatchGenerator(!showBatchGenerator)}
-            className="h-9 px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            className="h-9 px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-50"
           >
             <Layers className="w-3.5 h-3.5" />
-            <span>Gerar Jogo nos {plan.validDays.length} Dias</span>
+            <span>Gerar Jogo nos {plan.validDays.length} {plan.validDays.length === 1 ? 'Concurso' : 'Concursos'}</span>
             {showBatchGenerator ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
         </div>
@@ -626,8 +883,8 @@ export default function TenDayGamePlanner({
         </form>
       )}
 
-      {/* Gerador em Lote / Teimosinha para os 10 Dias Letivos */}
-      {showBatchGenerator && (
+      {/* Gerador em Lote / Teimosinha para os Concursos do Ciclo */}
+      {showBatchGenerator && plan.validDays.length > 0 && (
         <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 pb-3">
             <div>
@@ -695,7 +952,7 @@ export default function TenDayGamePlanner({
                   checked={batchTargetMode === 'all_days'}
                   onChange={() => setBatchTargetMode('all_days')}
                 />
-                <span>Todos os {plan.validDays.length} dias</span>
+                <span>Todos os {plan.validDays.length} {plan.validDays.length === 1 ? 'concurso' : 'concursos'}</span>
               </label>
             </div>
 
@@ -721,7 +978,7 @@ export default function TenDayGamePlanner({
         </div>
       )}
 
-      {/* Aviso Rápido de Dias Eliminados quando estiver no modo "Somente Dias Letivos" */}
+      {/* Aviso Rápido de Dias Eliminados quando estiver no modo "Somente Concursos" */}
       {viewMode === 'valid_only' && plan.skippedDays.length > 0 && (
         <div className="rounded-xl bg-amber-50/70 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-950 flex items-start gap-2">
           <Info className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
@@ -738,106 +995,112 @@ export default function TenDayGamePlanner({
 
       {/* Lista Orientada de Concursos e Dias Eliminados */}
       <div className="rounded-2xl border border-slate-200 bg-white divide-y divide-slate-100 overflow-hidden">
-        {(viewMode === 'timeline' ? plan.timeline : plan.validDays).map((entry) => {
-          if (entry.type === 'skipped') {
+        {viewMode === 'valid_only' && plan.validDays.length === 0 ? (
+          <div className="p-6 text-center text-xs text-slate-600">
+            Nenhum sorteio válido neste período (todos os dias selecionados são feriados ou sem sorteio).
+          </div>
+        ) : (
+          (viewMode === 'timeline' ? plan.timeline : plan.validDays).map((entry) => {
+            if (entry.type === 'skipped') {
+              return (
+                <div
+                  key={`skip-${entry.dateKey}`}
+                  className="px-3.5 py-2.5 bg-slate-50/90 flex items-center justify-between gap-3 text-xs"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-8 h-8 rounded-lg bg-rose-50 border border-rose-200/80 text-rose-600 flex items-center justify-center shrink-0">
+                      <Ban className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-medium text-slate-600 line-through tabular-nums">
+                        {entry.shortDayName} · {entry.dateFormatted}
+                      </div>
+                      <div className="text-[11px] font-medium text-rose-700 truncate">
+                        Eliminado: {entry.reason}
+                      </div>
+                    </div>
+                  </div>
+
+                  {entry.isCustomBlocked && (
+                    <button
+                      type="button"
+                      onClick={() => handleUnblockDate(entry.dateKey)}
+                      className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700 cursor-pointer shrink-0"
+                    >
+                      Restaurar dia
+                    </button>
+                  )}
+                </div>
+              );
+            }
+
+            const hasGames = entry.existingGamesCount > 0;
             return (
               <div
-                key={`skip-${entry.dateKey}`}
-                className="px-3.5 py-2.5 bg-slate-50/90 flex items-center justify-between gap-3 text-xs"
+                key={`draw-${entry.dateKey}-${entry.contestNumber}`}
+                className="px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 hover:bg-slate-50/70 transition-colors"
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-8 h-8 rounded-lg bg-rose-50 border border-rose-200/80 text-rose-600 flex items-center justify-center shrink-0">
-                    <Ban className="w-4 h-4" />
+                  <div
+                    className={`w-9 h-9 rounded-xl flex items-center justify-center text-xs font-bold tabular-nums shrink-0 ${
+                      hasGames
+                        ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                        : 'bg-slate-900 text-white'
+                    }`}
+                  >
+                    {String(entry.drawIndex).padStart(2, '0')}
                   </div>
+
                   <div className="min-w-0">
-                    <div className="font-medium text-slate-600 line-through tabular-nums">
-                      {entry.shortDayName} · {entry.dateFormatted}
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-bold text-slate-900 text-sm tabular-nums">
+                        Concurso #{entry.contestNumber}
+                      </span>
+                      <span className="text-xs text-slate-500 tabular-nums">
+                        {entry.dayName} · {entry.dateFormatted} · {entry.drawTime}
+                      </span>
                     </div>
-                    <div className="text-[11px] font-medium text-rose-700 truncate">
-                      Eliminado: {entry.reason}
+                    <div className="text-[11px] mt-0.5 tabular-nums flex items-center gap-2">
+                      {hasGames ? (
+                        <span className="font-semibold text-emerald-700 inline-flex items-center gap-1">
+                          <Check className="w-3.5 h-3.5" />
+                          {entry.existingGamesCount} {entry.existingGamesCount === 1 ? 'jogo cadastrado' : 'jogos cadastrados'} (R$ {entry.existingGamesCost.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})
+                        </span>
+                      ) : (
+                        <span className="text-amber-700 font-medium">
+                          Aguardando cadastrar apostas para este concurso
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
 
-                {entry.isCustomBlocked && (
+                <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
                   <button
                     type="button"
-                    onClick={() => handleUnblockDate(entry.dateKey)}
-                    className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700 cursor-pointer shrink-0"
+                    onClick={() => handleBlockDate(entry.dateKey, 'Sem sorteio Caixa (eliminado manualmente)')}
+                    className="h-9 px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 text-slate-500 text-[11px] font-medium transition cursor-pointer"
+                    title="Eliminar este dia caso não haja sorteio"
                   >
-                    Restaurar dia
+                    Sem sorteio
                   </button>
-                )}
+                  <button
+                    type="button"
+                    onClick={() => handleOpenNewGameForDay(entry)}
+                    className={`h-9 px-3.5 rounded-xl text-xs font-semibold transition inline-flex items-center gap-1.5 cursor-pointer ${
+                      hasGames
+                        ? 'bg-slate-100 hover:bg-slate-200 text-slate-800'
+                        : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-2xs'
+                    }`}
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{hasGames ? '+ Jogo' : 'Fazer Jogo'}</span>
+                  </button>
+                </div>
               </div>
             );
-          }
-
-          const hasGames = entry.existingGamesCount > 0;
-          return (
-            <div
-              key={`draw-${entry.dateKey}-${entry.contestNumber}`}
-              className="px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 hover:bg-slate-50/70 transition-colors"
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <div
-                  className={`w-9 h-9 rounded-xl flex items-center justify-center text-xs font-bold tabular-nums shrink-0 ${
-                    hasGames
-                      ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
-                      : 'bg-slate-900 text-white'
-                  }`}
-                >
-                  {String(entry.drawIndex).padStart(2, '0')}
-                </div>
-
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-bold text-slate-900 text-sm tabular-nums">
-                      Concurso #{entry.contestNumber}
-                    </span>
-                    <span className="text-xs text-slate-500 tabular-nums">
-                      {entry.dayName} · {entry.dateFormatted} · {entry.drawTime}
-                    </span>
-                  </div>
-                  <div className="text-[11px] mt-0.5 tabular-nums flex items-center gap-2">
-                    {hasGames ? (
-                      <span className="font-semibold text-emerald-700 inline-flex items-center gap-1">
-                        <Check className="w-3.5 h-3.5" />
-                        {entry.existingGamesCount} {entry.existingGamesCount === 1 ? 'jogo cadastrado' : 'jogos cadastrados'} (R$ {entry.existingGamesCost.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})
-                      </span>
-                    ) : (
-                      <span className="text-amber-700 font-medium">
-                        Aguardando cadastrar apostas para este concurso
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
-                <button
-                  type="button"
-                  onClick={() => handleBlockDate(entry.dateKey, 'Sem sorteio Caixa (eliminado manualmente)')}
-                  className="h-9 px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 text-slate-500 text-[11px] font-medium transition cursor-pointer"
-                  title="Eliminar este dia caso não haja sorteio e avançar o concurso para o próximo dia letivo"
-                >
-                  Sem sorteio
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleOpenNewGameForDay(entry)}
-                  className={`h-9 px-3.5 rounded-xl text-xs font-semibold transition inline-flex items-center gap-1.5 cursor-pointer ${
-                    hasGames
-                      ? 'bg-slate-100 hover:bg-slate-200 text-slate-800'
-                      : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-2xs'
-                  }`}
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>{hasGames ? '+ Jogo' : 'Fazer Jogo'}</span>
-                </button>
-              </div>
-            </div>
-          );
-        })}
+          })
+        )}
       </div>
     </div>
   );

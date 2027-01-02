@@ -1647,10 +1647,10 @@ export default function GamesTable({ onOpenNewGame }: GamesTableProps) {
             <div className="px-4 sm:px-5 py-3.5 bg-gradient-to-r from-emerald-700 to-teal-800 text-white flex items-center justify-between shrink-0">
               <div>
                 <h3 className="font-black text-sm sm:text-base tracking-tight">
-                  Planejador Caixa • Próximos 10 Dias Letivos
+                  Planejador Caixa • Concursos do Ciclo
                 </h3>
                 <p className="text-[11px] text-emerald-100 font-medium">
-                  Organize os concursos do ciclo eliminando feriados e dias sem sorteio
+                  Busque o próximo concurso, escolha a data final e veja quantos jogos fazer
                 </p>
               </div>
               <button

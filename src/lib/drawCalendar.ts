@@ -72,6 +72,25 @@ export function formatDateBR(date: Date): string {
 }
 
 /**
+ * Converte data em formato brasileiro (DD/MM/YYYY) ou ISO (YYYY-MM-DD) para YYYY-MM-DD
+ */
+export function parseToYYYYMMDD(dateStr?: string | null): string | null {
+  if (!dateStr || typeof dateStr !== 'string') return null;
+  const clean = dateStr.trim().split('T')[0];
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) return clean;
+  if (clean.includes('/')) {
+    const parts = clean.split('/');
+    if (parts.length === 3) {
+      if (parts[0].length === 4) {
+        return `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`;
+      }
+      return `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+    }
+  }
+  return null;
+}
+
+/**
  * Nome do dia da semana em Português
  */
 export function getDayNameBR(date: Date): string {
@@ -385,6 +404,7 @@ export interface TenDayDrawPlan {
  */
 export function generateTenDayDrawPlan(params: {
   startDate: Date;
+  endDate?: Date;
   startContestNumber: number;
   targetDrawDaysCount?: number;
   lotteryType?: 'lotofacil' | 'megasena';
@@ -393,6 +413,7 @@ export function generateTenDayDrawPlan(params: {
 }): TenDayDrawPlan {
   const {
     startDate,
+    endDate,
     startContestNumber,
     targetDrawDaysCount = 10,
     lotteryType = 'lotofacil',
@@ -400,11 +421,20 @@ export function generateTenDayDrawPlan(params: {
     existingGames = []
   } = params;
 
-  const targetCount = Math.max(1, Math.min(60, Math.floor(targetDrawDaysCount)));
+  const hasEndDate = Boolean(endDate && !isNaN(endDate.getTime()));
+  const targetCount = Math.max(1, Math.min(180, Math.floor(targetDrawDaysCount)));
   const baseContest = Math.max(1, Math.floor(startContestNumber || 1));
 
   const curr = new Date(startDate);
   curr.setHours(0, 0, 0, 0);
+
+  const endLimit = hasEndDate ? new Date(endDate!) : null;
+  if (endLimit) {
+    endLimit.setHours(0, 0, 0, 0);
+    if (endLimit < curr) {
+      endLimit.setTime(curr.getTime());
+    }
+  }
 
   const validDays: PlannedDrawDay[] = [];
   const skippedDays: EliminatedCalendarDay[] = [];
@@ -434,7 +464,10 @@ export function generateTenDayDrawPlan(params: {
   let drawIdx = 0;
   let safetyLimit = 0;
 
-  while (drawIdx < targetCount && safetyLimit < 365) {
+  while (
+    (endLimit ? curr.getTime() <= endLimit.getTime() : drawIdx < targetCount) &&
+    safetyLimit < 365
+  ) {
     safetyLimit++;
     const check = isDrawDay(curr, lotteryType, customBlockedDates);
     const dateKey = formatDateToYYYYMMDD(curr);
@@ -506,9 +539,11 @@ export function generateTenDayDrawPlan(params: {
       totalCalendarSpanDays: timeline.length,
       coveredDrawDays,
       startContest: validDays[0]?.contestNumber ?? baseContest,
-      endContest: validDays[validDays.length - 1]?.contestNumber ?? baseContest,
+      endContest: validDays.length > 0 ? validDays[validDays.length - 1].contestNumber : baseContest,
       startDateFormatted: validDays[0]?.dateFormatted ?? formatDateBR(startDate),
-      endDateFormatted: validDays[validDays.length - 1]?.dateFormatted ?? formatDateBR(startDate)
+      endDateFormatted:
+        validDays[validDays.length - 1]?.dateFormatted ??
+        (endLimit ? formatDateBR(endLimit) : formatDateBR(startDate))
     }
   };
 }
