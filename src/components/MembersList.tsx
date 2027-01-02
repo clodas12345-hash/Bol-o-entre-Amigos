@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { collection, getDocs, getDoc, setDoc, doc, updateDoc, deleteDoc, addDoc, serverTimestamp, onSnapshot, query, where } from 'firebase/firestore';
 import { auth, db, isQuotaError } from '../lib/firebase';
 import { useToast } from './NotificationManager';
@@ -122,6 +122,7 @@ export default function MembersList() {
   } | null>(null);
   const [thankYouModalData, setThankYouModalData] = useState<PaymentThankYouPayload | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
+  const addFormRef = useRef<HTMLFormElement>(null);
   const [memberFilterTab, setMemberFilterTab] = useState<'all' | 'pending' | 'approved' | 'unpaid' | 'receipts' | 'inactive'>('all');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [filterMonth, setFilterMonth] = useState<number>(new Date().getMonth() + 1);
@@ -1969,7 +1970,16 @@ export default function MembersList() {
         <div className="flex items-center gap-2 w-full sm:w-auto">
           {canCreateMember && (
             <button
-              onClick={() => setShowAddForm(!showAddForm)}
+              type="button"
+              onClick={() => {
+                const willShow = !showAddForm;
+                setShowAddForm(willShow);
+                if (willShow) {
+                  setTimeout(() => {
+                    addFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }, 100);
+                }
+              }}
               className="w-full sm:w-auto justify-center px-3.5 py-2 text-xs font-black rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white transition flex items-center gap-1 shadow-sm cursor-pointer"
             >
               {showAddForm ? '✕ Cancelar' : '+ Cadastrar Novo Contato'}
@@ -1980,7 +1990,7 @@ export default function MembersList() {
 
       {/* Formulário Completo de Cadastro de Membro */}
       {showAddForm && (
-        <form onSubmit={handleAddMember} className="bg-gradient-to-br from-gray-50 to-emerald-50/20 p-4 rounded-xl border border-emerald-200 mb-4 transition-all space-y-3 animate-in slide-in-from-top-2 duration-200">
+        <form ref={addFormRef} onSubmit={handleAddMember} className="bg-gradient-to-br from-gray-50 to-emerald-50/20 p-4 rounded-xl border border-emerald-200 mb-4 transition-all space-y-3 animate-in slide-in-from-top-2 duration-200">
           <div className="flex flex-wrap justify-between items-center gap-2 border-b pb-2 border-emerald-100">
             <h3 className="font-bold text-sm text-emerald-950">📋 Cadastro de Novo Contato no Bolão</h3>
             <div className="flex items-center gap-2 flex-wrap">
