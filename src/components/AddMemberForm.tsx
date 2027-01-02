@@ -72,12 +72,14 @@ export default function AddMemberForm({ onMemberAdded }: { onMemberAdded: () => 
           getDocs(collection(db, 'users')).catch(() => null),
           getDocs(collection(db, 'members')).catch(() => null)
         ]);
-        const duplicateExists = [
+        const allRecords = [
           ...(uSnap?.docs || []).map(d => d.data()),
           ...(mSnap?.docs || []).map(d => d.data())
-        ].some(d => d.rejected !== true && d.status !== 'recusado' && phonesMatch(d.phone, normalizedPhone));
-        if (duplicateExists) {
-          addToast('Este número de telefone já está cadastrado para outro participante!', 'error');
+        ];
+        const match: any = allRecords.find(d => d.rejected !== true && d.status !== 'recusado' && phonesMatch(d.phone, normalizedPhone));
+        if (match) {
+          const otherName = match.displayName || match.name || 'outro participante';
+          addToast(`Este número de telefone já está cadastrado para: ${otherName}!`, 'error');
           setIsSubmitting(false);
           return;
         }

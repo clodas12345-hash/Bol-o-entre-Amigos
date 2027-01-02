@@ -249,9 +249,10 @@ export default function MembersList() {
     const nextPoolQuotas = { ...(editingMember.poolQuotas || {}), [activePoolId]: quotasVal };
 
     if (normalizedPhone) {
-      const isDuplicate = members.some(m => m.id !== editingMember.id && phonesMatch(m.phone, normalizedPhone));
-      if (isDuplicate) {
-        addToast('Este número de celular já está cadastrado para outro participante!', 'error');
+      const existingMember = members.find(m => m.id !== editingMember.id && phonesMatch(m.phone, normalizedPhone));
+      if (existingMember) {
+        const otherName = existingMember.displayName || existingMember.name || 'outro participante';
+        addToast(`Este número de celular já está cadastrado para: ${otherName}!`, 'error');
         setIsSavingEdit(false);
         return;
       }
@@ -1065,9 +1066,10 @@ export default function MembersList() {
     const roleClean = normalizeRole(newRole);
 
     if (normalizedPhone) {
-      const isDuplicate = members.some(m => phonesMatch(m.phone, normalizedPhone));
-      if (isDuplicate) {
-        addToast('Este número de celular já está cadastrado para outro participante!', 'error');
+      const existingMember = members.find(m => phonesMatch(m.phone, normalizedPhone));
+      if (existingMember) {
+        const otherName = existingMember.displayName || existingMember.name || 'outro participante';
+        addToast(`Este número de celular já está cadastrado para: ${otherName}!`, 'error');
         setIsSubmitting(false);
         return;
       }
@@ -1192,9 +1194,9 @@ export default function MembersList() {
         m.approved !== false &&
         m.rejected !== true &&
         m.status !== 'recusado' &&
-        isMemberActiveInMonth(m, currentMonthStr)
+        isMemberActiveInMonth(m, monthKey)
     );
-  }, [sortedMembers, currentMonthStr]);
+  }, [sortedMembers, monthKey]);
 
   const inactiveMembers = useMemo(() => {
     return sortedMembers.filter(
@@ -1202,9 +1204,9 @@ export default function MembersList() {
         m.approved !== false &&
         m.rejected !== true &&
         m.status !== 'recusado' &&
-        !isMemberActiveInMonth(m, currentMonthStr)
+        !isMemberActiveInMonth(m, monthKey)
     );
-  }, [sortedMembers, currentMonthStr]);
+  }, [sortedMembers, monthKey]);
 
   const pendingJoinRequests = useMemo(() => {
     return sortedMembers.filter(
@@ -1220,13 +1222,13 @@ export default function MembersList() {
 
   const pendingQuotaRequests = useMemo(() => {
     return sortedMembers.filter(m => {
-      if (m.approved === false || m.rejected === true || m.status === 'recusado' || !isMemberActiveInMonth(m, currentMonthStr)) {
+      if (m.approved === false || m.rejected === true || m.status === 'recusado' || !isMemberActiveInMonth(m, monthKey)) {
         return false;
       }
       const req = getPoolQuotaRequest(m, activePoolId, isPrincipalLotofacilPool);
       return Boolean(req && req.status === 'Pendente');
     });
-  }, [sortedMembers, currentMonthStr, activePoolId, isPrincipalLotofacilPool]);
+  }, [sortedMembers, monthKey, activePoolId, isPrincipalLotofacilPool]);
 
   const displayedMembers = useMemo(() => {
     if (memberFilterTab === 'pending') {
