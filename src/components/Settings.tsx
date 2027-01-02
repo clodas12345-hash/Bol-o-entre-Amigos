@@ -122,9 +122,9 @@ export default function Settings() {
           });
         } catch {
           try {
-            await setDoc(doc(db, 'members', activeUid), {
+            await updateDoc(doc(db, 'members', activeUid), {
               notificationPreferences: updated
-            }, { merge: true });
+            });
           } catch {}
         }
       }

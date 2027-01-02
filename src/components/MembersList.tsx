@@ -5,6 +5,8 @@ import { useToast } from './NotificationManager';
 import { formatFirstAndLastName, getWhatsAppCobrarUrl, formatPhoneDisplay, normalizeBrazilianPhoneDigits, calculatePendingMonths, isMemberActiveInMonth } from '../lib/formatters';
 import {
   phonesMatch,
+  isConfirmedPaidPayment,
+  paymentBelongsToMember,
   updateLinkedMemberDocs,
   deleteLinkedMemberDocs,
   getPoolQuotas,
@@ -148,10 +150,10 @@ export default function MembersList() {
   }, [payments, activePoolId, isPrincipalLotofacilPool]);
 
   const isMemberPaidInMonth = (member: any, targetMonthKey: string) => {
-    const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
     const paidInPoolRecords = poolPayments.some(p =>
-      (p.userId === member.id || p.userId === member.uid || p.userId === member.userDocId || p.userId === member.memberDocId || (memberPhoneClean && p.phone && phonesMatch(p.phone, memberPhoneClean))) &&
-      p.month === targetMonthKey
+      p.month === targetMonthKey &&
+      isConfirmedPaidPayment(p) &&
+      paymentBelongsToMember(p, member)
     );
     if (paidInPoolRecords) return true;
 
@@ -253,7 +255,13 @@ export default function MembersList() {
       const existingMember = members.find(m => m.id !== editingMember.id && phonesMatch(m.phone, normalizedPhone));
       if (existingMember) {
         const otherName = existingMember.displayName || existingMember.name || 'outro participante';
-        addToast(`Este número de celular já está cadastrado para: ${otherName}!`, 'error');
+        const isInactive = existingMember.active === false || existingMember.archived === true || existingMember.status === 'inativo';
+        addToast(
+          isInactive
+            ? `Este número de celular já está cadastrado para: ${otherName} (inativo — veja a aba Inativos para reativar)!`
+            : `Este número de celular já está cadastrado para: ${otherName}!`,
+          'error'
+        );
         setIsSavingEdit(false);
         return;
       }
@@ -534,8 +542,8 @@ export default function MembersList() {
         }
       } else {
         const isMatchingPayment = (p: any) =>
-          (p.userId === member.id || p.userId === member.uid || p.userId === member.userDocId || p.userId === member.memberDocId || (memberPhoneClean && p.phone && phonesMatch(p.phone, memberPhoneClean))) &&
-          p.month === targetMonthKey;
+          p.month === targetMonthKey &&
+          paymentBelongsToMember(p, member);
 
         const matchingPayments = poolPayments.filter(isMatchingPayment);
         if (matchingPayments.length > 0) {
@@ -553,9 +561,7 @@ export default function MembersList() {
               ? data.poolId === activePoolId
               : (isPrincipalLotofacilPool && (!data.lotteryType || data.lotteryType === 'lotofacil'));
             if (!samePool) return false;
-            const sameUser = (data.userId && (data.userId === member.id || data.userId === member.uid || data.userId === member.userDocId || data.userId === member.memberDocId));
-            const samePhone = (memberPhoneClean && data.phone && phonesMatch(memberPhoneClean, data.phone));
-            return sameUser || samePhone;
+            return paymentBelongsToMember(data, member);
           });
           if (toDelete.length > 0) {
             await Promise.all(toDelete.map(d => deleteDoc(doc(db, 'payments', d.id)).catch(() => {})));
@@ -696,8 +702,9 @@ export default function MembersList() {
 
       for (const m of sortedMonths) {
         const alreadyExists = poolPayments.some(p =>
-          (p.userId === member.id || p.userId === member.uid || p.userId === member.userDocId || p.userId === member.memberDocId || (memberPhoneClean && p.phone && phonesMatch(p.phone, memberPhoneClean))) &&
-          p.month === m
+          p.month === m &&
+          isConfirmedPaidPayment(p) &&
+          paymentBelongsToMember(p, member)
         );
         if (!alreadyExists) {
           await addDoc(collection(db, 'payments'), {
@@ -1070,7 +1077,13 @@ export default function MembersList() {
       const existingMember = members.find(m => phonesMatch(m.phone, normalizedPhone));
       if (existingMember) {
         const otherName = existingMember.displayName || existingMember.name || 'outro participante';
-        addToast(`Este número de celular já está cadastrado para: ${otherName}!`, 'error');
+        const isInactive = existingMember.active === false || existingMember.archived === true || existingMember.status === 'inativo';
+        addToast(
+          isInactive
+            ? `Este número de celular já está cadastrado para: ${otherName} (inativo — veja a aba Inativos para reativar)!`
+            : `Este número de celular já está cadastrado para: ${otherName}!`,
+          'error'
+        );
         setIsSubmitting(false);
         return;
       }

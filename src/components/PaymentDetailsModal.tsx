@@ -1,9 +1,11 @@
 import { useState } from 'react';
-import { doc, updateDoc, addDoc, collection, serverTimestamp, arrayUnion, deleteDoc, getDocs } from 'firebase/firestore';
+import { doc, updateDoc, addDoc, collection, serverTimestamp, arrayUnion } from 'firebase/firestore';
 import { db, auth } from '../lib/firebase';
 import { useToast } from './NotificationManager';
 import { formatFirstAndLastName, normalizeBrazilianPhoneDigits } from '../lib/formatters';
+import { updateLinkedMemberDocs, paymentBelongsToMember } from '../lib/participantUtils';
 import { useData } from '../lib/DataContext';
+import { usePool } from '../lib/PoolContext';
 import PaymentThankYouWhatsAppModal, { PaymentThankYouPayload } from './PaymentThankYouWhatsAppModal';
 
 export interface AuditHistoryEntry {
@@ -38,6 +40,8 @@ export interface PaymentDetailsModalProps {
     validatedAt?: any;
     homologatedBy?: string;
     approvedBy?: string;
+    poolId?: string;
+    lotteryType?: string;
     history?: AuditHistoryEntry[];
     auditTrail?: AuditHistoryEntry[];
   };
@@ -52,6 +56,7 @@ export default function PaymentDetailsModal({
 }: PaymentDetailsModalProps) {
   const { addToast } = useToast();
   const { payments, members } = useData();
+  const { activePool, selectedModality } = usePool();
   const [isUpdating, setIsUpdating] = useState(false);
   const [newStatusInput, setNewStatusInput] = useState<string>(
     payment.status || payment.paymentStatus || 'Pendente'
@@ -60,11 +65,7 @@ export default function PaymentDetailsModal({
   const [showEnlargedImage, setShowEnlargedImage] = useState(false);
   const [thankYouModalData, setThankYouModalData] = useState<PaymentThankYouPayload | null>(null);
   const currentStatus = payment.status || payment.paymentStatus || 'Pendente';
-  const matchedMember = members.find(m =>
-    (payment.memberId && (m.id === payment.memberId || m.uid === payment.memberId)) ||
-    (payment.userId && (m.id === payment.userId || m.uid === payment.userId)) ||
-    (payment.phone && m.phone && normalizeBrazilianPhoneDigits(m.phone) === normalizeBrazilianPhoneDigits(payment.phone))
-  );
+  const matchedMember = members.find(m => paymentBelongsToMember(payment, m));
   const displayName = matchedMember?.displayName || matchedMember?.name || payment.memberName || payment.name || 'Participante';
   const receiptImg = payment.receiptUrl || payment.receiptURL || payment.imageBase64 || '';
   const collectionTarget = payment.collectionName || 'payments';
@@ -172,12 +173,17 @@ export default function PaymentDetailsModal({
           history: arrayUnion(newAuditEntry)
         });
       } else if (isConfirmedPaid) {
+        const resolvedLotteryType = payment.lotteryType || activePool?.lotteryType || (selectedModality === 'megasena' ? 'megasena' : 'lotofacil');
+        const resolvedPoolId = payment.poolId || activePool?.id || (resolvedLotteryType === 'megasena' ? 'default_megasena_pool' : 'default_lotofacil_pool');
         await addDoc(collection(db, 'payments'), {
-          userId: payment.userId || payment.memberId || '',
+          userId: matchedMember?.id || payment.userId || payment.memberId || '',
+          memberId: matchedMember?.memberDocId || matchedMember?.id || payment.memberId || '',
           memberName: displayName,
-          phone: payment.phone || '',
+          phone: matchedMember?.phone || payment.phone || '',
           amount: Number(payment.amount || payment.value || 20),
-          month: currentMonthStr,
+          poolId: resolvedPoolId,
+          lotteryType: resolvedLotteryType,
+          month: payment.month || currentMonthStr,
           status: newStatusInput,
           validatedDate: todayStr,
           createdAt: serverTimestamp(),
@@ -186,33 +192,21 @@ export default function PaymentDetailsModal({
         });
       }
 
-      // 2. Se houver membro associado, atualiza também o status do membro
-      const memberDocId = payment.memberId || payment.userId;
-      if (memberDocId) {
+      // 2. Atualiza apenas os documentos reais vinculados ao participante (nunca toca em ID cruzado)
+      const memberDocId = matchedMember?.id || payment.memberId || payment.userId;
+      if (matchedMember) {
         const memberStatus = isConfirmedPaid ? 'Pago' : 'Pendente';
-
-        await updateDoc(doc(db, 'members', memberDocId), {
+        await updateLinkedMemberDocs(db, matchedMember, {
           paymentStatus: memberStatus,
           lastPaymentDate: todayStr,
           ...(isConfirmedPaid ? { lastPaidMonth: payment.month || currentMonthStr } : {})
-        }).catch(() => {});
-
-        await updateDoc(doc(db, 'users', memberDocId), {
-          paymentStatus: memberStatus,
-          lastPaymentDate: todayStr,
-          ...(isConfirmedPaid ? { lastPaidMonth: payment.month || currentMonthStr } : {})
-        }).catch(() => {});
+        });
       }
 
       addToast(`Status do pagamento alterado para "${newStatusInput}" com sucesso!`, 'success');
       setAdminNote('');
 
       if (isConfirmedPaid) {
-        const cleanPhone = normalizeBrazilianPhoneDigits(payment.phone || '');
-        const matchedMember = members.find(m =>
-          (memberDocId && (m.id === memberDocId || m.uid === memberDocId)) ||
-          (cleanPhone && normalizeBrazilianPhoneDigits(m.phone || '') === cleanPhone)
-        );
         const resolvedMember = matchedMember || {
           id: memberDocId || payment.id,
           displayName,
@@ -222,7 +216,7 @@ export default function PaymentDetailsModal({
         const quotas = Number(resolvedMember.quotas) > 0 ? Number(resolvedMember.quotas) : 1;
         setThankYouModalData({
           member: resolvedMember,
-          confirmedMonth: currentMonthStr,
+          confirmedMonth: payment.month || currentMonthStr,
           quotas,
           amount: Number(payment.amount || payment.value) || quotas * 20.0
         });
@@ -249,23 +243,18 @@ export default function PaymentDetailsModal({
     setIsUpdating(true);
     try {
       const idsToUpdate = new Set<string>();
-      if (memberId && !String(memberId).startsWith('payment_')) idsToUpdate.add(String(memberId));
-      if (matchedMember?.id) idsToUpdate.add(String(matchedMember.id));
-      if (matchedMember?.uid) idsToUpdate.add(String(matchedMember.uid));
-      if (matchedMember?.userDocId) idsToUpdate.add(String(matchedMember.userDocId));
-      if (matchedMember?.memberDocId) idsToUpdate.add(String(matchedMember.memberDocId));
-
-      const updatePromises: Promise<any>[] = [];
-      for (const id of idsToUpdate) {
-        updatePromises.push(
-          updateDoc(doc(db, 'members', id), { active: false, status: 'inativo', removedMonth: targetMonth }).catch(() => {})
-        );
-        updatePromises.push(
-          updateDoc(doc(db, 'users', id), { active: false, status: 'inativo', removedMonth: targetMonth }).catch(() => {})
-        );
+      if (matchedMember) {
+        await updateLinkedMemberDocs(db, matchedMember, {
+          active: false,
+          status: 'inativo',
+          removedMonth: targetMonth
+        });
+        if (matchedMember.id) idsToUpdate.add(String(matchedMember.id));
+        if (matchedMember.userDocId) idsToUpdate.add(String(matchedMember.userDocId));
+        if (matchedMember.memberDocId) idsToUpdate.add(String(matchedMember.memberDocId));
+      } else if (memberId && !String(memberId).startsWith('payment_')) {
+        idsToUpdate.add(String(memberId));
       }
-
-      await Promise.all(updatePromises);
 
       try {
         const local = JSON.parse(localStorage.getItem('bolao_local_members') || '[]');
@@ -302,87 +291,31 @@ export default function PaymentDetailsModal({
       const memberId = payment.memberId || payment.userId || matchedMember?.id;
       const normalizedPhone = editPhone.trim() ? normalizeBrazilianPhoneDigits(editPhone) : '';
 
+      const updatePatch = {
+        displayName: editName.trim(),
+        name: editName.trim(),
+        phone: normalizedPhone,
+        quotas: Number(editQuotas) || 1
+      };
+
       const idsToUpdate = new Set<string>();
-      if (memberId && !String(memberId).startsWith('payment_')) idsToUpdate.add(String(memberId));
-      if (matchedMember?.id) idsToUpdate.add(String(matchedMember.id));
-      if (matchedMember?.uid) idsToUpdate.add(String(matchedMember.uid));
-      if (matchedMember?.userDocId) idsToUpdate.add(String(matchedMember.userDocId));
-      if (matchedMember?.memberDocId) idsToUpdate.add(String(matchedMember.memberDocId));
-
-      const updatePromises: Promise<any>[] = [];
-      for (const id of idsToUpdate) {
-        updatePromises.push(
-          updateDoc(doc(db, 'members', id), {
-            displayName: editName.trim(),
-            name: editName.trim(),
-            phone: normalizedPhone,
-            quotas: Number(editQuotas) || 1
-          }).catch(() => {})
-        );
-        updatePromises.push(
-          updateDoc(doc(db, 'users', id), {
-            displayName: editName.trim(),
-            name: editName.trim(),
-            phone: normalizedPhone,
-            quotas: Number(editQuotas) || 1
-          }).catch(() => {})
-        );
+      if (matchedMember) {
+        await updateLinkedMemberDocs(db, matchedMember, updatePatch);
+        if (matchedMember.id) idsToUpdate.add(String(matchedMember.id));
+        if (matchedMember.userDocId) idsToUpdate.add(String(matchedMember.userDocId));
+        if (matchedMember.memberDocId) idsToUpdate.add(String(matchedMember.memberDocId));
+      } else if (memberId && !String(memberId).startsWith('payment_')) {
+        idsToUpdate.add(String(memberId));
       }
-
-      const phoneClean = normalizeBrazilianPhoneDigits(payment.phone || matchedMember?.phone || '');
-      const oldNameLower = displayName.toLowerCase();
-
-      try {
-        const membersSnap = await getDocs(collection(db, 'members'));
-        membersSnap.forEach(d => {
-          const data = d.data();
-          const dPhone = normalizeBrazilianPhoneDigits(data.phone || '');
-          const dName = (data.displayName || data.name || '').toLowerCase();
-          if ((phoneClean && dPhone && dPhone === phoneClean) || (oldNameLower && dName && (dName === oldNameLower || dName.includes(oldNameLower)))) {
-            updatePromises.push(
-              updateDoc(doc(db, 'members', d.id), {
-                displayName: editName.trim(),
-                name: editName.trim(),
-                phone: normalizedPhone,
-                quotas: Number(editQuotas) || 1
-              }).catch(() => {})
-            );
-          }
-        });
-
-        const usersSnap = await getDocs(collection(db, 'users'));
-        usersSnap.forEach(d => {
-          const data = d.data();
-          const dPhone = normalizeBrazilianPhoneDigits(data.phone || '');
-          const dName = (data.displayName || data.name || '').toLowerCase();
-          if ((phoneClean && dPhone && dPhone === phoneClean) || (oldNameLower && dName && (dName === oldNameLower || dName.includes(oldNameLower)))) {
-            updatePromises.push(
-              updateDoc(doc(db, 'users', d.id), {
-                displayName: editName.trim(),
-                name: editName.trim(),
-                phone: normalizedPhone,
-                quotas: Number(editQuotas) || 1
-              }).catch(() => {})
-            );
-          }
-        });
-      } catch {}
-
-      await Promise.all(updatePromises);
 
       try {
         const local = JSON.parse(localStorage.getItem('bolao_local_members') || '[]');
         const updatedLocal = local.map((loc: any) => {
           const matchId = idsToUpdate.has(String(loc.id)) || (matchedMember && loc.id === matchedMember.id);
-          const matchName = oldNameLower && (loc.displayName || loc.name || '').toLowerCase().includes(oldNameLower);
-          const matchPhone = phoneClean && loc.phone && normalizeBrazilianPhoneDigits(loc.phone) === phoneClean;
-          if (matchId || matchName || matchPhone) {
+          if (matchId) {
             return {
               ...loc,
-              displayName: editName.trim(),
-              name: editName.trim(),
-              phone: normalizedPhone,
-              quotas: Number(editQuotas) || 1
+              ...updatePatch
             };
           }
           return loc;

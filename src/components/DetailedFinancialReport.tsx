@@ -1,8 +1,9 @@
 import { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { collection, doc, updateDoc, getDoc, getDocs, query, where, setDoc, addDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
+import { collection, doc, updateDoc, getDoc, getDocs, query, where, addDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
 import { db, isQuotaError, auth } from '../lib/firebase';
 import { formatFirstAndLastName, formatPhoneDisplay, getWhatsAppCobrarUrl, calculatePendingMonths, isMemberActiveInMonth, normalizeBrazilianPhoneDigits, resolveMemberDisplayName } from '../lib/formatters';
+import { updateLinkedMemberDocs, paymentBelongsToMember, isConfirmedPaidPayment, phonesMatch } from '../lib/participantUtils';
 import { useToast } from './NotificationManager';
 import PixPaymentArea from './PixPaymentArea';
 import { PixConfig, DEFAULT_PIX_CONFIG } from '../lib/pix';
@@ -152,9 +153,7 @@ export default function DetailedFinancialReport() {
       const monthKey = targetMonthKey || `${String(filterMonth).padStart(2, '0')}/${filterYear}`;
       const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
       const isMatchingMemberPayment = (p: any) =>
-        p.userId === member.id ||
-        p.userId === member.uid ||
-        (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean);
+        isConfirmedPaidPayment(p) && paymentBelongsToMember(p, member);
       const isPaidInMonth = poolPayments.some(p => isMatchingMemberPayment(p) && p.month === monthKey);
       const newStatus = isPaidInMonth ? 'Pendente' : 'Pago';
       const currentUserEmail = auth.currentUser?.email || auth.currentUser?.displayName || 'Administrador';
@@ -172,9 +171,12 @@ export default function DetailedFinancialReport() {
           const matchingPending = receiptsSnap.docs.find(d => {
             const data = d.data();
             if (!isDocInActivePool(data)) return false;
-            const sameUser = (data.userId && (data.userId === member.id || data.userId === member.uid));
             const pendingPhone = data.phone ? normalizeBrazilianPhoneDigits(data.phone) : '';
-            const samePhone = (memberPhoneClean && pendingPhone && memberPhoneClean === pendingPhone);
+            if (memberPhoneClean && pendingPhone && !phonesMatch(memberPhoneClean, pendingPhone)) {
+              return false;
+            }
+            const sameUser = (data.userId && (data.userId === member.id || data.userId === member.uid));
+            const samePhone = (memberPhoneClean && pendingPhone && phonesMatch(memberPhoneClean, pendingPhone));
             return sameUser || samePhone;
           });
 
@@ -254,21 +256,7 @@ export default function DetailedFinancialReport() {
         }
       }
 
-      const primaryCol = member.collectionName || (member.uid ? 'users' : 'members');
-      const secondaryCol = primaryCol === 'users' ? 'members' : 'users';
-
-      await updateDoc(doc(db, primaryCol, memberId), updatePayload).catch(() =>
-        setDoc(doc(db, primaryCol, memberId), {
-          poolPaymentStatus: {
-            [activePoolId]: updatePayload[`poolPaymentStatus.${activePoolId}`]
-          },
-          ...(isPrincipalLotofacilPool ? { paymentStatus: newStatus, ...(newStatus === 'Pago' ? { lastPaidMonth: monthKey } : {}) } : {})
-        }, { merge: true }).catch(() => {})
-      );
-      if (member.uid && member.uid !== memberId) {
-        await updateDoc(doc(db, primaryCol, member.uid), updatePayload).catch(() => {});
-      }
-      await updateDoc(doc(db, secondaryCol, memberId), updatePayload).catch(() => {});
+      await updateLinkedMemberDocs(db, member, updatePayload);
 
       if (newStatus === 'Pago') {
         const amount = effectiveQuotas * (pixConfig.defaultAmount || 20.00);
@@ -336,11 +324,8 @@ export default function DetailedFinancialReport() {
           return false;
         }
 
-        const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
         const allMemberPayments = poolPayments.filter(p =>
-          (p.userId && (p.userId === member.id || p.userId === member.uid)) ||
-          (p.memberId && (p.memberId === member.id || p.memberId === member.uid)) ||
-          (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)
+          isConfirmedPaidPayment(p) && paymentBelongsToMember(p, member)
         );
         const filteredPayments = showAllTime
           ? allMemberPayments
@@ -367,11 +352,8 @@ export default function DetailedFinancialReport() {
         return isMemberActiveInMonth(member, monthKey);
       })
       .map(member => {
-        const memberPhoneClean = member.phone ? normalizeBrazilianPhoneDigits(member.phone) : '';
         const allMemberPayments = poolPayments.filter(p =>
-          (p.userId && (p.userId === member.id || p.userId === member.uid)) ||
-          (p.memberId && (p.memberId === member.id || p.memberId === member.uid)) ||
-          (memberPhoneClean && p.phone && normalizeBrazilianPhoneDigits(p.phone) === memberPhoneClean)
+          isConfirmedPaidPayment(p) && paymentBelongsToMember(p, member)
         );
 
         const filteredPayments = showAllTime
@@ -443,9 +425,7 @@ export default function DetailedFinancialReport() {
         item.resolvedName.trim().toLowerCase() !== 'sem nome' &&
         !item.resolvedName.includes('(');
       if (item.id && isGeneric && hasRealName) {
-        const colName = item.collectionName || 'members';
-        updateDoc(doc(db, colName, item.id), { displayName: item.resolvedName }).catch(() => {});
-        updateDoc(doc(db, 'users', item.id), { displayName: item.resolvedName }).catch(() => {});
+        updateLinkedMemberDocs(db, item, { displayName: item.resolvedName }).catch(() => {});
         try {
           const local = getLocalMembers();
           const updated = local.map(l => (l.id === item.id ? { ...l, displayName: item.resolvedName } : l));
@@ -528,36 +508,11 @@ export default function DetailedFinancialReport() {
     }
 
     try {
-      const memberId = m.id || m.uid;
-      const colName = m.collectionName || 'members';
-      const altCol = colName === 'users' ? 'members' : 'users';
-
-      if (memberId) {
-        await updateDoc(doc(db, colName, memberId), {
-          active: false,
-          status: 'inativo',
-          removedMonth: monthKey
-        }).catch(() => {});
-        await updateDoc(doc(db, altCol, memberId), {
-          active: false,
-          status: 'inativo',
-          removedMonth: monthKey
-        }).catch(() => {});
-        if (m.userDocId && m.userDocId !== memberId) {
-          await updateDoc(doc(db, 'users', m.userDocId), {
-            active: false,
-            status: 'inativo',
-            removedMonth: monthKey
-          }).catch(() => {});
-        }
-        if (m.memberDocId && m.memberDocId !== memberId) {
-          await updateDoc(doc(db, 'members', m.memberDocId), {
-            active: false,
-            status: 'inativo',
-            removedMonth: monthKey
-          }).catch(() => {});
-        }
-      }
+      await updateLinkedMemberDocs(db, m, {
+        active: false,
+        status: 'inativo',
+        removedMonth: monthKey
+      });
 
       addToast(`Participante "${memberName}" removido do mês atual (mantido no histórico)!`, 'success');
       window.dispatchEvent(new Event('bolao-members-updated'));

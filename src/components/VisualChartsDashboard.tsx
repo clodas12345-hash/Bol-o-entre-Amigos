@@ -1,74 +1,59 @@
-import { useState, useEffect } from 'react';
-import { collection, getDocs, query, orderBy, where, limit } from 'firebase/firestore';
-import { db, isQuotaError } from '../lib/firebase';
+import { useMemo } from 'react';
 import PageHeader from './PageHeader';
 import { usePool } from '../lib/PoolContext';
+import { useData } from '../lib/DataContext';
+import { isMemberActiveInMonth } from '../lib/formatters';
+import { getPoolQuotas, isConfirmedPaidPayment, paymentBelongsToMember } from '../lib/participantUtils';
 
 export default function VisualChartsDashboard() {
-  const { setIsQuotaExceeded, activePool } = usePool();
-  const [games, setGames] = useState<any[]>([]);
-  const [members, setMembers] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { activePool, selectedModality } = usePool();
+  const { games: allGames, members: allMembers, payments } = useData();
 
-  useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const [gamesSnap, usersSnap, membersSnap] = await Promise.all([
-          getDocs(query(collection(db, 'games'), where('poolId', '==', activePool?.id || 'default_lotofacil_pool'), limit(2000))),
-          getDocs(collection(db, 'users')),
-          getDocs(collection(db, 'members'))
-        ]);
+  const activeLotteryType: 'lotofacil' | 'megasena' =
+    activePool?.lotteryType || (selectedModality === 'megasena' ? 'megasena' : 'lotofacil');
+  const activePoolId =
+    activePool?.id || (activeLotteryType === 'megasena' ? 'default_megasena_pool' : 'default_lotofacil_pool');
+  const isPrincipalLotofacilPool =
+    activeLotteryType === 'lotofacil' &&
+    (activePoolId === 'default_lotofacil_pool' || Boolean(activePool?.name?.toLowerCase().includes('principal')));
 
-        const gamesList = gamesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-        setGames(gamesList);
-        
-        // Cache assíncrono e limitado
-        setTimeout(() => {
-          try {
-            localStorage.setItem('bolao_cache_games', JSON.stringify(gamesList.slice(0, 1000)));
-          } catch (e) {
-            console.warn('Failed to cache games in VisualChartsDashboard:', e);
-          }
-        }, 100);
-        
-        const list: any[] = usersSnap.docs.map(d => ({ id: d.id, quotas: 1, ...d.data() }));
-        membersSnap.docs.forEach(d => {
-          const data = d.data();
-          if (!list.some(u => u.id === d.id || (data.email && u.email === data.email))) {
-            list.push({ id: d.id, quotas: 1, ...data });
-          }
-        });
-        setMembers(list);
-        try {
-          localStorage.setItem('bolao_cache_members', JSON.stringify(list));
-        } catch (e) {
-          console.warn('Failed to cache members in VisualChartsDashboard:', e);
-        }
-      } catch (e) {
-        console.warn('Failed to fetch data in VisualChartsDashboard, trying cached backups:', e);
-        if (isQuotaError(e)) setIsQuotaExceeded(true);
-        try {
-          const cachedGames = localStorage.getItem('bolao_cache_games');
-          if (cachedGames) {
-            setGames(JSON.parse(cachedGames));
-          }
-          const cachedMembers = localStorage.getItem('bolao_cache_members');
-          if (cachedMembers) {
-            setMembers(JSON.parse(cachedMembers));
-          }
-        } catch (cacheErr) {
-          console.error('Failed to parse cached data in VisualChartsDashboard:', cacheErr);
-        }
-      } finally {
-        setLoading(false);
-      }
-    };
-    fetchData();
-  }, []);
+  const now = new Date();
+  const currentMonthKey = `${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
 
-  const totalPaid = members.filter(m => m.paymentStatus === 'Pago').length;
+  const games = useMemo(() => {
+    return allGames.filter((g: any) => {
+      if (activePool?.id) return g.poolId === activePool.id;
+      return activeLotteryType === 'megasena' ? g.lotteryType === 'megasena' : g.lotteryType !== 'megasena';
+    });
+  }, [allGames, activePool?.id, activeLotteryType]);
+
+  const members = useMemo(() => {
+    return allMembers.filter(
+      m =>
+        m.approved !== false &&
+        m.rejected !== true &&
+        m.status !== 'recusado' &&
+        isMemberActiveInMonth(m, currentMonthKey) &&
+        (isPrincipalLotofacilPool || getPoolQuotas(m, activePoolId, isPrincipalLotofacilPool) > 0)
+    );
+  }, [allMembers, currentMonthKey, activePoolId, isPrincipalLotofacilPool]);
+
+  const poolPayments = useMemo(() => {
+    return payments.filter(p => {
+      if (!isConfirmedPaidPayment(p)) return false;
+      if (p.poolId) return p.poolId === activePoolId;
+      return isPrincipalLotofacilPool && (!p.lotteryType || p.lotteryType === 'lotofacil');
+    });
+  }, [payments, activePoolId, isPrincipalLotofacilPool]);
+
+  const isMemberPaidCurrentMonth = (member: any) => {
+    return poolPayments.some(p => p.month === currentMonthKey && paymentBelongsToMember(p, member));
+  };
+
+  const totalPaid = members.filter(isMemberPaidCurrentMonth).length;
   const totalPending = members.length - totalPaid;
-  const totalQuotas = members.reduce((sum, m) => sum + (Number(m.quotas) > 0 ? Number(m.quotas) : 1), 0);
+  const totalQuotas = members.reduce((sum, m) => sum + getPoolQuotas(m, activePoolId, isPrincipalLotofacilPool), 0);
+  const loading = false;
 
   return (
     <div className="max-w-4xl mx-auto space-y-5">

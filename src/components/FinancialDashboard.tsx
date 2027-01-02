@@ -4,7 +4,8 @@ import { db, auth } from '../lib/firebase';
 import { calculateGamePrize, getCorrectGameCost } from '../lib/prizes';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Cell, Legend } from 'recharts';
 import { usePool } from '../lib/PoolContext';
-import { useResponsiveLayout, normalizeBrazilianPhoneDigits } from '../lib/formatters';
+import { useResponsiveLayout } from '../lib/formatters';
+import { updateLinkedMemberDocs, paymentBelongsToMember } from '../lib/participantUtils';
 import { useData } from '../lib/DataContext';
 import { extractContestNumber, parseDateSafely } from './GameHistory';
 import { useToast } from './NotificationManager';
@@ -125,19 +126,21 @@ export default function FinancialDashboard() {
         }
 
         const targetMemberId = item.memberId || item.userId;
-        const matchedMember = members.find(
-          m => m.id === targetMemberId || m.uid === targetMemberId || (item.phone && m.phone && normalizeBrazilianPhoneDigits(m.phone) === normalizeBrazilianPhoneDigits(item.phone))
-        );
+        const matchedMember = members.find(m => paymentBelongsToMember(item, m));
         const officialName = matchedMember?.displayName || matchedMember?.name || item.memberName || item.userName || item.name || 'Membro';
+        const resolvedLotteryType = item.lotteryType || activePool?.lotteryType || 'lotofacil';
+        const resolvedPoolId = item.poolId || activePool?.id || (resolvedLotteryType === 'megasena' ? 'default_megasena_pool' : 'default_lotofacil_pool');
 
         // 2. Record payment in payments collection with audit history
         await addDoc(collection(db, 'payments'), {
-          memberId: targetMemberId || '',
-          userId: targetMemberId || '',
+          memberId: matchedMember?.memberDocId || matchedMember?.id || targetMemberId || '',
+          userId: matchedMember?.id || targetMemberId || '',
           memberName: officialName,
-          phone: item.phone || '',
+          phone: matchedMember?.phone || item.phone || '',
           amount: Number(item.amount || item.value || 20.00),
-          month: monthStr,
+          poolId: resolvedPoolId,
+          lotteryType: resolvedLotteryType,
+          month: item.referenceMonth || monthStr,
           status: 'validado',
           validatedDate: todayStr,
           createdAt: serverTimestamp(),
@@ -146,17 +149,13 @@ export default function FinancialDashboard() {
           history: [auditLogEntry]
         }).catch(() => {});
 
-        // 3. Update member status to 'Pago' in members/users collections
-        if (targetMemberId) {
-          await updateDoc(doc(db, 'members', targetMemberId), {
+        // 3. Update only truly linked member documents (prevents corrupting crossed IDs)
+        if (matchedMember) {
+          await updateLinkedMemberDocs(db, matchedMember, {
             paymentStatus: 'Pago',
-            lastPaymentDate: todayStr
-          }).catch(() => {});
-
-          await updateDoc(doc(db, 'users', targetMemberId), {
-            paymentStatus: 'Pago',
-            lastPaymentDate: todayStr
-          }).catch(() => {});
+            lastPaymentDate: todayStr,
+            lastPaidMonth: item.referenceMonth || monthStr
+          });
         }
       }
 
@@ -168,9 +167,7 @@ export default function FinancialDashboard() {
 
       const queuedPayloads: PaymentThankYouPayload[] = itemsToProcess.map(item => {
         const targetId = item.memberId || item.userId;
-        const matchedMember = members.find(
-          m => m.id === targetId || m.uid === targetId || (item.phone && m.phone === item.phone)
-        );
+        const matchedMember = members.find(m => paymentBelongsToMember(item, m));
         const memberObj = matchedMember || {
           id: targetId || item.phone,
           displayName: item.memberName || item.userName || item.name || 'Membro',
@@ -180,7 +177,7 @@ export default function FinancialDashboard() {
         const q = Number(memberObj.quotas) > 0 ? Number(memberObj.quotas) : 1;
         return {
           member: memberObj,
-          confirmedMonth: monthStr,
+          confirmedMonth: item.referenceMonth || monthStr,
           quotas: q,
           amount: Number(item.amount || item.value) || q * 20.0
         };

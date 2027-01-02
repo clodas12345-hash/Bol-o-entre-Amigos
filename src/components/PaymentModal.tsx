@@ -1,18 +1,18 @@
-import { useState, useEffect } from 'react';
-import { collection, addDoc, getDocs, updateDoc, setDoc, doc, serverTimestamp } from 'firebase/firestore';
+import { useState, useMemo } from 'react';
+import { collection, addDoc, serverTimestamp } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { db, storage, isQuotaError } from '../lib/firebase';
 import { useToast } from './NotificationManager';
 import { formatFirstAndLastName } from '../lib/formatters';
+import { updateLinkedMemberDocs, isPrincipalLotofacilPoolCheck } from '../lib/participantUtils';
 import PixPaymentArea from './PixPaymentArea';
 import { usePool } from '../lib/PoolContext';
 import { useData } from '../lib/DataContext';
 import PaymentThankYouWhatsAppModal, { PaymentThankYouPayload } from './PaymentThankYouWhatsAppModal';
 
 export default function PaymentModal({ onClose }: { onClose: () => void }) {
-  const { setIsQuotaExceeded } = usePool();
+  const { activePool, selectedModality, setIsQuotaExceeded } = usePool();
   const [activeTab, setActiveTab] = useState<'form' | 'pix'>('form');
-  const [users, setUsers] = useState<any[]>([]);
   const [selectedUser, setSelectedUser] = useState('');
   
   // Valor calculado conforme cotas (default 1 cota = R$ 20,00)
@@ -31,57 +31,31 @@ export default function PaymentModal({ onClose }: { onClose: () => void }) {
   const [scheduledDate, setScheduledDate] = useState('');
   const [thankYouModalData, setThankYouModalData] = useState<PaymentThankYouPayload | null>(null);
 
-  const { payments } = useData();
+  const { payments, members } = useData();
   const { addToast } = useToast();
 
-  useEffect(() => {
-    const fetchAllUsers = async () => {
-      try {
-        const [usersSnap, membersSnap] = await Promise.all([
-          getDocs(collection(db, 'users')),
-          getDocs(collection(db, 'members'))
-        ]);
+  const activeLotteryType: 'lotofacil' | 'megasena' =
+    activePool?.lotteryType || (selectedModality === 'megasena' ? 'megasena' : 'lotofacil');
+  const activePoolId =
+    activePool?.id || (activeLotteryType === 'megasena' ? 'default_megasena_pool' : 'default_lotofacil_pool');
+  const isPrincipalLotofacil = isPrincipalLotofacilPoolCheck(activePoolId, activeLotteryType, activePool?.name);
 
-        const uList: any[] = usersSnap.docs.map(d => ({ id: d.id, collectionName: 'users', quotas: 1, ...d.data() }));
-        const mList: any[] = membersSnap.docs.map(d => ({ id: d.id, collectionName: 'members', quotas: 1, ...d.data() }));
-
-        const combined: any[] = [...uList];
-        for (const m of mList) {
-          const exists = combined.some(u =>
-            u.id === m.id ||
-            (m.email && u.email && u.email.toLowerCase() === m.email.toLowerCase()) ||
-            (m.displayName && u.displayName && u.displayName.toLowerCase() === m.displayName.toLowerCase())
-          );
-          if (!exists) {
-            combined.push(m);
-          }
-        }
-
-        const activeCombined = combined.filter(
-          m =>
-            m.rejected !== true &&
-            m.status !== 'recusado' &&
-            m.active !== false &&
-            m.archived !== true &&
-            m.status !== 'inativo' &&
-            m.approved !== false
-        );
-
-        activeCombined.sort((a, b) => {
-          const nameA = (a.displayName || a.name || a.email || '').trim();
-          const nameB = (b.displayName || b.name || b.email || '').trim();
-          return nameA.localeCompare(nameB, 'pt-BR', { sensitivity: 'base' });
-        });
-
-        setUsers(activeCombined);
-      } catch (err) {
-        console.error('Error fetching users for payment modal:', err);
-        if (isQuotaError(err)) setIsQuotaExceeded(true);
-      }
-    };
-
-    fetchAllUsers();
-  }, []);
+  const users = useMemo(() => {
+    const activeCombined = members.filter(
+      m =>
+        m.rejected !== true &&
+        m.status !== 'recusado' &&
+        m.active !== false &&
+        m.archived !== true &&
+        m.status !== 'inativo' &&
+        m.approved !== false
+    );
+    return [...activeCombined].sort((a, b) => {
+      const nameA = (a.displayName || a.name || a.email || '').trim();
+      const nameB = (b.displayName || b.name || b.email || '').trim();
+      return nameA.localeCompare(nameB, 'pt-BR', { sensitivity: 'base' });
+    });
+  }, [members]);
 
   const handleSelectUser = (userId: string) => {
     setSelectedUser(userId);
@@ -124,10 +98,13 @@ export default function PaymentModal({ onClose }: { onClose: () => void }) {
       const memberObj = users.find(u => u.id === selectedUser || u.uid === selectedUser);
 
       await addDoc(collection(db, 'payments'), {
-        userId: selectedUser,
+        userId: memberObj?.id || selectedUser,
+        memberId: memberObj?.memberDocId || memberObj?.id || selectedUser,
         memberName: memberObj?.displayName || memberObj?.name || 'Participante',
         phone: memberObj?.phone || '',
         amount: parsedAmount,
+        poolId: activePoolId,
+        lotteryType: activeLotteryType,
         month: month.trim(),
         receiptURL: downloadURL || null,
         isScheduledPix: isScheduledPix,
@@ -136,14 +113,22 @@ export default function PaymentModal({ onClose }: { onClose: () => void }) {
         createdAt: serverTimestamp()
       });
 
-      // Atualiza o status do participante para "Pago" apenas se não for Pix agendado
+      // Atualiza o status apenas nos documentos reais vinculados ao participante (nunca cria doc fantasma)
       if (memberObj && !isScheduledPix) {
-        const col = memberObj.collectionName || 'users';
-        const docId = memberObj.id || selectedUser;
-        const payload = { paymentStatus: 'Pago', lastPaidMonth: month.trim() };
-        await setDoc(doc(db, col, docId), payload, { merge: true }).catch(() => {});
-        const altCol = col === 'users' ? 'members' : 'users';
-        await setDoc(doc(db, altCol, docId), payload, { merge: true }).catch(() => {});
+        const cleanMonth = month.trim();
+        const payload: Record<string, any> = {
+          [`poolPaymentStatus.${activePoolId}`]: {
+            paymentStatus: 'Pago',
+            lastPaidMonth: cleanMonth,
+            updatedAt: new Date().toISOString(),
+            lotteryType: activeLotteryType
+          }
+        };
+        if (isPrincipalLotofacil) {
+          payload.paymentStatus = 'Pago';
+          payload.lastPaidMonth = cleanMonth;
+        }
+        await updateLinkedMemberDocs(db, memberObj, payload);
       }
 
       if (isScheduledPix && scheduledDate) {

@@ -63,6 +63,62 @@ export function phonesMatch(a?: string | null, b?: string | null): boolean {
   return Boolean(keyA && keyB && keyA.length >= 10 && keyA === keyB);
 }
 
+/**
+ * Indica se um registro da coleção `payments` representa um pagamento confirmado
+ * (exclui aguardando_validacao, pending, pendente, rejeitado, cancelado).
+ */
+export function isConfirmedPaidPayment(payment: any): boolean {
+  if (!payment) return false;
+  const st = String(payment.status || payment.paymentStatus || '').trim().toLowerCase();
+  if (
+    st === 'aguardando_validacao' ||
+    st === 'pending' ||
+    st === 'pendente' ||
+    st === 'rejeitado' ||
+    st === 'rejected' ||
+    st === 'recusado' ||
+    st === 'cancelado' ||
+    st === 'cancelled'
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Verifica com segurança se um pagamento pertence a um participante específico.
+ * Bloqueia falsos positivos causados por IDs cruzados entre `users` e `members`
+ * quando ambos têm telefones preenchidos e diferentes.
+ */
+export function paymentBelongsToMember(payment: any, member: any): boolean {
+  if (!payment || !member) return false;
+  const payPhone = normalizeBrazilianPhoneDigits(payment.phone || '');
+  const memPhone = normalizeBrazilianPhoneDigits(member.phone || '');
+
+  // Se ambos possuem telefone válido e pertencem a números diferentes, nunca associar
+  if (payPhone && memPhone && !phonesMatch(payPhone, memPhone)) {
+    return false;
+  }
+
+  const memberIds = new Set<string>();
+  const addId = (val: any) => {
+    if (val && typeof val === 'string') memberIds.add(val);
+  };
+  addId(member.id);
+  addId(member.uid);
+  addId(member.userDocId);
+  addId(member.memberDocId);
+  if (Array.isArray(member.linkedDocs)) {
+    member.linkedDocs.forEach((ld: any) => addId(ld?.id));
+  }
+
+  if (payment.userId && memberIds.has(String(payment.userId))) return true;
+  if (payment.memberId && memberIds.has(String(payment.memberId))) return true;
+  if (payPhone && memPhone && phonesMatch(payPhone, memPhone)) return true;
+
+  return false;
+}
+
 export function isPrincipalLotofacilPoolCheck(
   poolId?: string | null,
   lotteryType?: string | null,
@@ -356,11 +412,33 @@ function mergeTwoMemberDocs(base: any, incoming: any): any {
     isLocalOnly,
     // Mantém flags de rejeição somente se o registro não estiver aprovado e ativo
     rejected: mergedApproved ? false : (primary.rejected === true || secondary.rejected === true),
-    // Se um doc real foi marcado inativo mais recentemente, respeita o mais recente
-    active: primary.active !== undefined ? primary.active : secondary.active,
-    status: primary.status || secondary.status,
-    archived: primary.archived !== undefined ? primary.archived : secondary.archived,
-    removedMonth: primary.removedMonth !== undefined ? primary.removedMonth : secondary.removedMonth
+    // Se um doc real foi marcado inativo mais recentemente (e não for doc fantasma vazio), respeita o mais recente
+    active: (() => {
+      const primEmpty = !((primary.displayName || primary.name || '').trim()) && !normalizeBrazilianPhoneDigits(primary.phone || '');
+      const secEmpty = !((secondary.displayName || secondary.name || '').trim()) && !normalizeBrazilianPhoneDigits(secondary.phone || '');
+      if (primEmpty && !secEmpty && secondary.active !== undefined) return secondary.active;
+      if (secEmpty && !primEmpty && primary.active !== undefined) return primary.active;
+      if (primEmpty && !secEmpty) return undefined;
+      return primary.active !== undefined ? primary.active : secondary.active;
+    })(),
+    status: (() => {
+      const primEmpty = !((primary.displayName || primary.name || '').trim()) && !normalizeBrazilianPhoneDigits(primary.phone || '');
+      const secEmpty = !((secondary.displayName || secondary.name || '').trim()) && !normalizeBrazilianPhoneDigits(secondary.phone || '');
+      if (primEmpty && !secEmpty) return secondary.status;
+      return primary.status || secondary.status;
+    })(),
+    archived: (() => {
+      const primEmpty = !((primary.displayName || primary.name || '').trim()) && !normalizeBrazilianPhoneDigits(primary.phone || '');
+      const secEmpty = !((secondary.displayName || secondary.name || '').trim()) && !normalizeBrazilianPhoneDigits(secondary.phone || '');
+      if (primEmpty && !secEmpty) return secondary.archived;
+      return primary.archived !== undefined ? primary.archived : secondary.archived;
+    })(),
+    removedMonth: (() => {
+      const primEmpty = !((primary.displayName || primary.name || '').trim()) && !normalizeBrazilianPhoneDigits(primary.phone || '');
+      const secEmpty = !((secondary.displayName || secondary.name || '').trim()) && !normalizeBrazilianPhoneDigits(secondary.phone || '');
+      if (primEmpty && !secEmpty) return secondary.removedMonth;
+      return primary.removedMonth !== undefined ? primary.removedMonth : secondary.removedMonth;
+    })()
   };
 }
 
@@ -387,8 +465,16 @@ export function mergeParticipantsLists(
     const candUid = candidate?.uid ? String(candidate.uid) : '';
     const candEmail = (candidate?.email || '').trim().toLowerCase();
     const candPhone = candidate?.phone || '';
+    const candNormPhone = normalizeBrazilianPhoneDigits(candPhone);
 
     return result.findIndex(existing => {
+      const existNormPhone = normalizeBrazilianPhoneDigits(existing.phone || '');
+      // Se ambos possuem telefones válidos e DIFERENTES, nunca fundir (evita corrupção por ID cruzado entre users e members)
+      const hasConflictingPhones = Boolean(candNormPhone && existNormPhone && !phonesMatch(candNormPhone, existNormPhone));
+      if (hasConflictingPhones) {
+        return false;
+      }
+
       if (candId && (String(existing.id) === candId || String(existing.userDocId || '') === candId || String(existing.memberDocId || '') === candId)) {
         return true;
       }
@@ -408,8 +494,9 @@ export function mergeParticipantsLists(
   const ingest = (rawItem: any, defaultCol?: 'users' | 'members') => {
     if (!rawItem || !rawItem.id) return;
     const item = rawItem.collectionName || !defaultCol ? rawItem : { ...rawItem, collectionName: defaultCol };
-    // Ignora documentos fantasma vazios criados pelo bug antigo de setDoc merge
+    // Ignora documentos fantasma vazios e documentos recusados/duplicados já higienizados
     if (isPhantomDoc(item)) return;
+    if (item.rejected === true || item.status === 'recusado') return;
     const idx = findMatchIndex(item);
     if (idx === -1) {
       const role = normalizeRole(item.role);

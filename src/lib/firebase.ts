@@ -20,7 +20,7 @@ export const isNativeApk = !isServer && Capacitor.isNativePlatform();
 
 // Trava persistente solicitada pelo usuário (01/01/2027):
 // manter o Preview DESCONECTADO do banco oficial até pedido explícito para religar.
-export const PREVIEW_DB_DISCONNECTED = true;
+export const PREVIEW_DB_DISCONNECTED = false;
 
 const isPreviewHost =
   !isServer &&

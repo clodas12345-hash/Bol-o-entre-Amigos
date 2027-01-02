@@ -79,7 +79,13 @@ export default function AddMemberForm({ onMemberAdded }: { onMemberAdded: () => 
         const match: any = allRecords.find(d => d.rejected !== true && d.status !== 'recusado' && phonesMatch(d.phone, normalizedPhone));
         if (match) {
           const otherName = match.displayName || match.name || 'outro participante';
-          addToast(`Este número de telefone já está cadastrado para: ${otherName}!`, 'error');
+          const isInactive = match.active === false || match.archived === true || match.status === 'inativo';
+          addToast(
+            isInactive
+              ? `Este número de telefone já está cadastrado para: ${otherName} (inativo — veja a aba Inativos para reativar)!`
+              : `Este número de telefone já está cadastrado para: ${otherName}!`,
+            'error'
+          );
           setIsSubmitting(false);
           return;
         }
