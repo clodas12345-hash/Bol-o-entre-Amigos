@@ -18,9 +18,12 @@ import {
   DollarSign,
   AlertCircle,
   MessageCircle,
-  Edit3
+  Edit3,
+  BookUser,
+  Search
 } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
+import { Contacts } from '@capacitor-community/contacts';
 import { useData } from '../lib/DataContext';
 import { usePermissions } from '../lib/PermissionsContext';
 import { useToast } from './NotificationManager';
@@ -69,6 +72,13 @@ interface UploadedBetCandidate {
   selected: boolean;
 }
 
+interface AgendaContactItem {
+  key: string;
+  displayName: string;
+  phone: string;
+  alreadyInPool: boolean;
+}
+
 const formatBRL = (value: number) =>
   `R$ ${(Number(value) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
@@ -102,16 +112,24 @@ export default function SpecialPoolsManager() {
   const [participantMode, setParticipantMode] = useState<'external' | 'annual'>('external');
   const [extName, setExtName] = useState('');
   const [extPhone, setExtPhone] = useState('');
-  const [extQuotas, setExtQuotas] = useState<number>(1);
-  const [extPaid, setExtPaid] = useState<string>('0');
+  const [extQuotas, setExtQuotas] = useState<string>('1');
   const [extNotes, setExtNotes] = useState('');
-  const [selectedAnnualId, setSelectedAnnualId] = useState<string>('');
-  const [annualQuotas, setAnnualQuotas] = useState<number>(1);
-  const [annualPaid, setAnnualPaid] = useState<string>('0');
+  const [annualSearch, setAnnualSearch] = useState('');
+  const [selectedAnnualMap, setSelectedAnnualMap] = useState<Record<string, string>>({});
+  const [annualDefaultQuotas, setAnnualDefaultQuotas] = useState<string>('1');
+
+  // Seleção múltipla pela agenda do celular
+  const [showAgendaPicker, setShowAgendaPicker] = useState(false);
+  const [agendaContacts, setAgendaContacts] = useState<AgendaContactItem[]>([]);
+  const [agendaSearch, setAgendaSearch] = useState('');
+  const [isLoadingAgenda, setIsLoadingAgenda] = useState(false);
+  const [selectedAgendaMap, setSelectedAgendaMap] = useState<Record<string, string>>({});
+  const [agendaDefaultQuotas, setAgendaDefaultQuotas] = useState<string>('1');
+  const [isSavingAgendaBatch, setIsSavingAgendaBatch] = useState(false);
 
   // Editar pagamento/cotas de participante
   const [editingParticipant, setEditingParticipant] = useState<SpecialPoolParticipant | null>(null);
-  const [editPQuotas, setEditPQuotas] = useState<number>(1);
+  const [editPQuotas, setEditPQuotas] = useState<string>('1');
   const [editPPaid, setEditPPaid] = useState<string>('0');
   const [editPReceiptNote, setEditPReceiptNote] = useState<string>('');
   const [editPNotes, setEditPNotes] = useState<string>('');
@@ -226,79 +244,248 @@ export default function SpecialPoolsManager() {
     }
   };
 
+  const handleOpenAgendaPicker = async () => {
+    if (!activePool || isClosed) return;
+    setIsLoadingAgenda(true);
+    setAgendaSearch('');
+    setAgendaDefaultQuotas('1');
+    try {
+      const items: AgendaContactItem[] = [];
+      const seenKeys = new Set<string>();
+      const preselected: Record<string, string> = {};
+      let usedWebPicker = false;
+
+      if (Capacitor.isNativePlatform()) {
+        const perm = await Contacts.requestPermissions();
+        if (perm.contacts !== 'granted' && perm.contacts !== 'limited') {
+          addToast('Permissão de acesso à agenda negada.', 'error');
+          return;
+        }
+        const res = await Contacts.getContacts({
+          projection: { name: true, phones: true }
+        });
+        for (const c of res.contacts || []) {
+          const rawName = (c.name?.display || [c.name?.given, c.name?.family].filter(Boolean).join(' ') || '').trim();
+          const rawPhone = c.phones?.find(ph => ph.number && ph.number.trim())?.number || '';
+          const cleanPhone = rawPhone ? normalizeBrazilianPhoneDigits(rawPhone) : '';
+          const displayName = rawName || (cleanPhone ? formatPhoneDisplay(cleanPhone) : '');
+          if (!displayName) continue;
+          const key = cleanPhone ? `p:${cleanPhone}` : `n:${displayName.toLowerCase()}`;
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          const alreadyInPool = Boolean(
+            cleanPhone && participantAlreadyInSpecialPool(activePool, { phone: cleanPhone })
+          );
+          items.push({ key, displayName, phone: cleanPhone, alreadyInPool });
+        }
+      } else {
+        const nav = navigator as any;
+        if (nav?.contacts && typeof nav.contacts.select === 'function') {
+          usedWebPicker = true;
+          const picked = await nav.contacts.select(['name', 'tel'], { multiple: true });
+          if (!Array.isArray(picked) || picked.length === 0) return;
+          for (const c of picked) {
+            const rawName = (Array.isArray(c?.name) ? c.name[0] : c?.name || '').trim();
+            const rawPhone = (Array.isArray(c?.tel) ? c.tel[0] : c?.tel || '').trim();
+            const cleanPhone = rawPhone ? normalizeBrazilianPhoneDigits(rawPhone) : '';
+            const displayName = rawName || (cleanPhone ? formatPhoneDisplay(cleanPhone) : '');
+            if (!displayName) continue;
+            const key = cleanPhone ? `p:${cleanPhone}` : `n:${displayName.toLowerCase()}`;
+            if (seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            const alreadyInPool = Boolean(
+              cleanPhone && participantAlreadyInSpecialPool(activePool, { phone: cleanPhone })
+            );
+            items.push({ key, displayName, phone: cleanPhone, alreadyInPool });
+            if (!alreadyInPool) preselected[key] = '1';
+          }
+        } else {
+          addToast('A seleção múltipla pela agenda funciona no aplicativo instalado ou no Chrome Android.', 'info');
+          return;
+        }
+      }
+
+      if (items.length === 0) {
+        addToast(usedWebPicker ? 'Nenhum contato válido retornado.' : 'Nenhum contato encontrado na agenda.', 'info');
+        return;
+      }
+
+      items.sort((a, b) => a.displayName.localeCompare(b.displayName, 'pt-BR'));
+      setAgendaContacts(items);
+      setSelectedAgendaMap(preselected);
+      setShowAgendaPicker(true);
+    } catch (err: any) {
+      console.error('Erro ao abrir agenda:', err);
+      addToast('Não foi possível acessar a agenda do aparelho.', 'error');
+    } finally {
+      setIsLoadingAgenda(false);
+    }
+  };
+
+  const handleConfirmAgendaBatch = async () => {
+    if (!activePool || isClosed || isSavingAgendaBatch) return;
+    const selectedItems = agendaContacts.filter(c => !c.alreadyInPool && c.key in selectedAgendaMap);
+    if (selectedItems.length === 0) {
+      addToast('Selecione ao menos um contato da agenda.', 'error');
+      return;
+    }
+
+    setIsSavingAgendaBatch(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const newEntries: SpecialPoolParticipant[] = [];
+      let skipped = 0;
+      const seenPhones = new Set<string>();
+
+      for (const item of selectedItems) {
+        if (item.phone) {
+          if (seenPhones.has(item.phone) || participantAlreadyInSpecialPool(activePool, { phone: item.phone })) {
+            skipped++;
+            continue;
+          }
+          seenPhones.add(item.phone);
+        }
+        const quotas = Math.max(1, parseInt(selectedAgendaMap[item.key] || '1', 10) || 1);
+        const due = quotas * activePool.quotaValue;
+        newEntries.push({
+          id: `sp_p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          linkedMemberId: null,
+          source: 'external',
+          displayName: item.displayName,
+          phone: item.phone,
+          quotas,
+          amountPaid: due,
+          paymentStatus: 'Pago',
+          paidAt: nowIso,
+          addedAt: nowIso
+        });
+      }
+
+      if (newEntries.length === 0) {
+        addToast('Todos os contatos selecionados já estão neste bolão.', 'info');
+        return;
+      }
+
+      await updateSpecialPool(activePool.id, {
+        participants: [...activePool.participants, ...newEntries]
+      });
+      addToast(
+        skipped > 0
+          ? `${newEntries.length} participante(s) adicionado(s)! (${skipped} já estava(m) no bolão)`
+          : `${newEntries.length} participante(s) adicionado(s) da agenda!`,
+        'success'
+      );
+      setShowAgendaPicker(false);
+      setShowAddParticipant(false);
+      setSelectedAgendaMap({});
+    } catch (err) {
+      console.error(err);
+      addToast('Erro ao adicionar participantes da agenda.', 'error');
+    } finally {
+      setIsSavingAgendaBatch(false);
+    }
+  };
+
   const handleAddParticipant = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activePool || isClosed) return;
 
-    let entry: SpecialPoolParticipant;
+    const nowIso = new Date().toISOString();
 
     if (participantMode === 'annual') {
-      const member = activeAnnualMembers.find(m => m.id === selectedAnnualId);
-      if (!member) {
-        addToast('Selecione um participante do bolão anual.', 'error');
+      const selectedIds = Object.keys(selectedAnnualMap);
+      if (selectedIds.length === 0) {
+        addToast('Selecione ao menos um participante do bolão anual.', 'error');
         return;
       }
-      if (participantAlreadyInSpecialPool(activePool, { linkedMemberId: member.id, phone: member.phone })) {
-        addToast('Este participante já está inscrito neste bolão especial!', 'error');
+
+      const newEntries: SpecialPoolParticipant[] = [];
+      let skipped = 0;
+
+      for (const id of selectedIds) {
+        const member = activeAnnualMembers.find(m => m.id === id);
+        if (!member) continue;
+        if (participantAlreadyInSpecialPool(activePool, { linkedMemberId: member.id, phone: member.phone })) {
+          skipped++;
+          continue;
+        }
+        const quotas = Math.max(1, parseInt(selectedAnnualMap[id] || '1', 10) || 1);
+        const due = quotas * activePool.quotaValue;
+        newEntries.push({
+          id: `sp_p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          linkedMemberId: member.id,
+          source: 'annual',
+          displayName: (member.displayName || member.name || 'Participante').trim(),
+          phone: normalizeBrazilianPhoneDigits(member.phone || ''),
+          quotas,
+          amountPaid: due,
+          paymentStatus: 'Pago',
+          paidAt: nowIso,
+          addedAt: nowIso
+        });
+      }
+
+      if (newEntries.length === 0) {
+        addToast('Os participantes selecionados já estão inscritos neste bolão especial!', 'info');
         return;
       }
-      const quotas = Math.max(1, Number(annualQuotas) || 1);
-      const paid = Math.max(0, Number(String(annualPaid).replace(',', '.')) || 0);
-      const due = quotas * activePool.quotaValue;
-      entry = {
-        id: `sp_p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        linkedMemberId: member.id,
-        source: 'annual',
-        displayName: (member.displayName || member.name || 'Participante').trim(),
-        phone: normalizeBrazilianPhoneDigits(member.phone || ''),
-        quotas,
-        amountPaid: paid,
-        paymentStatus: paid >= due ? 'Pago' : paid > 0 ? 'Parcial' : 'Pendente',
-        paidAt: paid > 0 ? new Date().toISOString() : null,
-        addedAt: new Date().toISOString()
-      };
-    } else {
-      if (!extName.trim()) {
-        addToast('Informe o nome do participante externo.', 'error');
-        return;
+
+      try {
+        await updateSpecialPool(activePool.id, {
+          participants: [...activePool.participants, ...newEntries]
+        });
+        addToast(
+          newEntries.length === 1
+            ? `${newEntries[0].displayName} adicionado(a) com cota(s) paga(s)!`
+            : `${newEntries.length} participante(s) adicionado(s) com cotas pagas!${skipped > 0 ? ` (${skipped} já estava(m))` : ''}`,
+          'success'
+        );
+        setShowAddParticipant(false);
+        setSelectedAnnualMap({});
+        setAnnualSearch('');
+        setAnnualDefaultQuotas('1');
+      } catch (err) {
+        console.error(err);
+        addToast('Erro ao adicionar participantes.', 'error');
       }
-      const cleanPhone = extPhone.trim() ? normalizeBrazilianPhoneDigits(extPhone) : '';
-      if (cleanPhone && participantAlreadyInSpecialPool(activePool, { phone: cleanPhone })) {
-        addToast('Este telefone já está inscrito neste bolão especial!', 'error');
-        return;
-      }
-      const quotas = Math.max(1, Number(extQuotas) || 1);
-      const paid = Math.max(0, Number(String(extPaid).replace(',', '.')) || 0);
-      const due = quotas * activePool.quotaValue;
-      entry = {
-        id: `sp_p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        linkedMemberId: null,
-        source: 'external',
-        displayName: extName.trim(),
-        phone: cleanPhone,
-        quotas,
-        amountPaid: paid,
-        paymentStatus: paid >= due ? 'Pago' : paid > 0 ? 'Parcial' : 'Pendente',
-        paidAt: paid > 0 ? new Date().toISOString() : null,
-        notes: extNotes.trim() || null,
-        addedAt: new Date().toISOString()
-      };
+      return;
     }
+
+    if (!extName.trim()) {
+      addToast('Informe o nome do participante externo ou use a agenda.', 'error');
+      return;
+    }
+    const cleanPhone = extPhone.trim() ? normalizeBrazilianPhoneDigits(extPhone) : '';
+    if (cleanPhone && participantAlreadyInSpecialPool(activePool, { phone: cleanPhone })) {
+      addToast('Este telefone já está inscrito neste bolão especial!', 'error');
+      return;
+    }
+    const quotas = Math.max(1, parseInt(extQuotas, 10) || 1);
+    const due = quotas * activePool.quotaValue;
+    const entry: SpecialPoolParticipant = {
+      id: `sp_p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      linkedMemberId: null,
+      source: 'external',
+      displayName: extName.trim(),
+      phone: cleanPhone,
+      quotas,
+      amountPaid: due,
+      paymentStatus: 'Pago',
+      paidAt: nowIso,
+      notes: extNotes.trim() || null,
+      addedAt: nowIso
+    };
 
     try {
       await updateSpecialPool(activePool.id, {
         participants: [...activePool.participants, entry]
       });
-      addToast(`${entry.displayName} adicionado(a) exclusivamente a ${activePool.title}!`, 'success');
+      addToast(`${entry.displayName} adicionado(a) com cota(s) paga(s)!`, 'success');
       setShowAddParticipant(false);
       setExtName('');
       setExtPhone('');
-      setExtQuotas(1);
-      setExtPaid('0');
+      setExtQuotas('1');
       setExtNotes('');
-      setSelectedAnnualId('');
-      setAnnualQuotas(1);
-      setAnnualPaid('0');
     } catch (err) {
       console.error(err);
       addToast('Erro ao adicionar participante.', 'error');
@@ -997,7 +1184,7 @@ export default function SpecialPoolsManager() {
                               type="button"
                               onClick={() => {
                                 setEditingParticipant(p);
-                                setEditPQuotas(p.quotas);
+                                setEditPQuotas(String(p.quotas || 1));
                                 setEditPPaid(String(p.amountPaid));
                                 setEditPReceiptNote(p.receiptNote || '');
                                 setEditPNotes(p.notes || '');
@@ -1308,89 +1495,412 @@ export default function SpecialPoolsManager() {
         )}
 
         {/* MODAL: ADICIONAR PARTICIPANTE */}
-        {showAddParticipant && (
-          <SafeModal maxWidthClass="max-w-md" onBackdropClick={() => setShowAddParticipant(false)}>
-            <div className="px-5 pt-4 pb-3 border-b shrink-0 flex justify-between items-center">
-              <h3 className="font-black text-slate-900 text-sm pr-2">Adicionar Participante em {activePool.title}</h3>
-              <button type="button" onClick={() => setShowAddParticipant(false)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer shrink-0">✕</button>
-            </div>
+        {showAddParticipant && (() => {
+          const selectedAnnualCount = Object.keys(selectedAnnualMap).length;
+          const filteredAnnual = activeAnnualMembers.filter(m => {
+            const q = annualSearch.trim().toLowerCase();
+            if (!q) return true;
+            return (
+              (m.displayName || '').toLowerCase().includes(q) ||
+              (m.phone || '').includes(q.replace(/\D/g, '') || q)
+            );
+          });
+          return (
+            <SafeModal maxWidthClass="max-w-md" onBackdropClick={() => setShowAddParticipant(false)}>
+              <div className="px-5 pt-4 pb-3 border-b shrink-0 flex justify-between items-center">
+                <h3 className="font-black text-slate-900 text-sm pr-2">Adicionar Participante em {activePool.title}</h3>
+                <button type="button" onClick={() => setShowAddParticipant(false)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer shrink-0">✕</button>
+              </div>
 
-            <form onSubmit={handleAddParticipant} className="flex flex-col flex-1 min-h-0">
-              <div className="modal-safe-body px-5 py-4 space-y-3">
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setParticipantMode('external')}
-                    className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
-                      participantMode === 'external' ? 'bg-amber-50 border-amber-400 text-amber-900' : 'bg-slate-50 border-slate-200 text-slate-600'
-                    }`}
-                  >
-                    Participante Externo
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setParticipantMode('annual')}
-                    className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
-                      participantMode === 'annual' ? 'bg-blue-50 border-blue-400 text-blue-900' : 'bg-slate-50 border-slate-200 text-slate-600'
-                    }`}
-                  >
-                    Do Bolão Anual
-                  </button>
+              <form onSubmit={handleAddParticipant} className="flex flex-col flex-1 min-h-0">
+                <div className="modal-safe-body px-5 py-4 space-y-3">
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setParticipantMode('external')}
+                      className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
+                        participantMode === 'external' ? 'bg-amber-50 border-amber-400 text-amber-900' : 'bg-slate-50 border-slate-200 text-slate-600'
+                      }`}
+                    >
+                      Participante Externo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setParticipantMode('annual')}
+                      className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
+                        participantMode === 'annual' ? 'bg-blue-50 border-blue-400 text-blue-900' : 'bg-slate-50 border-slate-200 text-slate-600'
+                      }`}
+                    >
+                      Do Bolão Anual
+                    </button>
+                  </div>
+
+                  {participantMode === 'external' ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={isLoadingAgenda}
+                        onClick={handleOpenAgendaPicker}
+                        className="w-full py-2.5 px-3 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-xs font-black flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-60"
+                      >
+                        {isLoadingAgenda ? (
+                          <Loader2 size={15} className="animate-spin" />
+                        ) : (
+                          <BookUser size={15} />
+                        )}
+                        {isLoadingAgenda ? 'Abrindo agenda...' : 'Selecionar da Agenda (vários)'}
+                      </button>
+
+                      <div className="flex items-center gap-2 text-[10px] text-slate-400 uppercase font-bold">
+                        <span className="flex-1 h-px bg-slate-200" />
+                        ou cadastrar manualmente
+                        <span className="flex-1 h-px bg-slate-200" />
+                      </div>
+
+                      <input type="text" required placeholder="Nome completo *" value={extName} onChange={e => setExtName(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2.5 text-xs" />
+                      <input type="tel" placeholder="WhatsApp / Celular (com DDD)" value={extPhone} onChange={e => setExtPhone(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2.5 text-xs" />
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-600 mb-1">Cotas</label>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            pattern="[0-9]*"
+                            value={extQuotas}
+                            onChange={e => setExtQuotas(e.target.value.replace(/\D/g, ''))}
+                            onBlur={() => {
+                              const n = parseInt(extQuotas, 10);
+                              setExtQuotas(Number.isFinite(n) && n >= 1 ? String(n) : '1');
+                            }}
+                            className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-600 mb-1">Total Pago (automático)</label>
+                          <div className="w-full border border-emerald-200 bg-emerald-50 text-emerald-900 rounded-xl p-2 text-xs font-black">
+                            {formatBRL(Math.max(1, parseInt(extQuotas, 10) || 1) * activePool.quotaValue)}
+                          </div>
+                        </div>
+                      </div>
+                      <input type="text" placeholder="Observações (opcional)" value={extNotes} onChange={e => setExtNotes(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2.5 text-xs" />
+                      <p className="text-[10px] text-amber-800 bg-amber-50 p-2 rounded-lg">
+                        Entra automaticamente como <strong>Pago</strong> e fica salvo <strong>somente</strong> neste bolão especial.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <div className="relative">
+                        <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                        <input
+                          type="text"
+                          placeholder="Buscar membro por nome ou telefone..."
+                          value={annualSearch}
+                          onChange={e => setAnnualSearch(e.target.value)}
+                          className="w-full border border-slate-300 rounded-xl pl-8 pr-3 py-2 text-xs"
+                        />
+                      </div>
+
+                      {selectedAnnualCount >= 2 && (
+                        <div className="flex items-center justify-between gap-2 bg-blue-50 border border-blue-200 rounded-xl px-3 py-2 text-[11px]">
+                          <span className="font-bold text-blue-900">Aplicar cotas p/ todos ({selectedAnnualCount}):</span>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              pattern="[0-9]*"
+                              value={annualDefaultQuotas}
+                              onChange={e => setAnnualDefaultQuotas(e.target.value.replace(/\D/g, ''))}
+                              className="w-12 border border-blue-300 rounded-lg px-2 py-1 text-xs font-bold text-center bg-white"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const qVal = String(Math.max(1, parseInt(annualDefaultQuotas, 10) || 1));
+                                setSelectedAnnualMap(prev => {
+                                  const next: Record<string, string> = {};
+                                  for (const k of Object.keys(prev)) next[k] = qVal;
+                                  return next;
+                                });
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-blue-600 text-white font-bold cursor-pointer"
+                            >
+                              Aplicar
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="max-h-56 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100">
+                        {filteredAnnual.length === 0 ? (
+                          <div className="text-center text-xs text-slate-400 py-5">Nenhum membro encontrado.</div>
+                        ) : (
+                          filteredAnnual.map(m => {
+                            const already = participantAlreadyInSpecialPool(activePool, {
+                              linkedMemberId: m.id,
+                              phone: m.phone
+                            });
+                            const checked = !already && m.id in selectedAnnualMap;
+                            return (
+                              <div
+                                key={m.id}
+                                className={`flex items-center justify-between gap-2 px-3 py-2 ${
+                                  already ? 'bg-slate-50 opacity-60' : checked ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                                }`}
+                              >
+                                <label className={`flex items-center gap-2 min-w-0 flex-1 ${already ? 'cursor-not-allowed' : 'cursor-pointer'}`}>
+                                  <input
+                                    type="checkbox"
+                                    disabled={already}
+                                    checked={checked}
+                                    onChange={() =>
+                                      setSelectedAnnualMap(prev => {
+                                        const next = { ...prev };
+                                        if (checked) delete next[m.id];
+                                        else next[m.id] = String(Math.max(1, parseInt(annualDefaultQuotas, 10) || 1));
+                                        return next;
+                                      })
+                                    }
+                                  />
+                                  <div className="min-w-0">
+                                    <div className="text-xs font-bold text-slate-900 truncate">{m.displayName}</div>
+                                    <div className="text-[10px] text-slate-500 truncate">
+                                      {m.phone ? formatPhoneDisplay(m.phone) : 'Sem telefone'}
+                                      {already ? ' • Já no bolão' : ''}
+                                    </div>
+                                  </div>
+                                </label>
+                                {checked && (
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <span className="text-[10px] font-bold text-slate-600">Cotas:</span>
+                                    <input
+                                      type="text"
+                                      inputMode="numeric"
+                                      pattern="[0-9]*"
+                                      value={selectedAnnualMap[m.id]}
+                                      onChange={e => {
+                                        const val = e.target.value.replace(/\D/g, '');
+                                        setSelectedAnnualMap(prev => ({ ...prev, [m.id]: val }));
+                                      }}
+                                      onBlur={() => {
+                                        const n = parseInt(selectedAnnualMap[m.id] || '', 10);
+                                        setSelectedAnnualMap(prev => ({
+                                          ...prev,
+                                          [m.id]: Number.isFinite(n) && n >= 1 ? String(n) : '1'
+                                        }));
+                                      }}
+                                      className="w-12 border border-slate-300 rounded-lg px-2 py-1 text-xs font-bold text-center bg-white"
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+
+                      <p className="text-[10px] text-emerald-900 bg-emerald-50 border border-emerald-200 p-2 rounded-lg">
+                        Todos entram automaticamente com as cotas marcadas como <strong>Pago</strong>. Reutiliza os cadastros sem duplicar pessoas e sem misturar com o bolão anual.
+                      </p>
+                    </>
+                  )}
                 </div>
 
-                {participantMode === 'external' ? (
-                  <>
-                    <input type="text" required placeholder="Nome completo *" value={extName} onChange={e => setExtName(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2.5 text-xs" />
-                    <input type="tel" placeholder="WhatsApp / Celular (com DDD)" value={extPhone} onChange={e => setExtPhone(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2.5 text-xs" />
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-600 mb-1">Cotas</label>
-                        <input type="number" min={1} value={extQuotas} onChange={e => setExtQuotas(Math.max(1, Number(e.target.value) || 1))} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-600 mb-1">Valor Pago (R$)</label>
-                        <input type="text" value={extPaid} onChange={e => setExtPaid(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
-                      </div>
+                <div className="modal-safe-footer px-5 py-3 border-t bg-white flex gap-2">
+                  <button type="button" onClick={() => setShowAddParticipant(false)} className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Cancelar</button>
+                  <button
+                    type="submit"
+                    disabled={participantMode === 'annual' && selectedAnnualCount === 0}
+                    className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer disabled:opacity-50"
+                  >
+                    {participantMode === 'annual'
+                      ? selectedAnnualCount > 0
+                        ? `Adicionar (${selectedAnnualCount})`
+                        : 'Adicionar'
+                      : 'Adicionar'}
+                  </button>
+                </div>
+              </form>
+            </SafeModal>
+          );
+        })()}
+
+        {/* MODAL: SELECIONAR MÚLTIPLOS CONTATOS DA AGENDA */}
+        {showAgendaPicker && (() => {
+          const selectedKeys = Object.keys(selectedAgendaMap);
+          const selectedCount = selectedKeys.length;
+          const totalQuotas = selectedKeys.reduce(
+            (sum, k) => sum + Math.max(1, parseInt(selectedAgendaMap[k] || '1', 10) || 1),
+            0
+          );
+          const q = agendaSearch.trim().toLowerCase();
+          const qDigits = q.replace(/\D/g, '');
+          const filteredContacts = agendaContacts.filter(c => {
+            if (!q) return true;
+            return (
+              c.displayName.toLowerCase().includes(q) ||
+              (qDigits.length > 0 && c.phone.includes(qDigits))
+            );
+          });
+          return (
+            <SafeModal
+              maxWidthClass="max-w-lg"
+              zIndexClass="z-[55]"
+              onBackdropClick={() => {
+                if (!isSavingAgendaBatch) setShowAgendaPicker(false);
+              }}
+            >
+              <div className="px-5 pt-4 pb-3 border-b shrink-0 flex justify-between items-center">
+                <div className="pr-2">
+                  <h3 className="font-black text-slate-900 text-sm flex items-center gap-1.5">
+                    <BookUser size={16} className="text-emerald-700" /> Selecionar da Agenda
+                  </h3>
+                  <p className="text-[11px] text-slate-500">Marque quantos contatos quiser e informe as cotas de cada um.</p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isSavingAgendaBatch}
+                  onClick={() => setShowAgendaPicker(false)}
+                  className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer shrink-0"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div className="modal-safe-body px-5 py-3 space-y-3">
+                <div className="relative">
+                  <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    placeholder="Buscar nome ou telefone na agenda..."
+                    value={agendaSearch}
+                    onChange={e => setAgendaSearch(e.target.value)}
+                    className="w-full border border-slate-300 rounded-xl pl-8 pr-3 py-2 text-xs"
+                  />
+                </div>
+
+                {selectedCount >= 2 && (
+                  <div className="flex items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 text-[11px]">
+                    <span className="font-bold text-emerald-900">Cotas p/ todos ({selectedCount}):</span>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        pattern="[0-9]*"
+                        value={agendaDefaultQuotas}
+                        onChange={e => setAgendaDefaultQuotas(e.target.value.replace(/\D/g, ''))}
+                        className="w-12 border border-emerald-300 rounded-lg px-2 py-1 text-xs font-bold text-center bg-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const qVal = String(Math.max(1, parseInt(agendaDefaultQuotas, 10) || 1));
+                          setSelectedAgendaMap(prev => {
+                            const next: Record<string, string> = {};
+                            for (const k of Object.keys(prev)) next[k] = qVal;
+                            return next;
+                          });
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer"
+                      >
+                        Aplicar
+                      </button>
                     </div>
-                    <input type="text" placeholder="Observações (opcional)" value={extNotes} onChange={e => setExtNotes(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2.5 text-xs" />
-                    <p className="text-[10px] text-amber-800 bg-amber-50 p-2 rounded-lg">
-                      Este contato será salvo <strong>somente</strong> neste bolão especial e não aparecerá no bolão anual.
-                    </p>
-                  </>
-                ) : (
-                  <>
-                    <select required value={selectedAnnualId} onChange={e => setSelectedAnnualId(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2.5 text-xs bg-white">
-                      <option value="">Selecione um participante já cadastrado...</option>
-                      {activeAnnualMembers.map(m => (
-                        <option key={m.id} value={m.id}>
-                          {m.displayName} {m.phone ? `(${formatPhoneDisplay(m.phone)})` : ''}
-                        </option>
-                      ))}
-                    </select>
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-600 mb-1">Cotas neste evento</label>
-                        <input type="number" min={1} value={annualQuotas} onChange={e => setAnnualQuotas(Math.max(1, Number(e.target.value) || 1))} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-600 mb-1">Valor Pago (R$)</label>
-                        <input type="text" value={annualPaid} onChange={e => setAnnualPaid(e.target.value)} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
-                      </div>
-                    </div>
-                    <p className="text-[10px] text-blue-800 bg-blue-50 p-2 rounded-lg">
-                      Reutiliza o cadastro existente sem duplicar pessoas. Cotas e pagamentos ficam independentes do bolão anual.
-                    </p>
-                  </>
+                  </div>
+                )}
+
+                <div className="max-h-72 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100">
+                  {filteredContacts.length === 0 ? (
+                    <div className="text-center text-xs text-slate-400 py-6">Nenhum contato encontrado.</div>
+                  ) : (
+                    filteredContacts.map(c => {
+                      const checked = !c.alreadyInPool && c.key in selectedAgendaMap;
+                      return (
+                        <div
+                          key={c.key}
+                          className={`flex items-center justify-between gap-2 px-3 py-2.5 ${
+                            c.alreadyInPool ? 'bg-slate-50 opacity-60' : checked ? 'bg-emerald-50/70' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <label className={`flex items-center gap-2 min-w-0 flex-1 ${c.alreadyInPool ? 'cursor-not-allowed' : 'cursor-pointer'}`}>
+                            <input
+                              type="checkbox"
+                              disabled={c.alreadyInPool}
+                              checked={checked}
+                              onChange={() =>
+                                setSelectedAgendaMap(prev => {
+                                  const next = { ...prev };
+                                  if (checked) delete next[c.key];
+                                  else next[c.key] = String(Math.max(1, parseInt(agendaDefaultQuotas, 10) || 1));
+                                  return next;
+                                })
+                              }
+                            />
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-slate-900 truncate">{c.displayName}</div>
+                              <div className="text-[10px] text-slate-500 truncate">
+                                {c.phone ? formatPhoneDisplay(c.phone) : 'Sem telefone'}
+                                {c.alreadyInPool ? ' • Já no bolão' : ''}
+                              </div>
+                            </div>
+                          </label>
+                          {checked && (
+                            <div className="flex items-center gap-1 shrink-0">
+                              <span className="text-[10px] font-bold text-slate-600">Cotas:</span>
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                pattern="[0-9]*"
+                                value={selectedAgendaMap[c.key]}
+                                onChange={e => {
+                                  const val = e.target.value.replace(/\D/g, '');
+                                  setSelectedAgendaMap(prev => ({ ...prev, [c.key]: val }));
+                                }}
+                                onBlur={() => {
+                                  const n = parseInt(selectedAgendaMap[c.key] || '', 10);
+                                  setSelectedAgendaMap(prev => ({
+                                    ...prev,
+                                    [c.key]: Number.isFinite(n) && n >= 1 ? String(n) : '1'
+                                  }));
+                                }}
+                                className="w-12 border border-slate-300 rounded-lg px-2 py-1 text-xs font-bold text-center bg-white"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {selectedCount > 0 && (
+                  <div className="text-[11px] text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 font-semibold flex justify-between">
+                    <span>{selectedCount} pessoa(s) • {totalQuotas} cota(s)</span>
+                    <span>Total pago: {formatBRL(totalQuotas * activePool.quotaValue)}</span>
+                  </div>
                 )}
               </div>
 
               <div className="modal-safe-footer px-5 py-3 border-t bg-white flex gap-2">
-                <button type="button" onClick={() => setShowAddParticipant(false)} className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer">Cancelar</button>
-                <button type="submit" className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer">Adicionar</button>
+                <button
+                  type="button"
+                  disabled={isSavingAgendaBatch}
+                  onClick={() => setShowAgendaPicker(false)}
+                  className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
+                >
+                  Voltar
+                </button>
+                <button
+                  type="button"
+                  disabled={isSavingAgendaBatch || selectedCount === 0}
+                  onClick={handleConfirmAgendaBatch}
+                  className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer disabled:opacity-50"
+                >
+                  {isSavingAgendaBatch ? 'Adicionando...' : `Adicionar (${selectedCount})`}
+                </button>
               </div>
-            </form>
-          </SafeModal>
-        )}
+            </SafeModal>
+          );
+        })()}
 
         {/* MODAL: EDITAR PARTICIPANTE */}
         {editingParticipant && (
@@ -1404,7 +1914,18 @@ export default function SpecialPoolsManager() {
                 <div className="grid grid-cols-2 gap-2">
                   <div>
                     <label className="block text-[10px] font-bold text-slate-600 mb-1">Cotas</label>
-                    <input type="number" min={1} value={editPQuotas} onChange={e => setEditPQuotas(Math.max(1, Number(e.target.value) || 1))} className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold" />
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      value={editPQuotas}
+                      onChange={e => setEditPQuotas(e.target.value.replace(/\D/g, ''))}
+                      onBlur={() => {
+                        const n = parseInt(editPQuotas, 10);
+                        setEditPQuotas(Number.isFinite(n) && n >= 1 ? String(n) : '1');
+                      }}
+                      className="w-full border border-slate-300 rounded-xl p-2 text-xs font-bold"
+                    />
                   </div>
                   <div>
                     <label className="block text-[10px] font-bold text-slate-600 mb-1">Valor Pago (R$)</label>
